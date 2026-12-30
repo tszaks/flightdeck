@@ -197,30 +197,9 @@ struct TrayShelfView: View {
                                 Button {
                                     model.chooseCapture(i)
                                 } label: {
-                                    Color.primary.opacity(0.07).aspectRatio(1.72, contentMode: .fit)
-                                        .overlay {
-                                            Thumbnail(url: capture.asset.url, fit: true).padding(3)
-                                                .allowsHitTesting(false)
-                                        }
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: 10).strokeBorder(
-                                                selected || i == shelf.cursor
-                                                    ? model.preferences.color : .primary.opacity(0.13),
-                                                lineWidth: selected || i == shelf.cursor ? 2 : 1)
-                                        }
-                                        .overlay(alignment: .topTrailing) {
-                                            if shelf.multiple {
-                                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                                    .symbolRenderingMode(.palette).foregroundStyle(
-                                                        .white, model.preferences.color
-                                                    )
-                                                    .font(.system(size: 19)).background(
-                                                        .black.opacity(0.5), in: Circle()
-                                                    ).padding(7)
-                                            }
-                                        }
-                                        .contentShape(Rectangle())
+                                    CaptureTile(url: capture.asset.url, accent: model.preferences.color,
+                                                highlighted: selected || i == shelf.cursor,
+                                                multiple: shelf.multiple, selected: selected)
                                 }.buttonStyle(.plain).id(i)
                                     .overlay(
                                         TrayDrag(
@@ -269,5 +248,38 @@ struct TrayShelfView: View {
                 Button("Close") { model.closeShelf() }
             }.buttonStyle(.plain).foregroundStyle(.secondary)
         }.padding(.horizontal, 18).padding(.vertical, 14)
+    }
+}
+
+struct CaptureTile: View {
+    let url: URL
+    let accent: Color
+    let highlighted: Bool
+    let multiple: Bool
+    let selected: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        Color.clear.aspectRatio(1.72, contentMode: .fit)
+            .overlay {
+                Thumbnail(url: url, fit: true)
+                    .clipShape(shape)
+                    .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
+                    .overlay {
+                        shape.strokeBorder(highlighted ? accent : .primary.opacity(0.13),
+                                           lineWidth: highlighted ? 2 : 1)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if multiple {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .symbolRenderingMode(.palette).foregroundStyle(.white, accent)
+                                .font(.system(size: 19))
+                                .background(.black.opacity(0.5), in: Circle())
+                                .padding(7)
+                        }
+                    }
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
     }
 }

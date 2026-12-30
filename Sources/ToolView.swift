@@ -150,7 +150,9 @@ struct Thumbnail: View {
     var body: some View {
         Group {
             if let image { Image(nsImage:image).resizable().aspectRatio(contentMode:fit ? .fit : .fill) }
-            else { Image(systemName:"photo") }
+            else if fit {
+                Color.primary.opacity(0.07).overlay { Image(systemName: "photo") }
+            } else { Image(systemName:"photo") }
         }.onChange(of:url,initial:true) { _,current in
             job?.cancel()
             image = nil
