@@ -30,13 +30,14 @@ struct ToolView: View {
                 Text("Esc to return").font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal, 10)
             if model.findMode {
-                Button { model.askEverywhere() } label: {
-                    HStack {
-                        if let photo = model.local.chatAvatar { FinnAvatar(image:photo,size:19) }
-                        Text(Discovery.label(model.query))
-                    }
+                if model.canSearchConnected {
+                    Button { model.askEverywhere() } label: {
+                        HStack {
+                            if let photo = model.local.chatAvatar { FinnAvatar(image:photo,size:19) }
+                            Text(Discovery.label(model.query))
+                        }
+                    }.padding(.horizontal,10)
                 }
-                    .disabled(!model.canSearchConnected).padding(.horizontal,10)
                 if !tool.message.isEmpty { Text(tool.message).font(.caption).foregroundStyle(.secondary).padding(.horizontal,10) }
                 if model.visibleItems.isEmpty && tool.message.isEmpty {
                     Text(model.query.isEmpty ? "Type to search local results." : "No local matches").foregroundStyle(.secondary).padding(10)

@@ -50,6 +50,8 @@ extension Tests {
         try interruptionChecks(root)
         draftTransitions()
         try capturePrivacy(root)
+        sharedMessages()
+        relaunchChat()
         try continuousChat()
         threadChecks()
         conversationLayout()
@@ -445,6 +447,99 @@ extension Tests {
 
     }
 
+    private static func sharedMessages() {
+        let k = Keyboard([Hit(name:"Calculator",kind:.app)])
+        let launcher = Desk(k.model)
+        launcher.display = { k.panel.bind($0) }
+        func openChat() {
+            let event = NSEvent.keyEvent(with:.keyDown, location:.zero, modifierFlags:.command,
+                timestamp:0, windowNumber:k.panel.windowNumber, context:nil, characters:"r",
+                charactersIgnoringModifiers:"r", isARepeat:false, keyCode:UInt16(kVK_ANSI_R))!
+            check(k.panel.performKeyEquivalent(with:event), "launcher handles Command R")
+        }
+        openChat()
+        let direct = launcher.active
+        check(direct.composingFirstMessage && k.finn.questions.isEmpty, "Command R opens chat on first launch")
+        launcher.newTask()
+        launcher.active.editField("ca")
+        openChat()
+        check(launcher.active === direct && direct.query.isEmpty && k.finn.questions.isEmpty,
+              "Command R from results opens the same thread without forwarding local input")
+        launcher.newTask()
+        launcher.messageFinn()
+        check(launcher.active === direct, "both shortcuts share one chat")
+        let backend = FakeFinn()
+        let desk = Desk(Model(index:[],backend:backend,files:FakeFiles()))
+        desk.local.messagesReader = { _ in }
+        var resolve: ((ThreadHistory?) -> Void)?
+        backend.readHistory = { _, callback in resolve = callback }
+        let pair = MessagePair(outgoing:.init(id:1),incoming:.init(id:2))
+        func phone(_ answer: String) -> ThreadHistory {
+            ThreadHistory(session:"dm",source:"photon",turns:[.init(question:"from phone",answer:answer,pair:pair)])
+        }
+        desk.messageFinn()
+        let thread = desk.active
+        thread.editField("and tomorrow?")
+        thread.enter()
+        check(backend.questions.isEmpty && backend.homeSends.isEmpty, "cannot send before home verification")
+        resolve?(phone("today"))
+        check(thread.query == "and tomorrow?" && thread.answer == "today", "home sync preserves draft")
+        thread.enter()
+        check(backend.questions.isEmpty && backend.homeSends == ["and tomorrow?"], "same DM receives just the follow-up")
+        backend.events.last?(.result("yes", "dm", 0))
+        desk.newTask()
+        desk.messageFinn()
+        resolve?(phone("later from phone"))
+        check(thread.answer == "later from phone" && thread.receipts[thread.answerID] == pair, "reopen refreshes from Messages")
+        desk.newTask()
+        desk.messageFinn()
+        resolve?(nil)
+        thread.editField("do not send")
+        thread.ask()
+        check(backend.homeSends.count == 1 && backend.questions.isEmpty && !thread.notice.isEmpty, "no fallback to another channel")
+        thread.editField("")
+        desk.messageFinn()
+        resolve?(phone("available again"))
+        thread.beginFind("", tabs: [])
+        let emptyHeight = thread.height
+        check(!thread.canSearchConnected, "empty connected search has no action")
+        thread.search("unmatchedphrase")
+        check(thread.canSearchConnected && thread.height > emptyHeight, "only reserve space for an actionable search")
+        thread.askEverywhere()
+        check(desk.active !== thread && thread.session == "dm" && backend.homeSends.count == 1 &&
+              backend.questions.count == 1, "connected search cannot overwrite or post to the shared chat")
+    }
+
+    private static func relaunchChat() {
+        let domain = "FlightdeckTests." + UUID().uuidString
+        let prefs = UserDefaults(suiteName: domain)!
+        defer { prefs.removePersistentDomain(forName: domain) }
+        let backend = FakeFinn()
+        func launch() -> Desk { Desk(Model(index: [], backend: backend, files: FakeFiles(), defaults: prefs)) }
+        do {
+            let first = launch()
+            first.messageFinn()
+            first.active.editField("hello")
+            first.active.enter()
+            backend.events.last?(.result("hi", "s", 0))
+            first.active.hide()
+        }
+        let second = launch()
+        check(second.active.session == nil && second.active.question.isEmpty, "restart opens private search")
+        second.messageFinn()
+        check(second.active.session == "s" && second.active.answer == "hi", "relaunch restores the saved conversation")
+        check(backend.questions == ["hello"], "restore never submits a prompt")
+        second.active.editField("again")
+        second.active.enter()
+        check(backend.sessions == [nil,"s"] && second.active.transcript.first?.answer == "hi", "reply continues after relaunch")
+        backend.events.last?(.result("yes", "s", 0))
+        second.newTask()
+        second.clearFinished()
+        let third = launch()
+        third.messageFinn()
+        check(third.active.session == nil, "clearing finished chats removes the saved reference")
+    }
+
     private static func continuousChat() throws {
         var gesture = LauncherGesture()
         check(gesture.event(pressed: true, at: 0) == .toggle, "first Space opens immediately")
@@ -465,6 +560,13 @@ extension Tests {
         k.panel.contentView?.layoutSubtreeIfNeeded()
         check(k.panel.queryField?.font?.pointSize == CGFloat(thread.preferences.textSize), "chat opens at message text size")
         try Proof.render(thread, "direct-chat")
+        for theme in ["light","dark"] {
+            let data = try Data(contentsOf: URL(fileURLWithPath:"dist/proof/direct-chat-\(theme).png"))
+            let image = NSBitmapImageRep(data:data)!
+            let x = image.pixelsWide/2
+            func shade(_ y: Int) -> CGFloat { image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.greenComponent }
+            check(abs(shade(8)-shade(image.pixelsHigh/2)) < 0.01, "one surface for empty chat in " + theme)
+        }
         for i in 0..<32 {
             thread.editField(i == 0 ? "notes" : "follow up")
             k.submit()
@@ -958,11 +1060,8 @@ extension Tests {
         history.select(paused.model)
         paused.submit()
         check(
-            paused.finn.questions.count == 1 && paused.model.query == "no"
-                && paused.model.notice.contains("expired"),
-            "expired paused draft requires explicit new session")
-        paused.key("\t", kVK_Tab)
-        check(paused.finn.questions.last == "no" && paused.finn.sessions == [nil, nil], "explicit restart")
+            paused.finn.questions.last == "no" && paused.finn.sessions == [nil, "s"],
+            "returning to a paused draft replies to its original conversation")
         let actions = Keyboard(apps)
         actions.type("calendar")
         actions.model.toggleActions()
@@ -1300,10 +1399,10 @@ extension Tests {
         archived.model.hide(at: hidden)
         archived.model.reopen(at: hidden.addingTimeInterval(181))
         check(
-            !archived.model.canFollowUp && archiveDesk.active.fieldOnly
+            archived.model.canFollowUp && archiveDesk.active.fieldOnly
                 && archiveDesk.models.contains { $0.answer == "Done" },
-            "expired answer is history")
-        let unseen = Keyboard()
+            "returning to search keeps the underlying thread resumable")
+        let unseen = Keyboard([Hit(name:"Calculator",kind:.app)])
         let unseenDesk = Desk(unseen.model)
         unseen.type("draft an outline")
         unseen.submit()
@@ -1313,6 +1412,12 @@ extension Tests {
         check(
             unseenDesk.active === unseen.model && unseen.model.answer == "Ready",
             "unread result survives expiry")
+        unseen.type("ca")
+        check(unseen.model.inConversation && unseen.model.replying && unseen.model.rows.isEmpty,
+              "ca under an unread answer never becomes Calculator after timeout")
+        unseen.submit()
+        check(unseen.finn.sessions == [nil,"s"] && unseen.finn.questions.last == "ca",
+              "Return after timeout continues the original chat")
         let pending = Keyboard()
         let pendingDesk = Desk(pending.model)
         pending.type("organize documents")

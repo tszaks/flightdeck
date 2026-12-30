@@ -100,8 +100,7 @@ struct LauncherView: View {
             return "Filter " + tool.title.lowercased()
         }
         if model.hasAttachment { return "What would you like to know?" }
-        if model.expiredReply { return "Start a new conversation" }
-        if model.replying { return "Message Finn" }
+        if model.inConversation || model.replying { return "Message Finn" }
         if model.showsFirstLaunchHints { return "Search your Mac" }
         return model.canFollowUp ? "Message Finn" : "Search"
     }
@@ -172,7 +171,7 @@ struct LauncherView: View {
             .padding(.trailing,chat ? 14 : 22)
             .frame(height: busy ? (waiting ? 34 : 0) : (chat ? 44 : 68))
             .background {
-                if chat && !busy { RoundedRectangle(cornerRadius: 16,style:.continuous).fill(.primary.opacity(0.065)) }
+                if chat && !composing && !busy { RoundedRectangle(cornerRadius: 16,style:.continuous).fill(.primary.opacity(0.065)) }
             }
             .padding(.horizontal,chat && !waiting ? 12 : 0).padding(.bottom,chat ? 12 : 0)
             .fixedSize(horizontal:false,vertical:true).layoutPriority(3)
@@ -594,8 +593,9 @@ final class LauncherPanel: NSPanel {
             case "k": model.toggleActions(); return true
             case "y": model.perform(.preview); return true
             case "c" where event.modifierFlags.contains(.option): model.perform(.copy); return true
-            case "r" where model.fieldOnly && model.query.isEmpty:
-                model.desk?.resumeConversation()
+            case "r" where !model.inConversation && !model.hasAttachment && !model.actions && model.preview == nil:
+                model.desk?.messageFinn()
+                focusInput()
                 return true
             case "r" where model.canFollowUp:
                 model.replying = true

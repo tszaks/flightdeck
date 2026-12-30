@@ -24,6 +24,8 @@ enum Proof {
                 } ?? -1
             }
             let dots = bottom(85), message = bottom(185)
+            let avatar = (26...44).map(bottom).max() ?? -1
+            Tests.check(abs(avatar - dots) < 12*scale, "avatar follows typing dots in " + theme)
             Tests.check(message > 0 && dots > message + 20*scale, "typing dots below the latest progress message in " + theme)
         }
         let report = "Here’s the breakdown.\n\n  12 scheduled check-ins\n  3 follow-ups with people who asked for another time to talk later this week\n  1 change of plan\n\nThat makes 16."

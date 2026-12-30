@@ -91,12 +91,22 @@ final class Desk {
 
     private(set) weak var thread: Model?
 
+    private let bookmark = "FinnThreadSession"
+    func rememberThread(_ model: Model) {
+        guard thread === model, !model.sharedHome, let session = model.session else { return }
+        model.defaults?.set(session, forKey: bookmark)
+    }
+
     // Only an explicit double press pins a conversation. Search drafts and
     // pending decisions never become outgoing messages.
     func messageFinn() {
+        let saved = active.defaults?.string(forKey: bookmark)
+        let useProfile = local.messagesReader != nil
         let destination: Model
         if let thread, models.contains(where: { $0 === thread }) {
             destination = thread
+        } else if useProfile || saved != nil {
+            destination = blankTask()
         } else if active.inConversation && (active.running || active.session != nil) {
             destination = active
         } else if let lastConversation, lastConversation.canFollowUp,
@@ -111,14 +121,12 @@ final class Desk {
             destination.replying = true
             destination.search("")
         }
+        if destination.sharedHome || destination.session == nil && (useProfile || saved != nil) {
+            destination.restoreThread(saved ?? "")
+        } else {
+            rememberThread(destination)
+        }
         destination.resize()
-    }
-
-    func resumeConversation() {
-        guard active.fieldOnly, active.query.isEmpty, let lastConversation,
-              models.contains(where: { $0 === lastConversation }), lastConversation.canFollowUp else { return }
-        select(lastConversation)
-        if active.canFollowUp { active.replying = true }
     }
 
     func newTask() {
@@ -188,8 +196,13 @@ final class Desk {
         if active.tool?.key == "tasks" { active.showTasks() }
     }
     func clearFinished() {
+        let previousThread = thread
         archived.removeAll()
         models.removeAll { $0 !== active && !$0.running && $0.control == nil && $0.pausedDraft.isEmpty && $0.attachment == nil && $0.target == nil }
+        if let previousThread, !models.contains(where: { $0 === previousThread }) {
+            active.defaults?.removeObject(forKey: bookmark)
+            thread = nil
+        }
         update()
     }
 }
@@ -241,11 +254,17 @@ extension Model {
                     symbol: model.running
                         ? "ellipsis.circle" : model.control != nil ? "exclamationmark.bubble" : "checkmark.circle"
                 ) { [weak model] owner in
-                    if let model { owner.desk?.select(model) }
+                    if let model {
+                        if owner.desk?.thread === model { owner.desk?.messageFinn() }
+                        else { owner.desk?.select(model) }
+                    }
                 })
         }
         if local.messagesReader != nil {
-            items.append(ToolItem(title:"Continue from Messages", detail:"Preview last exchange",symbol:"message") {
+            items.append(ToolItem(title:"Message Finn", detail:"Open shared conversation",symbol:"bubble.left") {
+                $0.desk?.messageFinn()
+            })
+            items.append(ToolItem(title:"Preview Messages", detail:"Copy last exchange into a separate request",symbol:"message") {
                 $0.previewMessages()
             })
         }

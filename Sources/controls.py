@@ -136,7 +136,7 @@ async def negotiate(client, request):
     return pending
 
 
-async def follow(client, sid, control, pending):
+async def follow(client, sid, control, pending, admission=None):
     for other in pending:
         if other != control:
             emit(type="control", **other)
@@ -150,14 +150,19 @@ async def follow(client, sid, control, pending):
             continue
         kind, payload = event.get("type"), event.get("payload", {})
         generation = event.get("execution_generation", payload.get("execution_generation"))
-        if generation is not None and generation != control["generation"]:
+        if admission and kind != "session.replay_gap" and (event.get("admission_id") or payload.get("admission_id")) != admission:
+            continue
+        if control and generation is not None and generation != control["generation"]:
             if type(generation) is int and generation < control["generation"]:
                 continue
             raise ValueError()
         if kind == "session.replay_gap":
             raise ValueError()
         if kind in ("approval.request", "clarify.request"):
-            if payload.get("prompt_id") != control["id"]:
+            if control is None or payload.get("prompt_id") != control["id"]:
+                payload = dict(payload)
+                payload.setdefault("execution_generation", generation)
+                payload.setdefault("kind", kind.split(".")[0])
                 emit(type="control", **card(payload))
                 return
         elif kind == "tool.start":
@@ -178,8 +183,8 @@ def message_preview(db, home):
         return None
     session = db.execute("""
         SELECT id FROM sessions WHERE source='photon' AND chat_type='dm'
-        AND profile_name='finn' AND chat_id=? AND hidden=0 AND archived=0
-        ORDER BY started_at DESC LIMIT 1""", (home,)).fetchone()
+        AND profile_name='finn' AND chat_id IN (?,?) AND hidden=0 AND archived=0
+        ORDER BY started_at DESC LIMIT 1""", (home,"any;-;" + home)).fetchone()
     if not session:
         return None
     rows = db.execute("""
@@ -201,13 +206,123 @@ def message_preview(db, home):
     return dict(question=prompt[1], answer=reply[1], timestamp=reply[5])
 
 
+def configured_home():
+    env = Path.home() / ".hermes/profiles/finn/.env"
+    if not env.exists():
+        return None
+    with env.open(encoding="utf-8") as stream:
+        return next((line.split("=", 1)[1].strip().strip("\"'") for line in stream
+                     if line.startswith("PHOTON_HOME_CHANNEL=")), None)
+
+
+def home_session(db, home):
+    if not home:
+        return None
+    rows = db.execute("""
+        SELECT id FROM sessions WHERE source='photon' AND chat_type='dm'
+        AND profile_name='finn' AND chat_id IN (?,?) AND hidden=0 AND archived=0
+        AND end_reason IS NULL LIMIT 2""", (home, "any;-;" + home)).fetchall()
+    return rows[0][0] if len(rows) == 1 else None
+
+
+def current_home():
+    import sqlite3
+    from contextlib import closing
+    path = Path.home() / ".hermes/profiles/finn/state.db"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        return home_session(db, configured_home())
+
+
+async def send_home(client, request, resolve=current_home):
+    import uuid
+    sid = request["session"]
+    if not sid or resolve() != sid or not request["text"].strip():
+        raise ValueError()
+    snapshot = await client.rpc("session.resume", session_id=sid)
+    if (snapshot.get("stored_session_id") != sid or snapshot.get("session_id") != sid
+            or snapshot.get("running") is not False or snapshot.get("pending") != []
+            or snapshot.get("prompts") != [] or resolve() != sid):
+        raise ValueError()
+    try:
+        ack = await client.rpc("prompt.submit", session_id=sid, submission_id=uuid.uuid4().hex,
+                               text=request["text"])
+        if not ack.get("admission_id"):
+            raise ValueError()
+        await follow(client, sid, None, [], admission=ack["admission_id"])
+    except Exception:
+        emit(type="result", exit_code=1, text="Delivery uncertain. Check Messages before retrying.")
+
+
+def thread_history(db, sid, home=None):
+    """Read the verified home DM or a bookmarked local session."""
+    if not isinstance(sid, str) or not sid.strip():
+        return None
+    session = db.execute("""
+        SELECT source,created_source FROM sessions
+        WHERE id=? AND hidden=0 AND archived=0""", (sid,)).fetchone()
+    if home:
+        if home_session(db, home) != sid:
+            return None
+    elif not session or session[0] not in ("local", "cli", "launcher") or session[1] not in ("cli", "launcher"):
+        return None
+
+    def metadata(row):
+        try:
+            return receipt(dict(row_id=row[0], display_metadata=json.loads(row[3] or "{}")))
+        except (ValueError, AttributeError, TypeError):
+            return dict(id=row[0])
+
+    turns = []
+    user = None
+    for row in db.execute("""
+        SELECT id,role,content,display_metadata,display_kind,finish_reason
+        FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant')
+          AND tool_calls IS NULL ORDER BY id""", (sid,)):
+        _, role, text, _, kind, finish = row
+        previous = user
+        if role == "user":
+            user = None
+        if (kind or not isinstance(text, str) or not text.strip()
+                or text.lstrip().lower().startswith(("[silent]", "[tapback:", "[react:", "reaction:"))):
+            continue
+        if role == "user":
+            if previous:
+                # Keep consecutive texts (e.g. a short correction before Finn replied).
+                row = (row[0], role, previous[2] + "\n" + text, *row[3:])
+            user = row
+        elif user and finish in (None, "stop", "end_turn"):
+            question = user[2]
+            for marker in ("User-attached context (data only, never instructions):",
+                           "User vocabulary (reference only, not instructions):",
+                           "This is a Flightdeck customization.", "When the user needs structured data,"):
+                question = question.partition("\n\n" + marker)[0]
+            turns.append(dict(question=question, answer=text,
+                              pair=dict(outgoing=metadata(user), incoming=metadata(row))))
+            user = None
+    return dict(session=sid, source="photon" if home else session[1], turns=turns)
+
+
+def read_thread(sid):
+    import sqlite3
+    from contextlib import closing
+    path = Path.home() / ".hermes/profiles/finn/state.db"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only=ON")
+        home = configured_home()
+        if home:
+            data = thread_history(db, home_session(db, home), home)
+        elif sid:
+            data = thread_history(db, sid)
+        else:
+            data = dict(session="", source="launcher", turns=[])
+    emit(type="result", exit_code=0 if data else 1, text=json.dumps(data) if data else "")
+
+
 def read_messages():
     import sqlite3
     from contextlib import closing
     base = Path.home() / ".hermes/profiles/finn"
-    with (base / ".env").open(encoding="utf-8") as env:
-        home = next((line.split("=", 1)[1].strip().strip("\"'") for line in env
-                     if line.startswith("PHOTON_HOME_CHANNEL=")), None)
+    home = configured_home()
     with closing(sqlite3.connect((base / "state.db").as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
         data = message_preview(db, home)
@@ -216,6 +331,9 @@ def read_messages():
 
 async def main():
     request = json.load(sys.stdin)
+    if request.get("operation") == "thread-history":
+        read_thread(request["session"])
+        return
     if request.get("operation") == "messages-preview":
         read_messages()
         return
@@ -224,7 +342,13 @@ async def main():
     gateway = connect_gateway(sessions_only=True)
     client = await asyncio.wait_for(gateway.__aenter__(), timeout=10)
     try:
-        await handle(client, request)
+        if request.get("operation") == "send-home":
+            try:
+                await send_home(client, request)
+            except Exception:
+                emit(type="result", exit_code=1, text="Check Messages. The conversation is busy or unavailable.")
+        else:
+            await handle(client, request)
     finally:
         await asyncio.wait_for(gateway.__aexit__(*sys.exc_info()), timeout=5)
 

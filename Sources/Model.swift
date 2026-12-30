@@ -161,6 +161,57 @@ final class Model: ObservableObject {
     }
 
 
+    private(set) var sharedHome = false
+    @Published private var restoringHistory = false
+    @Published private var historyUnavailable = false
+
+    func restoreThread(_ saved: String) {
+        guard let reader = backend as? ThreadReader, !running, control == nil, !restoringHistory else { return }
+        restoringHistory = true
+        historyUnavailable = false
+        reader.history(saved) { [weak self] result in
+            guard let self, let desk = self.desk, desk.thread === self else { return }
+            defer { self.restoringHistory = false; self.resize() }
+            guard let result, !self.running, self.control == nil,
+                  result.source == "photon" || (!self.sharedHome && result.session == saved) else {
+                self.historyUnavailable = true
+                return
+            }
+            guard !result.session.isEmpty else { return }
+            // Drafts and attachments belong to the conversation they were composed in.
+            if let old = self.session, old != result.session, !self.query.isEmpty || self.hasAttachment {
+                self.historyUnavailable = true
+                return
+            }
+            self.sharedHome = result.source == "photon"
+            self.session = result.session
+            var pairs: [UUID:MessagePair] = [:]
+            var history = result.turns.map { item in
+                let id = UUID()
+                pairs[id] = item.pair
+                let (answer, card) = Card.parse(item.answer)
+                var links = Results.rows(answer)
+                for link in card?.links ?? [] where !links.contains(where: { $0.url == link.url }) {
+                    links.append(link)
+                }
+                return ConversationTurn(id:id, question:item.question, answer:answer, displayText:answer,
+                    card:card, checked:[], links:links, height:self.bubbleHeight(item.question) + self.bubbleHeight(answer) + 10)
+            }
+            let last = history.popLast()
+            self.receipts = pairs
+            self.transcript = history
+            self.answerID = last?.id ?? UUID()
+            self.question = last?.question ?? ""
+            self.answer = last?.answer ?? ""
+            self.status = last == nil ? "" : "Finn"
+            self.card = last?.card
+            self.links = last?.links ?? []
+            self.linkIndex = 0
+            self.checked = []
+            self.completed = last != nil
+        }
+    }
+
     private func beginQuestion(_ text: String, continuing: Bool) {
         previous = nil
         if continuing, session != nil {
@@ -189,8 +240,6 @@ final class Model: ObservableObject {
     var pausedIntent = DraftIntent()
     private var sentIntent = DraftIntent()
     var draftIntent: DraftIntent { tool == nil ? intent : toolIntent }
-    private var expiredSession = false
-    var expiredReply: Bool { expiredSession && replying && control == nil }
     private var invalidNote: Bool {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return control == nil && Definition.isNote(text) && Definition.parse(text) == nil
@@ -204,7 +253,7 @@ final class Model: ObservableObject {
     var requiresExplicitAsk:Bool {
         guard control == nil, finnFallback || replying || hasAttachment else { return false }
         let q = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        return !q.isEmpty && (expiredReply || intent.blockedReturn || waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") || q.contains("://") || q.contains("@") ||
+        return !q.isEmpty && (intent.blockedReturn || waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") || q.contains("://") || q.contains("@") ||
             q.range(of:#"\.([A-Za-z0-9]{1,12})$"#,options:.regularExpression) != nil ||
             q.allSatisfy { $0.isNumber || " ()+-*/÷×.".contains($0) } ||
             invalidNote || LocalState.sensitive(q, allowDates:true))
@@ -224,6 +273,14 @@ final class Model: ObservableObject {
     }
     func askEverywhere() {
         guard findMode,canSearchConnected else { return }
+        if let desk, desk.thread === self, desk.active === self {
+            let term = query
+            closeTool()
+            desk.newTask()
+            desk.active.beginFind(term, tabs: [])
+            desk.active.askEverywhere()
+            return
+        }
         beginQuestion("Find · "+query, continuing:false)
         canSave = false
         lastTool = nil
@@ -264,8 +321,9 @@ final class Model: ObservableObject {
     var settingsWarning = ""
     @Published var warning = ""
     var notice: String {
+        if restoringHistory { return "Opening conversation…" }
+        if historyUnavailable { return "Couldn’t open Finn’s conversation. Double-press to retry." }
         if selectionLost { return "That file is no longer available. Use ↑ or ↓ to choose another result." }
-        if expiredReply { return "Session expired. Press Tab to start a new conversation." }
         if intent.blockedReturn && requiresExplicitAsk { return "Press Tab to send this to Finn" }
         return warning
     }
@@ -430,7 +488,7 @@ final class Model: ObservableObject {
             if tool.card != nil { return 450 }
             let row = tool.key == "tray" || tool.key == "screenshots" ? 73 : rowHeight+1
             let detail: CGFloat = tool.message.isEmpty ? 0 : (tool.message.count > 52 ? 52 : 30)
-            let extra: CGFloat = findMode ? 34 : 0
+            let extra: CGFloat = findMode && canSearchConnected ? 34 : 0
             return min(460, 139 + detail + extra + row * CGFloat(max(1,visibleItems.count)))
         }
         if hasAttachment { return 68 }
@@ -521,7 +579,7 @@ final class Model: ObservableObject {
 
     func editField(_ text: String) {
         if control == nil && text.isEmpty { replying = desk?.thread === self && !running }
-        else if canFollowUp || (running && inConversation && pendingReply == nil) { replying = true }
+        else if inConversation && pendingReply == nil { replying = true }
         if shelf != nil {
             // Editing a draft must not close the picker or submit without its marked items.
             generation += 1
@@ -943,6 +1001,12 @@ final class Model: ObservableObject {
     }
 
     func ask() {
+        guard !restoringHistory && !historyUnavailable else { return }
+        if replying && session == nil && !running && status == "Saved result" {
+            warning = "This saved result has no active session. Double-press to message Finn."
+            resize()
+            return
+        }
         if tool?.key == "messages" { continueMessages(); return }
         if shelf != nil || actions || preview != nil || handleLocalNote() { return }
         if let fileTarget, !fileTarget.current {
@@ -1100,7 +1164,6 @@ final class Model: ObservableObject {
     }
 
     private func start(text: String?, pending: Control? = nil, detached: String? = nil) {
-        expiredSession = false
         pendingReply = pending
         replyDelivered = false
         clearStream()
@@ -1180,6 +1243,7 @@ final class Model: ObservableObject {
                 self.releaseSubmission()
                 if code == 0 {
                     self.completed = true
+                    self.desk?.rememberThread(self)
                     (self.answer,self.card) = Card.parse(self.answer)
                     self.links = Results.rows(self.answer)
                     if let card = self.card {
@@ -1200,6 +1264,9 @@ final class Model: ObservableObject {
             if pending != nil || detached != nil {
                 guard let session else { throw CocoaError(.fileNoSuchFile) }
                 stop = try backend.respond(session:session, control:pending, reply:text, receive:receive)
+            } else if sharedHome, let text {
+                guard let service = backend as? HomeSender, let session else { throw CocoaError(.fileReadUnknown) }
+                stop = try service.sendHome(text, session:session, receive:receive)
             } else if let text {
                 stop = try backend.run(text,session:session,receive:receive)
             } else { throw CocoaError(.fileNoSuchFile) }
@@ -1266,14 +1333,8 @@ final class Model: ObservableObject {
         }
         followUpDraft = ""
         searchDraft = ""
-        if desk?.thread === self { return }
-        if desk != nil && !question.isEmpty {
-            if control == nil {
-                expiredSession = true
-                session = nil
-            }
-            return
-        }
+        // Expire temporary data, never detach an answer from its reply destination.
+        if desk?.thread === self || (desk != nil && !question.isEmpty) { return }
         control = nil
         replying = false
         links = []
@@ -1314,8 +1375,7 @@ final class Model: ObservableObject {
 
     func reopen(at now: Date = Date(), fromLauncher: Bool = true) {
         expireIfNeeded(now)
-        // Reopening a read answer is a new search. The previous task keeps
-        // its original three-minute deadline, including while search is open.
+        // A read answer stays resumable in Activity while the launcher opens search.
         if fromLauncher, closed != nil, !running, !unread, control == nil, (!question.isEmpty || desk?.thread === self),
            followUpDraft.isEmpty, searchDraft.isEmpty, pausedDraft.isEmpty, !hasAttachment,
            query.isEmpty, let desk, desk.active === self {

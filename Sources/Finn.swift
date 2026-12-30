@@ -246,3 +246,59 @@ struct MessagesExchange: Codable, Equatable {
         } catch { completion(nil) }
     }
 }
+
+struct ThreadHistory: Decodable {
+    struct Turn: Decodable {
+        let question: String
+        let answer: String
+        let pair: MessagePair
+    }
+    let session: String
+    let source: String
+    let turns: [Turn]
+}
+
+protocol HomeSender {
+    func sendHome(_ text: String, session: String, receive: @escaping (Event) -> Void) throws -> () -> Void
+}
+
+extension Hermes: HomeSender {
+    func sendHome(_ text: String, session: String, receive: @escaping (Event) -> Void) throws -> () -> Void {
+        guard let script = Bundle.main.url(forResource:"controls", withExtension:"py") else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let input = try JSONEncoder().encode(["operation":"send-home", "session":session, "text":text])
+        let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
+        return try launch(python, ["-IB",script.path], input:input, receive:receive)
+    }
+}
+
+protocol ThreadReader {
+    func history(_ session: String, completion: @escaping (ThreadHistory?) -> Void)
+}
+
+extension Hermes: ThreadReader {
+    func history(_ session: String, completion: @escaping (ThreadHistory?) -> Void) {
+        guard let script = Bundle.main.url(forResource:"controls", withExtension:"py"),
+              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session])
+        else { completion(nil); return }
+        let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
+        var finished = false
+        do {
+            _ = try launch(python, ["-IB",script.path], input:input) { event in
+                guard !finished, case .result(let text,_,let code) = event else { return }
+                finished = true
+                guard code == 0 else { completion(nil); return }
+                DispatchQueue.global(qos:.userInitiated).async {
+                    let history = try? JSONDecoder().decode(ThreadHistory.self, from:Data(text.utf8))
+                    DispatchQueue.main.async {
+                        guard let history, history.source == "photon" ? !history.session.isEmpty :
+                              (history.session == session && ["cli","launcher"].contains(history.source)) else { completion(nil); return }
+                        if history.source == "cli" { routes.cliSessions.insert(session) }
+                        completion(history)
+                    }
+                }
+            }
+        } catch { completion(nil) }
+    }
+}

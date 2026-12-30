@@ -34,6 +34,8 @@ final class FakeFinn: FinnBackend, ReactionBackend {
     var stops = 0
     var unavailable = false
     var questions = [String]()
+    var homeSends = [String]()
+    var readHistory: ((String, @escaping (ThreadHistory?) -> Void) -> Void)?
     var pending: Control?
     var replies = [String]()
     func respond(session: String, control: Control?, reply: String?, receive: @escaping (Event) -> Void) throws -> () -> Void {
@@ -275,5 +277,24 @@ struct Tests {
         stop()
         while !exited && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         check(exited, "Stop terminates the local child")
+    }
+}
+
+extension FakeFinn: ThreadReader, HomeSender {
+    func history(_ session: String, completion: @escaping (ThreadHistory?) -> Void) {
+        if let readHistory { readHistory(session,completion); return }
+        guard !unavailable, let rows = reactionRows[session] else { completion(nil); return }
+        let turns = rows.compactMap { key, pair -> ThreadHistory.Turn? in
+            let parts = key.split(separator:"\n",maxSplits:1)
+            guard parts.count == 2 else { return nil }
+            return .init(question:String(parts[0]),answer:String(parts[1]),pair:pair)
+        }.sorted { $0.pair.incoming.id < $1.pair.incoming.id }
+        completion(ThreadHistory(session:session, source:"cli", turns:turns))
+    }
+    func sendHome(_ text: String, session: String, receive: @escaping (Event) -> Void) throws -> () -> Void {
+        guard !unavailable, session == "dm", pending == nil else { throw CocoaError(.fileReadUnknown) }
+        homeSends.append(text)
+        events.append(receive)
+        return { self.stops += 1 }
     }
 }

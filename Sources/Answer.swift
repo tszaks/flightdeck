@@ -591,12 +591,10 @@ struct Conversation: View {
                             .launcherSelection(selected, tint: model.preferences.selectionTint)
                             .id(current ? AnyHashable(i) : AnyHashable(hit.id + turn.id.uuidString))
                         }
+                        if current && model.showsProgressDots {
+                            TypingBubble(active: !model.hidden).padding(.top, 4).help(model.status)
+                        }
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if current && model.showsProgressDots {
-                    TypingBubble(active: !model.hidden)
-                        .padding(.leading, 40)
-                        .help(model.status)
                 }
             }
         }

@@ -15,6 +15,8 @@ Requires **macOS 26 or later** on Apple silicon or Intel. Open the signed and no
 
 Press **⌥ Space**. Try `act mon`, `15 km to mi`, or `timer 15m`. Type `tools` to explore. Flightdeck lives in the menu bar and leaves Spotlight’s ⌘ Space shortcut alone.
 
+Hold your launcher modifier and tap Space twice to [message Finn](docs/Guide.md). If you configured a Photon home contact, this continues the same private conversation through Hermes.
+
 ### Build from source
 
 Use Xcode 26 or later. The build uses SwiftUI and AppKit without third-party Swift packages.
@@ -44,6 +46,7 @@ The screenshots use sample data. Actual results depend on the apps, permissions,
 | ⌥ Space | Show or hide Flightdeck |
 | ↑ ↓ · Return | Select and open a result |
 | ⌘ K · ⌘ Y | File actions · Quick Look |
+| ⌘ R | Message Finn from search |
 | ⌘ F | Search apps, files, tabs and conversations |
 | ⌘ J | Choose context to share with Finn |
 | ⌘ N · ⌘ B | New task · Activity |
