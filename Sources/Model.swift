@@ -3,6 +3,7 @@ import SwiftUI
 final class Model: ObservableObject {
     weak var desk: Desk?
     var local = LocalState()
+    var playback = Playback()
     var activity: ()->Void = {}
     var unread = false
     var savedDraft = ""

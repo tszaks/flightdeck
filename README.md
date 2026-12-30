@@ -48,6 +48,7 @@ The screenshots use sample data. Actual results depend on the apps, permissions,
 
 - **Finn** uses a local `hermes` executable and a profile named `finn`. Configure your own provider and tools. The app expects stream JSON, session resume, and a compatible local gateway for inline approvals. See [backend requirements](docs/Guide.md#backend-and-checks).
 - **Browser tabs** use Aside by default. Enable **Include tabs outside Aside** in Settings for Safari, Chrome, Brave and Edge.
+- **Music** controls Spotify and Apple Music through macOS Automation. Type `spotify` or `apple music` to pick a player. No developer key is required.
 - **Tray** reads [Tray for Mac](https://github.com/zachpogrob/tray-mac) capture history on request. Tray is installed separately.
 - **Settings** reload from `~/Library/Application Support/Flightdeck/settings.json`. See the [versioned settings reference](Settings.md) for shortcuts, appearance and search scopes.
 

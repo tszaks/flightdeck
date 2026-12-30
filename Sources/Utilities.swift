@@ -110,7 +110,7 @@ extension Model {
         case "tabs": tabs()
         case "wifi": networks()
         case "airpods": bluetooth()
-        case "music": music()
+        case "music", "spotify", "apple music": music(key)
         case "volume":
             tool?.items = [0, 10, 25, 50, 75, 100].map { n in
                 ToolItem(title: n == 0 ? "Mute" : "\(n)%", symbol: "speaker.wave.2") { model in
@@ -288,37 +288,6 @@ extension Model {
                 self.tool?.items = items
             }
             self.resize()
-        }
-    }
-
-    private func music() {
-        let id = "com.apple.Music"
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else {
-            tool?.items = [
-                ToolItem(title: "Open Music", symbol: "music.note") { model in
-                    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-                        NSWorkspace.shared.open(url)
-                        model.dismiss()
-                    }
-                }
-            ]
-            return
-        }
-        let prefix = "tell application id \"com.apple.Music\" to "
-        tool?.message =
-            AppleEvents.run(prefix + "get (name of current track) & \" — \" & (artist of current track)")?
-            .stringValue ?? "No track available. Check Automation access."
-        tool?.items = [
-            ("Play or pause", "playpause", "playpause"), ("Next", "forward.end", "next track"),
-            ("Previous", "backward.end", "previous track"),
-        ].map { label, symbol, command in
-            ToolItem(title: label, symbol: symbol) { model in
-                if AppleEvents.run(prefix + command) == nil {
-                    model.tool?.message = "Couldn’t control Music."
-                } else {
-                    model.music()
-                }
-            }
         }
     }
 

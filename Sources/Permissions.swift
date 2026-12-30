@@ -38,7 +38,7 @@ final class AccessCenter: NSObject, ObservableObject {
     private let calendar = EKEventStore()
     private var bluetooth: CBCentralManager?
     @Published var includeOthers = false
-    var targets: [(String,String)] { (TabRecord.sources(includeOthers:includeOthers) + [("Music","com.apple.Music")])
+    var targets: [(String,String)] { (TabRecord.sources(includeOthers:includeOthers) + Player.allCases.map { ($0.name,$0.rawValue) })
         .filter { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.1) != nil }
     }
 
@@ -157,7 +157,7 @@ struct PermissionView: View {
                 }
                 Section("Automation · open each app before requesting") {
                     ForEach(center.targets, id: \.1) { name, id in
-                        row(name, name == "Music" ? "Playback controls" : "List and switch tabs", "Automation")
+                        row(name, Player(rawValue:id) != nil ? "Playback controls" : "List and switch tabs", "Automation")
                     }
                 }
             }.formStyle(.grouped)

@@ -32,7 +32,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>NSDocumentsFolderUsageDescription</key><string>Find and open files in Documents.</string>
 <key>NSDownloadsFolderUsageDescription</key><string>Show downloaded files and AirDrops.</string>
 <key>NSCalendarsFullAccessUsageDescription</key><string>Show today’s events and meeting links when you open Calendar.</string>
-<key>NSAppleEventsUsageDescription</key><string>Switch tabs and control Music when you choose those tools.</string>
+<key>NSAppleEventsUsageDescription</key><string>Switch tabs and control Spotify or Apple Music when you choose those tools.</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>See and connect your paired audio devices on request.</string>
 <key>NSLocationUsageDescription</key><string>Identify nearby Wi-Fi networks when you choose Wi-Fi.</string>
 <key>NSLocationWhenInUseUsageDescription</key><string>Identify nearby Wi-Fi networks when you choose Wi-Fi.</string>

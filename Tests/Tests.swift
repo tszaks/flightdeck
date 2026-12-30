@@ -117,6 +117,7 @@ struct Tests {
         try features()
         try discovery()
         everyday()
+        playbackTests()
         interruptions()
         try processTest()
         if failures > 0 { exit(1) }

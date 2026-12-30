@@ -14,6 +14,7 @@ struct Command: Equatable {
         ("clipboard", "Clipboard history", "clipboard"), ("windows", "Switch windows", "macwindow.on.rectangle"),
         ("tabs", "Browser tabs", "rectangle.stack"), ("wifi", "Wi-Fi networks", "wifi"),
         ("airpods", "AirPods & Bluetooth", "airpodspro"), ("music", "Music controls", "music.note"),
+        ("spotify", "Spotify controls", "music.note"), ("apple music", "Apple Music controls", "music.note"),
         ("find","Search everywhere","magnifyingglass"), ("memory","My vocabulary","bookmark"),
         ("permissions", "Permissions", "hand.raised"),
         ("tasks", "Finn activity", "tray"), ("attach", "Attach context", "paperclip"),
@@ -22,6 +23,7 @@ struct Command: Equatable {
     static func find(_ raw: String) -> Command? {
         let q = raw.lowercased()
         guard !q.isEmpty else { return nil }
+        if q == "apple music" { return Command(key:q,title:"Apple Music controls",symbol:"music.note") }
         if let seconds = duration(q) {
             return Command(key: q, title: "Start " + clock(seconds) + " timer", symbol: "timer", detail: "Start")
         }
