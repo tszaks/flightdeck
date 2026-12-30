@@ -46,7 +46,7 @@ struct ToolView: View {
                     Button("Clear filter") { model.search("") }
                 }.padding(.horizontal,10)
             } else if !tool.message.isEmpty {
-                Text(verbatim: tool.message).lineLimit(2).truncationMode(.middle).foregroundStyle(.secondary).padding(.horizontal, 10)
+                Text(verbatim: tool.message).lineLimit(2).truncationMode(.middle).help(tool.message).foregroundStyle(.secondary).padding(.horizontal, 10)
             }
             if let card = tool.card {
                 ReadingPane { CardView(card: card, draft: { _ in }).padding(.horizontal, 12) }
@@ -88,7 +88,7 @@ struct ToolView: View {
                                                     Thumbnail(url: url).frame(width: 102, height: 60).clipShape(
                                                         RoundedRectangle(cornerRadius: 6))
                                                 } else {
-                                                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                                                    Image(nsImage: PanelIcons.shared.image(for:url))
                                                         .resizable().frame(width: 28, height: 28)
                                                 }
                                             } else {
@@ -98,13 +98,13 @@ struct ToolView: View {
                                                 .system(size: CGFloat(model.preferences.textSize)))
                                             Spacer()
                                             Text(verbatim: item.detail).lineLimit(1).opacity(0.8)
-                                            if index == model.toolIndex && !model.selectionLost { Image(systemName: "return") }
+                                            Image(systemName: "return").opacity(index == model.toolIndex && !model.selectionLost ? 1 : 0).accessibilityHidden(true)
                                         }.padding(.horizontal, 12).frame(
                                             height: tool.key == "screenshots" || item.asset != nil
                                                 ? 72 : model.rowHeight
                                         )
                                         .contentShape(Rectangle())
-                                    }.buttonStyle(.plain).id(index)
+                                    }.buttonStyle(.plain).id(index).help([item.title,item.detail].filter { !$0.isEmpty }.joined(separator:" · "))
                                         .foregroundStyle(
                                             index == model.toolIndex && !model.selectionLost ? model.preferences.selectionText : .primary
                                         )
@@ -121,24 +121,50 @@ struct ToolView: View {
     }
 }
 
+enum ThumbnailLoader {
+    static let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .utility
+        return queue
+    }()
+
+    static func load(_ url: URL, fit: Bool) -> CGImage? {
+        if let values = try? url.resourceValues(forKeys:[.ubiquitousItemDownloadingStatusKey]),
+           values.ubiquitousItemDownloadingStatus == .notDownloaded { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL,nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source,0,[
+            kCGImageSourceCreateThumbnailFromImageAlways:true,
+            kCGImageSourceThumbnailMaxPixelSize:fit ? 640 : 220,
+            kCGImageSourceCreateThumbnailWithTransform:true,
+            kCGImageSourceShouldCacheImmediately:true
+        ] as CFDictionary)
+    }
+}
+
 struct Thumbnail: View {
     let url: URL
+    var fit = false
     @State private var image: NSImage?
+    @State private var job: BlockOperation?
     var body: some View {
         Group {
-            if let image { Image(nsImage: image).resizable().scaledToFill() } else { Image(systemName: "photo") }
-        }.task(id: url) {
-            image = await Task.detached(priority: .utility) {
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                    let cg = CGImageSourceCreateThumbnailAtIndex(
-                        source, 0,
-                        [
-                            kCGImageSourceCreateThumbnailFromImageAlways: true,
-                            kCGImageSourceThumbnailMaxPixelSize: 220,
-                        ] as CFDictionary)
-                else { return nil as NSImage? }
-                return NSImage(cgImage: cg, size: .zero)
-            }.value
-        }
+            if let image { Image(nsImage:image).resizable().aspectRatio(contentMode:fit ? .fit : .fill) }
+            else { Image(systemName:"photo") }
+        }.onChange(of:url,initial:true) { _,current in
+            job?.cancel()
+            image = nil
+            let operation = BlockOperation()
+            job = operation
+            operation.addExecutionBlock { [weak operation] in
+                guard let operation, !operation.isCancelled,
+                      let cg = ThumbnailLoader.load(current,fit:fit) else { return }
+                DispatchQueue.main.async {
+                    guard job === operation, !operation.isCancelled else { return }
+                    image = NSImage(cgImage:cg,size:.zero)
+                }
+            }
+            ThumbnailLoader.queue.addOperation(operation)
+        }.onDisappear { job?.cancel(); job = nil }
     }
 }

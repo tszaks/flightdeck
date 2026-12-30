@@ -5,12 +5,10 @@ extension Tests {
     static func polish() {
         let draft = Model(index: [], backend: FakeFinn(), files: FakeFiles())
         draft.search("Read this")
-        var popped = 0
-        draft.presentAttachments = { popped += 1 }
         draft.contextMenu()
         check(
-            popped == 1 && draft.tool == nil && draft.query == "Read this",
-            "paperclip preserves search and opens a menu")
+            draft.shelf != nil && draft.tool == nil && draft.query == "Read this",
+            "Tray opens directly in the bar and preserves the draft")
         let fixture = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(
             "README.md")
         draft.attachFiles([fixture])
@@ -89,6 +87,7 @@ extension Tests {
         model.move(1)
         model.move(-1)
         var prefs = Preferences()
+        prefs.include = [fixture.deletingLastPathComponent().path]
         prefs.maxResults = 3
         prefs.results = ["files", "apps"]
         model.apply(prefs, warning: "")
@@ -102,9 +101,12 @@ extension Tests {
         model.search("note")
         files.callbacks.last?([Hit(name: "note one", kind: .file)])
         check(model.selected == app, "late file cannot replace visible strong selection")
-        model.local.suggestions.remember([Hit(name: "README.md", kind: .file, url: fixture)])
+        let removed = fixture.deletingLastPathComponent().appendingPathComponent(".build/" + UUID().uuidString)
+        try? Data().write(to: removed)
+        model.local.suggestions.remember([Hit(name: "README.md", kind: .file, url: removed)])
         model.search("readme")
-        check(model.selected?.url == fixture, "select cached file")
+        check(model.selected?.url == removed, "select cached file")
+        try? FileManager.default.removeItem(at: removed)
         files.callbacks.last?([])
         let before = backend.questions.count
         model.enter()

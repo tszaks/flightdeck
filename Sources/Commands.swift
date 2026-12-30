@@ -17,12 +17,13 @@ struct Command: Equatable {
         ("spotify", "Spotify controls", "music.note"), ("apple music", "Apple Music controls", "music.note"),
         ("find","Search everywhere","magnifyingglass"), ("memory","My vocabulary","bookmark"),
         ("permissions", "Permissions", "hand.raised"),
-        ("tasks", "Finn activity", "tray"), ("attach", "Attach context", "paperclip"),
+        ("tasks", "Finn activity", "tray"), ("attach", "Attach context", "rectangle.stack"),
         ("volume", "Sound volume", "speaker.wave.2"), ("tools", "All tools", "square.grid.2x2"),
     ]
     static func find(_ raw: String) -> Command? {
         let q = raw.lowercased()
         guard !q.isEmpty else { return nil }
+        if q == "lock screen" { return Command(key:q,title:"Lock Screen",symbol:"lock",detail:"Lock") }
         if q == "apple music" { return Command(key:q,title:"Apple Music controls",symbol:"music.note") }
         if let seconds = duration(q) {
             return Command(key: q, title: "Start " + clock(seconds) + " timer", symbol: "timer", detail: "Start")
@@ -51,16 +52,20 @@ struct Command: Equatable {
     }
     static func duration(_ q: String) -> Int? {
         guard q.hasPrefix("timer ") else { return nil }
-        let text = q.dropFirst(6).replacingOccurrences(of: " ", with: "")
-        guard let last = text.last, let scale = ["s": 1, "m": 60, "h": 3600][String(last)],
-            let n = Int(text.dropLast()), n > 0, n <= 86400 / scale
+        let text = q.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        let digits = text.prefix(while: { $0.isNumber })
+        let unit = text.dropFirst(digits.count).trimmingCharacters(in:.whitespaces)
+        let scales = ["s":1,"sec":1,"second":1,"seconds":1,"m":60,"min":60,"minute":60,"minutes":60,
+                      "h":3600,"hr":3600,"hour":3600,"hours":3600]
+        guard let scale = scales[unit], let n = Int(digits), n > 0, n <= 86400 / scale
         else { return nil }
         return n * scale
     }
     static func clock(_ n: Int) -> String { String(format: "%02d:%02d:%02d", n / 3600, n / 60 % 60, n % 60) }
     static let currencies = Set(Locale.Currency.isoCurrencies.map(\.identifier))
     static func conversion(_ q: String) -> (Double, String, String)? {
-        let parts = q.lowercased().split(separator: " ").map(String.init)
+        let parts = q.lowercased().replacingOccurrences(of: #"(?<=\d)(?=[a-z])"#,with:" ",options:.regularExpression)
+            .split(separator: " ").map(String.init)
         guard parts.count == 4, ["to", "in"].contains(parts[2]), let value = Double(parts[0]), value.isFinite else {
             return nil
         }
@@ -116,6 +121,7 @@ struct Tool {
 }
 
 final class LocalState {
+    var trayReader: () -> Data? = { nil }
     let habits = Habits()
     let suggestions = FileSuggestions()
     var spot: Spot?
@@ -142,10 +148,16 @@ final class LocalState {
         guard !types.contains(where: { type in excluded.contains { type.lowercased().contains($0) } }),
             (1...4096).contains(text.count)
         else { return false }
-        return text.range(
+        return !sensitive(text)
+    }
+    static func sensitive(_ text: String, allowDates: Bool = false) -> Bool {
+        let input = allowDates && text.hasSuffix("?") ? text.replacingOccurrences(
+            of: #"(?i)\b(in|during|since|before|after|from) (19|20)\d{2}(?=\?)"#,
+            with: "", options: .regularExpression) : text
+        return input.range(
             of:
-                #"(?i)(password|passphrase|api[_ -]?key|bearer |private key|secret|token|\b\d{4,8}\b|[A-Za-z0-9_+/=-]{24,})"#,
-            options: .regularExpression) == nil
+                #"(?i)(password|passphrase|api[_ -]?key|bearer |private key|secret|token|\b\d{4,8}\b|(?<!\d)(?:\d[ .-]?){9,19}(?!\d)|\b(?:security (?:answer|question)|date of birth|birthday|ssn|pin|passcode|otp|cvv|cvc)\b|\b(?:code|card)\b[^\n]{0,24}\d|[A-Za-z0-9_+/=-]{24,})"#,
+            options: .regularExpression) != nil
     }
     func record(_ text: String, types: [String]) {
         guard Self.eligible(text, types: types) else { return }
@@ -173,8 +185,8 @@ final class LocalState {
             self.record(text, types: types)
         }
     }
-    static func readClip() -> (String, [String])? {
-        let board = NSPasteboard.general
+    static func readClip() -> (String, [String])? { readClip(from: .general) }
+    static func readClip(from board: NSPasteboard) -> (String, [String])? {
         let types = board.types?.map(\.rawValue) ?? []
         guard eligible("test", types: types), let text = board.string(forType: .string) else { return nil }
         return (text, types)

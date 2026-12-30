@@ -45,14 +45,16 @@ struct Tests {
 
     static func main() throws {
         if CommandLine.arguments.contains("--live-proof") { try LiveProof.run(); return }
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
         if CommandLine.arguments.contains("--soak-only") {
-            _ = NSApplication.shared
-            NSApp.setActivationPolicy(.prohibited)
             var run = Soak(seed:UInt64(ProcessInfo.processInfo.environment["SOAK_SEED"] ?? "") ?? 12345,scale:100)
             try run.run()
             if failures > 0 { exit(1) }
             return
         }
+        try returnTests()
+        if CommandLine.arguments.contains("--review") { exit(failures == 0 ? 0 : 1) }
         let apps = ["Microsoft Excel","Excalidraw","Bluetooth File Exchange","T-RexClub"].map { Hit(name:$0,kind:.app) }
         let files = FakeFiles(), finn = FakeFinn()
         let model = Model(index: apps,backend: finn,files: files)
@@ -124,9 +126,6 @@ struct Tests {
         polish()
         try processTest()
         if failures > 0 { exit(1) }
-        _ = NSApplication.shared
-        NSApp.setActivationPolicy(.prohibited)
-
         check(Brand.mark.isTemplate && Brand.mark.tiffRepresentation != nil,"menu bar template renders")
         let windowModel = Model(index: [], backend: FakeFinn(), files: FakeFiles())
         let window = LauncherPanel(windowModel)
@@ -147,7 +146,12 @@ struct Tests {
         if failures > 0 { exit(1) }
         print("PASS ranking, filtering, cancellation, math, JSONL, arguments, session, refusal, Stop, process, inline replies, result rows, file actions, live settings, shortcuts, reset, window corners, tools, cards, background work, clipboard, Tray")
         try Proof.run()
+        try shelfTests()
+        try filePickerTests()
+        try shelfProof()
         try readiness()
+        stability()
+        try motionTests()
         if failures > 0 { exit(1) }
         var soak = Soak(seed:UInt64(ProcessInfo.processInfo.environment["SOAK_SEED"] ?? "") ?? 12345,scale:100)
         try soak.run()
@@ -158,6 +162,7 @@ struct Tests {
         let fake = FakeFinn(), files = FakeFiles()
         let model = Model(index:[],backend:fake,files:files)
         let path = FileManager.default.currentDirectoryPath+"/README.md"
+        model.apply(Preferences(include:[FileManager.default.currentDirectoryPath]),warning:"")
         model.search("read")
         files.callbacks.last?([Hit(name:"README.md",kind:.file,url:URL(fileURLWithPath:path))])
         model.toggleActions()

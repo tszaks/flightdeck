@@ -37,10 +37,11 @@ enum Search {
     + [Hit(name: "Wi-Fi", kind: .setting, url: URL(string: "x-apple.systempreferences:com.apple.wifi-settings-extension")),
        Hit(name: "Bluetooth", kind: .setting, url: URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings"))]
 
-    static func applications() -> [Hit] {
+    static let applicationRoots = ["/Applications", NSHomeDirectory()+"/Applications", "/System/Applications", "/System/Cryptexes/App/System/Applications", "/System/Library/CoreServices/Applications"]
+    static func applications(roots: [String] = applicationRoots) -> [Hit] {
         let manager = FileManager.default
         var hits = [Hit]()
-        for root in ["/Applications", NSHomeDirectory()+"/Applications", "/System/Applications", "/System/Cryptexes/App/System/Applications", "/System/Library/CoreServices/Applications"] {
+        for root in roots {
             guard let walk = manager.enumerator(at: URL(fileURLWithPath: root),
                 includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             for case let url as URL in walk {
@@ -50,6 +51,7 @@ enum Search {
                 } else if walk.level >= 3 || !allowed(url) { walk.skipDescendants() }
             }
         }
+        guard roots == applicationRoots else { return hits }
         // The default file manager and other foreground system apps may live
         // outside the application directories, alongside non-launchable agents.
         let workspace = NSWorkspace.shared
@@ -63,9 +65,10 @@ enum Search {
         return hits
     }
 
-    static let excluded: Set<String> = ["node_modules","deriveddata","caches","cache","library","vendor","build","dist","pods","__pycache__","target","venv","packages-cache"]
+    static let excluded: Set<String> = ["node_modules","deriveddata","caches","dist","__pycache__","venv","packages-cache"]
     static func allowed(_ url: URL) -> Bool {
-        !url.pathComponents.contains { $0.hasPrefix(".") || excluded.contains($0.lowercased()) || $0.hasSuffix(".app") }
+        let library = NSHomeDirectory() + "/Library"
+        return url.path != library && !url.path.hasPrefix(library + "/") && !url.pathComponents.contains { $0.hasPrefix(".") || excluded.contains($0.lowercased()) || $0.hasSuffix(".app") }
     }
 
     static func normalize(_ text: String) -> String {
@@ -137,7 +140,8 @@ enum Search {
 
         func tier(_ entry:Entry) -> (Int,Int)? {
             guard !key.isEmpty else { return nil }
-            if entry.key == key { return (7,0) }
+            if entry.key == key { return (8,0) }
+            if entry.hit.kind == .file, normalize((entry.hit.name as NSString).deletingPathExtension) == key { return (7,0) }
             if entry.key.hasPrefix(key) { return (6,0) }
             if let range = entry.key.range(of:" "+key) {
                 return (5,entry.key.distance(from:entry.key.startIndex,to:range.upperBound)-key.count)
@@ -178,8 +182,10 @@ enum Search {
 struct MathParser {
     private var input: ArraySlice<Character>
     static func solve(_ text: String) -> String? {
-        guard text.count <= 256, text.contains(where: { "+-*/×÷".contains($0) }) else { return nil }
-        var parser = MathParser(input: ArraySlice(text))
+        guard text.count <= 256, text.contains(where: { "+-*/×÷^%".contains($0) }),
+              text.range(of: #"^\s*\d{4}-\d{1,2}-\d{1,2}\s*$"#, options: .regularExpression) == nil else { return nil }
+        let expression = text.replacingOccurrences(of: #"(?i)%\s+of\s+"#, with:"/100*", options:.regularExpression)
+        var parser = MathParser(input: ArraySlice(expression))
         guard let value = parser.expression(), parser.peek == nil, value.isFinite else { return nil }
         return String(format: "%.12g", value)
     }
@@ -213,7 +219,16 @@ struct MathParser {
             input.removeFirst()
             return atom().map { first == "-" ? -$0 : $0 }
         }
-        if first == "(" {
+        guard let base = primary() else { return nil }
+        if peek == "^" {
+            input.removeFirst()
+            guard let exponent = atom() else { return nil }
+            return pow(base,exponent)
+        }
+        return base
+    }
+    private mutating func primary() -> Double? {
+        if peek == "(" {
             input.removeFirst()
             guard let n = expression(), peek == ")" else { return nil }
             input.removeFirst()
@@ -248,39 +263,68 @@ final class MetadataFiles: Files {
         gather(query, receive:receive)
     }
 
+    typealias Fetch = (NSPredicate, String, @escaping ([String]) -> Void) -> Void
+    var fetch: Fetch?
+    private func fetchPaths(_ predicate: NSPredicate, _ sort: String, _ done: @escaping ([String]) -> Void) {
+        (fetch ?? nativeFetch)(predicate, sort, done)
+    }
+    private func nativeFetch(_ predicate: NSPredicate, _ sort: String, _ done: @escaping ([String]) -> Void) {
+        let search = NSMetadataQuery()
+        active = search
+        search.searchScopes = preferences.include.map { Preferences.folder($0).path }
+        search.predicate = predicate
+        search.sortDescriptors = [NSSortDescriptor(key:sort,ascending:false)]
+        observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering,
+            object: search, queue: .main) { [weak self, weak search] _ in
+            guard let self, let search, self.active === search else { return }
+            let paths = (0..<min(search.resultCount,500)).compactMap {
+                (search.result(at:$0) as? NSMetadataItem)?.value(forAttribute:NSMetadataItemPathKey) as? String
+            }
+            self.cancel()
+            done(paths)
+        }
+        if !search.start() { cancel(); done([]) }
+    }
+
     func gather(_ query: String?, receive: @escaping ([Hit]) -> Void) {
         cancel()
         guard !preferences.include.isEmpty else { receive([]); return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let search = NSMetadataQuery()
-            self.active = search
-            search.searchScopes = self.preferences.include.map { Preferences.folder($0).path }
+            let predicate: NSPredicate
             if let query {
                 let predicates = query.split(whereSeparator: { $0.isWhitespace }).prefix(10).map {
                     NSPredicate(format: "%K CONTAINS[cd] %@", NSMetadataItemFSNameKey, String($0))
                 }
                 guard let first = predicates.first else { self.cancel(); receive([]); return }
-                search.predicate = predicates.count == 1 ? first : NSCompoundPredicate(andPredicateWithSubpredicates:predicates)
+                predicate = predicates.count == 1 ? first : NSCompoundPredicate(andPredicateWithSubpredicates:predicates)
             } else {
-                search.predicate = NSPredicate(format:"%K >= %@",NSMetadataItemLastUsedDateKey,Date().addingTimeInterval(-90*86400) as NSDate)
+                predicate = NSPredicate(format:"%K >= %@",NSMetadataItemLastUsedDateKey,Date().addingTimeInterval(-90*86400) as NSDate)
             }
-            search.sortDescriptors = [NSSortDescriptor(key:query == nil ? NSMetadataItemLastUsedDateKey : NSMetadataItemFSContentChangeDateKey,ascending:false)]
-            self.observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering,
-                object: search, queue: .main) { [weak self, weak search] _ in
-                guard let self, let search, self.active === search else { return }
+            let sort = query == nil ? NSMetadataItemLastUsedDateKey : NSMetadataItemFSContentChangeDateKey
+            func finish(_ paths: [String]) {
+                var seen = Set<String>()
                 var hits = [Hit]()
-                for i in 0..<min(search.resultCount, 500) {
-                    guard let item = search.result(at: i) as? NSMetadataItem,
-                          let path = item.value(forAttribute: NSMetadataItemPathKey) as? String else { continue }
+                for path in paths where seen.insert(path).inserted {
                     let url = URL(fileURLWithPath: path)
                     if Search.allowed(url) && self.preferences.allows(url) && self.preferences.results.contains(url.hasDirectoryPath ? "folders" : "files") { hits.append(Hit(name: url.lastPathComponent, kind: .file, url: url)) }
                     if hits.count >= 60 { break }
                 }
-                self.cancel()
                 receive(hits)
             }
-            if !search.start() { self.cancel(); receive([]) }
+            guard let query else { self.fetchPaths(predicate, sort, finish); return }
+            // Ask Spotlight for exact names separately so recency cannot discard them.
+            let exact = NSPredicate(format: "%K ==[cd] %@ OR %K BEGINSWITH[cd] %@",
+                NSMetadataItemFSNameKey, query, NSMetadataItemFSNameKey, query + ".")
+            self.fetchPaths(exact, sort) { paths in
+                let names = paths.filter {
+                    let name = ($0 as NSString).lastPathComponent
+                    return [name,(name as NSString).deletingPathExtension].contains {
+                        $0.compare(query,options:[.caseInsensitive,.diacriticInsensitive]) == .orderedSame
+                    }
+                }
+                self.fetchPaths(predicate, sort) { finish(names + $0) }
+            }
         }
         pending = work
         DispatchQueue.main.asyncAfter(deadline: .now()+0.12, execute: work)

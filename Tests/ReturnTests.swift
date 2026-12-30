@@ -1,0 +1,333 @@
+import AppKit
+import Carbon.HIToolbox
+
+private final class Keyboard {
+    let model: Model
+    let panel: LauncherPanel
+    let files = FakeFiles()
+    let finn = FakeFinn()
+    init(_ apps: [Hit] = [], source: Files? = nil, backend: FinnBackend? = nil) {
+        model = Model(index: apps, backend: backend ?? finn, files: source ?? files)
+        model.openDestination = { _ in false }
+        model.lockScreen = { false }
+        panel = LauncherPanel(model)
+        model.dismiss = { [weak model] in model?.hide() }
+        panel.makeFirstResponder(panel.queryField)
+    }
+    func key(_ text: String, _ code: Int) {
+        panel.queryField?.sync(model)
+        panel.sendEvent(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: text,
+                charactersIgnoringModifiers: text, isARepeat: false, keyCode: UInt16(code))!)
+    }
+    func type(_ text: String) {
+        for c in text { key(String(c), c == " " ? kVK_Space : kVK_ANSI_A) }
+        Tests.check(model.query == text && !panel.isVisible, "offscreen field received input")
+        files.callbacks.last?([])
+    }
+    func submit() { key("\r", kVK_Return) }
+}
+
+extension Tests {
+    static func returnTests() throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        privateInput(root)
+        try localDestinations(root)
+        approvals()
+        try conversations(root)
+        try catalog(root)
+        everydayKeys()
+        expiryAndClipboard()
+    }
+
+    private static func privateInput(_ root: URL) {
+        for text in [
+            "remember office means ", "remember office means: project", "my security answer is puppy",
+            "my PIN is 1 2 3 4", "my PIN is 123", "my pin is 1-2-3-4", "remember garage code means 4821",
+            "my card is 4111 1111 1111 1111", "ssn 078-05-1120",
+        ] {
+            let k = Keyboard()
+            k.type(text)
+            k.submit()
+            check(
+                k.finn.questions.isEmpty && !k.model.notice.isEmpty,
+                "private Return stays local and explains why")
+        }
+        let attached = Keyboard()
+        attached.model.attach(Attachment(label: "Document", content: "fixture"))
+        attached.type("remember office means back entrance")
+        attached.submit()
+        check(
+            attached.finn.questions.isEmpty && attached.model.attachment != nil, "attached note stays local")
+        let note = Keyboard()
+        let settings = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        settings.start()
+        note.model.settingsStore = settings
+        note.type("plan a trip")
+        note.submit()
+        note.finn.events.last?(.result("Done", "s", 0))
+        note.type("remember office means back entrance")
+        note.submit()
+        check(
+            note.finn.questions.count == 1 && settings.value.terms["office"] == "back entrance",
+            "note after answer stays local")
+    }
+
+    private static func localDestinations(_ root: URL) throws {
+        let crowded = Keyboard((1...10).map { Hit(name: "Music Player \($0)", kind: .app) })
+        crowded.type("music")
+        check(crowded.model.rows.count == crowded.model.preferences.maxResults, "tool obeys result cap")
+        let words =
+            "resume report invoice budget notes readme config agenda contract receipt schedule summary proposal checklist template draft letter photo ticket review"
+            .split(separator: " ").map(String.init)
+        let warm = Keyboard()
+        warm.model.apply(Preferences(include: [root.path]), warning: "")
+        for word in words {
+            let url = root.appendingPathComponent(word + ".pdf")
+            try Data().write(to: url)
+            warm.model.local.suggestions.index.insert(path: url.path, directory: false)
+            warm.model.search("")
+            var opened: URL?
+            warm.model.openDestination = {
+                opened = $0
+                return true
+            }
+            warm.type(word)
+            check(warm.model.selected?.url == url && !warm.model.selectionLost, "warm selection " + word)
+            warm.submit()
+            check(opened == url && warm.finn.questions.isEmpty, "Return opens the warm pick " + word)
+        }
+        let namedFile = root.appendingPathComponent("readme.ai")
+        try Data().write(to: namedFile)
+        let namedHit = Hit(name: "readme.ai", kind: .file, url: namedFile)
+        let domain = Keyboard()
+        domain.model.apply(Preferences(include: [root.path]), warning: "")
+        domain.model.local.suggestions.remember([namedHit])
+        domain.type("readme.ai")
+        check(domain.model.selected == namedHit, "local file before inferred website")
+        domain.model.search("")
+        domain.type("https://readme.ai")
+        check(domain.model.selected?.kind == .link, "explicit URL still wins")
+        for name in ["Find My", "Calendar", "Spotify", "Music", "Weather"] {
+            let app = Hit(name: name, kind: .app, url: root.appendingPathComponent(name + ".app"))
+            let k = Keyboard([app])
+            k.model.openDestination = { $0 == app.url }
+            k.type(name.lowercased())
+            check(
+                k.model.selected?.kind == .app && k.model.rows.dropFirst().first?.kind == .tool,
+                "exact app before tool " + name)
+        }
+        let learned = Keyboard([Hit(name: "Calendar", kind: .app, url: root)])
+        learned.model.openDestination = { $0 == root }
+        for _ in 0..<5 {
+            learned.type("calendar")
+            if learned.model.selected?.kind == .app { learned.submit() }
+        }
+        check(learned.model.picks[root.absoluteString] == 5, "successful app opens are learned")
+    }
+
+    private static func approvals() {
+        let prompt = Control(
+            kind: "approval", id: "p", generation: 7, message: "Allow this?", choices: ["once", "deny"])
+        for refusal in [true, false] {
+            let k = Keyboard()
+            k.type("do the task")
+            k.submit()
+            k.finn.pending = prompt
+            k.finn.events.last?(.result("pending", "s", 3))
+            if refusal { k.finn.pending = nil }
+            k.type("deny")
+            k.submit()
+            check(
+                k.model.answer == prompt.message && k.model.showingAnswer, "pending request remains visible"
+            )
+            if !refusal {
+                check(k.finn.replies == ["deny"], "panel sends deny")
+                k.finn.events.last?(.result("Gateway unavailable", nil, 1))
+            }
+            check(k.model.control == prompt && k.model.query.isEmpty, "failed reply retains blank prompt")
+        }
+        let delivered = Keyboard()
+        delivered.type("do the task")
+        delivered.submit()
+        delivered.finn.pending = prompt
+        delivered.finn.events.last?(.result("pending", "s", 3))
+        delivered.type("once")
+        delivered.submit()
+        delivered.finn.events.last?(.delivered)
+        delivered.finn.events.last?(.result("Disconnected", nil, 1))
+        check(
+            delivered.model.answer.contains("delivered, outcome unknown")
+                && delivered.model.control == nil, "confirmed receipt never prompts for a duplicate")
+        let refused = Keyboard()
+        refused.type("do the task")
+        refused.submit()
+        refused.finn.pending = prompt
+        refused.finn.events.last?(.result("pending", "s", 3))
+        refused.type("once")
+        refused.submit()
+        refused.finn.events.last?(.delivered)
+        refused.finn.events.last?(.result("Operation refused", "s", 1))
+        check(refused.model.answer == "Operation refused", "known terminal refusal stays visible")
+    }
+
+    private static func conversations(_ root: URL) throws {
+        let paused = Keyboard([Hit(name: "Notes", kind: .app)])
+        let boardDesk = Desk(paused.model)
+        paused.type("plan a trip")
+        paused.submit()
+        paused.finn.events.last?(.result("Book it?", "s", 0))
+        paused.type("no")
+        boardDesk.newTask()
+        boardDesk.select(paused.model)
+        paused.submit()
+        check(
+            paused.finn.questions.last == "no" && paused.finn.sessions.last == "s",
+            "reply survives task switch")
+        let blocked = Keyboard()
+        blocked.type("how do i install node.js")
+        blocked.submit()
+        check(
+            blocked.model.notice == "Press Tab to send this to Finn" && blocked.finn.questions.isEmpty,
+            "blocked Return hint")
+        for escape in [false, true] {
+            let k = Keyboard()
+            let text = "compare these two offers"
+            k.type(text)
+            if escape {
+                k.key("\u{1b}", kVK_Escape)
+                k.model.reopen()
+            } else {
+                k.finn.unavailable = true
+                k.submit()
+            }
+            check(k.model.query == text, "keep editable question")
+        }
+        for stop in [false, true] {
+            let k = Keyboard([Hit(name: "Notes", kind: .app)])
+            k.type("plan a trip")
+            k.submit()
+            k.finn.events.last?(.result("Book it?", "s", 0))
+            k.type("no")
+            k.submit()
+            check(k.finn.questions.last == "no" && k.finn.sessions.last == "s", "follow-up uses session")
+            if stop { k.model.stop() } else { k.finn.events.last?(.result("Offline", nil, 1)) }
+            check(
+                k.model.showingAnswer && k.model.answer == "Book it?", "prior answer survives interruption")
+        }
+        let executable = root.appendingPathComponent("fixture")
+        try "#!/bin/sh\necho 'Authentication failed: token=example' >&2\nexit 1\n".write(
+            to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let failing = Keyboard(backend: Hermes(executable: executable))
+        failing.type("plan a trip")
+        failing.submit()
+        let deadline = Date().addingTimeInterval(3)
+        while failing.model.running && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        check(
+            failing.model.answer.contains("Authentication") && !failing.model.answer.contains("example"),
+            "safe process failure diagnosis")
+        check(failing.model.query == "plan a trip", "process startup failure keeps editable draft")
+        let partial = Keyboard()
+        partial.type("plan a trip")
+        partial.submit()
+        partial.finn.events.last?(.delta("Partial text"))
+        partial.model.stop()
+        check(partial.model.answer == "Partial text", "Stop preserves unflushed output")
+    }
+
+    private static func catalog(_ root: URL) throws {
+        let fresh = Keyboard()
+        let desk = Desk(fresh.model)
+        let newApp = root.appendingPathComponent("TravelPlanner.app")
+        try FileManager.default.createDirectory(at: newApp, withIntermediateDirectories: true)
+        let refresh = desk.watchApplications(roots: [root.path], interval: 0.05)
+        defer { refresh.invalidate() }
+        let until = Date().addingTimeInterval(2)
+        while fresh.model.index.isEmpty && Date() < until {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        fresh.type("travelplanner")
+        check(fresh.model.selected?.url?.path == newApp.path, "running desk sees new install")
+        let metadata = MetadataFiles()
+        let candidates =
+            (0..<650).map { "/Documents/report copy \($0).pdf" } + ["/Documents/report.pdf"]
+        metadata.fetch = { predicate, _, done in
+            done(
+                candidates.filter {
+                    predicate.evaluate(with: [NSMetadataItemFSNameKey: ($0 as NSString).lastPathComponent])
+                })
+        }
+        let ranked = Keyboard(source: metadata)
+        ranked.model.apply(Preferences(include: ["/Documents"]), warning: "")
+        ranked.type("report")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        check(ranked.model.selected?.name == "report.pdf", "exact basename beats newest 650 files")
+        for folder in ["Vendor", "Build", "Library", "Target", "Cache", "Pods"] {
+            check(
+                Search.allowed(URL(fileURLWithPath: "/Users/example/Documents/" + folder + "/guide.pdf")),
+                "ordinary folder " + folder)
+        }
+    }
+
+    private static func everydayKeys() {
+        let local = Keyboard()
+        for (text, expected) in [
+            ("timer 10 minutes", "Start 00:10:00"), ("15km to mi", "9"), ("20% of 85", "17"),
+            ("2^10", "1024"), ("github.com", "github.com"), ("lock screen", "Lock Screen"),
+        ] {
+            local.model.search("")
+            local.type(text)
+            check(local.model.selected?.name.hasPrefix(expected) == true, "local " + text)
+        }
+        var locks = 0
+        local.model.lockScreen = {
+            locks += 1
+            return false
+        }
+        local.submit()
+        check(
+            locks == 1 && local.model.notice.contains("Accessibility"),
+            "lock action handles denied access")
+        local.model.search("")
+        local.type("2026-12-30")
+        check(!local.model.rows.contains { $0.kind == .math }, "date isn't subtraction")
+    }
+
+    private static func expiryAndClipboard() {
+        let archived = Keyboard()
+        let archiveDesk = Desk(archived.model)
+        archived.type("plan a trip")
+        archived.submit()
+        archived.finn.events.last?(.result("Done", "s", 0))
+        let hidden = Date()
+        archived.model.hide(at: hidden)
+        archived.model.reopen(at: hidden.addingTimeInterval(179))
+        check(archived.model.canFollowUp, "session available for three minutes")
+        archived.model.hide(at: hidden)
+        archived.model.reopen(at: hidden.addingTimeInterval(181))
+        check(
+            !archived.model.canFollowUp && archiveDesk.active.answer == "Done",
+            "expired answer is history")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("sample", forType: .string)
+        check(LocalState.readClip(from: board)?.0 == "sample", "ordinary clipboard read")
+        board.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        check(LocalState.readClip(from: board) == nil, "concealed clipboard refused at read")
+        let clips = LocalState()
+        var count = 0
+        clips.history(true, count: { count }, read: { ("sample", ["org.nspasteboard.ConcealedType"]) })
+        count += 1
+        clips.monitor?.fire()
+        check(clips.clips.isEmpty, "private clipboard event never retained")
+        clips.history(false)
+    }
+}

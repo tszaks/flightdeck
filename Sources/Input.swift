@@ -11,7 +11,10 @@ final class QueryField: NSTextField, NSTextFieldDelegate {
         }
     }
     func controlTextDidChange(_ notification: Notification) {
-        if let model, model.query != stringValue { model.search(stringValue) }
+        if let model, model.query != stringValue {
+            if model.canFollowUp { model.replying = true }
+            model.search(stringValue)
+        }
     }
     func sync(_ source: Model) {
         let changed = model !== source
@@ -44,9 +47,12 @@ struct SearchInput: NSViewRepresentable {
         return field
     }
     func updateNSView(_ field: QueryField, context: Context) {
-        field.font = NSFont.systemFont(ofSize: CGFloat(model.preferences.textSize) + 11)
-        field.placeholderString = placeholder
-        field.setAccessibilityLabel(placeholder)
+        let size = CGFloat(model.preferences.textSize) + 11
+        if field.font?.pointSize != size { field.font = NSFont.systemFont(ofSize:size) }
+        if field.placeholderString != placeholder {
+            field.placeholderString = placeholder
+            field.setAccessibilityLabel(placeholder)
+        }
         field.sync(model)
     }
 }

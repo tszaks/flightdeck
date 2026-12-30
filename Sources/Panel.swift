@@ -39,7 +39,7 @@ struct LauncherView: View {
         }
         if model.hasAttachment { return "What would you like to know?" }
         if model.replying { return "Reply to Finn" }
-        return model.showingAnswer ? "Ask a follow-up" : "Search"
+        return model.canFollowUp ? "Ask a follow-up" : "Search"
     }
 
     var body: some View {
@@ -49,10 +49,10 @@ struct LauncherView: View {
                     .foregroundStyle(.secondary)
                 SearchInput(model:model,placeholder:placeholder)
                     .frame(maxWidth:.infinity)
-                if model.finnFallback || (model.hasAttachment && !model.query.isEmpty) {
+                if model.shelf == nil && (model.finnFallback || (model.hasAttachment && !model.query.isEmpty)) {
                     Button { model.ask() } label: {
                         HStack(spacing:5) {
-                            if model.waitingForFiles { DelayedSpinner() }
+                            DelayedSpinner().opacity(model.waitingForFiles ? 1 : 0)
                             Text("Finn")
                             Image(systemName:model.requiresExplicitAsk ? "arrow.right.to.line" : "return")
                         }.font(.system(size:13,weight:.medium)).foregroundStyle(.secondary).fixedSize()
@@ -61,13 +61,12 @@ struct LauncherView: View {
                 if model.running {
                     Button("Stop") { model.stop() }.controlSize(.large)
                 } else if let hit = model.selected, hit.url?.isFileURL == true {
-                    Button("Actions  ⌘K") { model.toggleActions() }.buttonStyle(.plain).foregroundStyle(.secondary)
+                    Button("Actions  ⌘K") { model.toggleActions() }.buttonStyle(.plain).foregroundStyle(.secondary).fixedSize()
                 }
                 if model.canAttach {
-                    Button { model.contextMenu() } label: { Image(systemName:"paperclip").font(.system(size:18)).frame(width:30,height:32).contentShape(Rectangle()) }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach context").help("Attach context (⌘J)")
+                    ShelfButton(model:model)
                 }
-            }.padding(.horizontal, 22).frame(height: 68)
+            }.padding(.horizontal, 22).frame(height: 68).fixedSize(horizontal:false,vertical:true).layoutPriority(3)
             if !model.fieldOnly && !model.hasAttachment { Divider().padding(.horizontal, 16) }
             if !model.definitions.isEmpty {
                 HStack {
@@ -83,7 +82,9 @@ struct LauncherView: View {
             if !model.notice.isEmpty {
                 Text(model.notice).font(.callout).lineLimit(2).foregroundStyle(.secondary).padding(.horizontal,16).frame(height:32)
             }
-            if let url = model.preview {
+            if let shelf = model.shelf {
+                TrayShelfView(model:model,shelf:shelf)
+            } else if let url = model.preview {
                 Preview(url:url).padding(12)
             } else if model.actions {
                 VStack(spacing: 0) {
@@ -108,14 +109,14 @@ struct LauncherView: View {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack {
                         Image(nsImage:Brand.mark).foregroundStyle(.secondary)
-                        Text(model.status).fontWeight(.medium).lineLimit(1).layoutPriority(1)
+                        Text(model.status).fontWeight(.medium).lineLimit(1).help(model.status)
                         if model.running { DelayedSpinner() }
                         Spacer()
                         Text(verbatim:model.question).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(model.question)
                         if model.suggestSave && !model.replying {
                             Button("Save shortcut") { model.search("save this as "); focusInput() }
                         }
-                        if !model.running && !model.replying && model.status == "Finn" {
+                        if model.canFollowUp && !model.replying {
                             Button("Reply  ⌘R") {
                                 model.replying = true
                                 focusInput()
@@ -125,13 +126,14 @@ struct LauncherView: View {
                             Button("Copy") { model.copy(model.answer + (model.card.map { "\n"+$0.plain } ?? "")) }
                         }
                     }
-                    if let control = model.control, !control.choices.isEmpty {
-                        Text(verbatim:"Type " + control.choices.joined(separator:" or ")).foregroundStyle(.secondary).lineLimit(2)
-                    }
+
                     if !model.answer.isEmpty {
                         ReadingPane(offset: $model.answerOffset) {
                             VStack(alignment:.leading,spacing:6) {
-                                Text(verbatim: model.answer).font(.system(size: CGFloat(model.preferences.textSize))).lineSpacing(4)
+                                if let control = model.control, !control.choices.isEmpty {
+                                    Text(verbatim:"Type " + control.choices.joined(separator:" or ")).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                                }
+                                Text(verbatim: model.answer).fixedSize(horizontal:false,vertical:true).font(.system(size: CGFloat(model.preferences.textSize))).lineSpacing(4)
                                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                                 if let card = model.card {
                                     CardView(card:card,checked:$model.checked) { text in
@@ -141,7 +143,7 @@ struct LauncherView: View {
                                     }.id(card.title)
                                 }
                             }
-                        }.id(model.answerID)
+                        }.id(model.answerID).frame(minHeight:68)
                     }
                     if !model.links.isEmpty {
                         ScrollViewReader { proxy in
@@ -160,36 +162,46 @@ struct LauncherView: View {
                                             .background(model.linkIndex == i ? model.preferences.color : .clear, in:RoundedRectangle(cornerRadius:10))
                                     }
                                 }
-                            }.frame(height:CGFloat(min(4,model.links.count))*38)
+                            }.frame(minHeight:38,idealHeight:CGFloat(min(3,model.links.count))*38,maxHeight:CGFloat(min(3,model.links.count))*38)
                              .onChange(of:model.linkIndex) { _, index in proxy.scrollTo(index) }
                         }
                     }
                 }.padding(.horizontal, 22).padding(.vertical, 14)
                 Spacer(minLength: 0)
             } else if !model.rows.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(Array(model.rows.enumerated()), id: \.offset) { i, hit in
-                        let selected = !model.selectionLost && model.selection == i
-                        Button { model.choose(hit) } label: {
-                            HStack(spacing: 12) {
-                                icon(hit).frame(width: 28, height: 28)
-                                Text(verbatim:hit.kind == .link ? (hit.url?.host ?? hit.name) : hit.name).font(.system(size: CGFloat(model.preferences.textSize))).lineLimit(1).truncationMode(.middle).layoutPriority(1)
-                                if hit.kind == .file {
-                                    Text(hit.url?.deletingLastPathComponent().lastPathComponent ?? "").lineLimit(1).opacity(0.65)
-                                }
-                                Spacer()
-                                if !detail(hit).isEmpty { Text(detail(hit)).fixedSize().opacity(0.72) }
-                                if selected { Image(systemName: "return").accessibilityHidden(true) }
-                            }.padding(.horizontal, 13).frame(height: model.rowHeight)
-                                .foregroundStyle(selected ? model.preferences.selectionText : Color.primary)
-                                .background(selected ? model.preferences.color : .clear, in: RoundedRectangle(cornerRadius: 12))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                            .help(hit.url?.isFileURL == true ? hit.url!.path : hit.name)
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(Array(model.rows.enumerated()), id: \.offset) { i, hit in
+                                let selected = !model.selectionLost && model.selection == i
+                                Button { model.choose(hit) } label: {
+                                    HStack(spacing: 12) {
+                                        icon(hit).frame(width: 28, height: 28)
+                                        VStack(alignment:.leading,spacing:2) {
+                                            Text(verbatim:hit.kind == .link ? (hit.url?.host ?? hit.name) : hit.name).font(.system(size:CGFloat(model.preferences.textSize))).lineLimit(1).truncationMode(.middle)
+                                            if hit.kind == .file, let url = hit.url {
+                                                Text(verbatim:url.deletingLastPathComponent().path).font(.caption).lineLimit(1).truncationMode(.head).opacity(0.78)
+                                            }
+                                        }.frame(maxWidth:.infinity,alignment:.leading)
+                                        if !detail(hit).isEmpty { Text(detail(hit)).fixedSize().opacity(0.72) }
+                                        Image(systemName: "return").opacity(selected ? 1 : 0).accessibilityHidden(true)
+                                    }.padding(.horizontal, 13).frame(height: model.rowHeight)
+                                        .foregroundStyle(selected ? model.preferences.selectionText : Color.primary)
+                                        .background(selected ? model.preferences.color : .clear, in: RoundedRectangle(cornerRadius: 12))
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(.plain).id(i)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                    .help(hit.url?.isFileURL == true ? hit.url!.path : hit.name)
+                            }
+                        }.padding(.horizontal,9)
                     }
-                }.padding(.horizontal, 9).padding(.top, 4)
-                Spacer(minLength: 0)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .padding(.top,4).padding(.bottom,8)
+                    .onChange(of:model.selection) { _,index in
+                        if model.rows.indices.contains(index) { reader.scrollTo(index) }
+                    }
+                    .onChange(of:model.query) { _,_ in reader.scrollTo(0,anchor:.top) }
+                }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .overlay { if dragActive && model.canAttach { RoundedRectangle(cornerRadius:25).strokeBorder(model.preferences.color,lineWidth:2).allowsHitTesting(false) } }
@@ -214,7 +226,7 @@ struct LauncherView: View {
         } else if hit.kind == .link {
             Image(systemName:"globe").font(.system(size:20))
         } else if let url = hit.url, url.isFileURL {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().aspectRatio(contentMode: .fit)
+            Image(nsImage: PanelIcons.shared.image(for:url)).resizable().aspectRatio(contentMode: .fit)
         } else {
             Image(systemName: hit.kind == .shortcut ? "arrow.turn.down.right" : hit.kind == .math ? "equal.circle" : "gearshape.fill")
                 .font(.system(size: 20, weight: .medium))
@@ -231,8 +243,18 @@ final class PanelSurface: NSView {
     private let radius: CGFloat = 26
     let glass = NSGlassEffectView()
     let shade = CALayer()
+    let viewport: PanelViewport
+    private var presentedHeight: CGFloat?
+
+    func present(height: CGFloat?, destination: CGFloat?) {
+        if viewport.destination != destination { viewport.destination = destination }
+        presentedHeight = height
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
 
     init(frame: NSRect, content: NSView) {
+        viewport = PanelViewport(content)
         super.init(frame:frame)
         wantsLayer = true
         shade.shadowColor = NSColor.black.cgColor
@@ -241,7 +263,7 @@ final class PanelSurface: NSView {
         shade.shadowOffset = CGSize(width:0,height:-5)
         layer?.addSublayer(shade)
         glass.cornerRadius = radius
-        glass.contentView = content
+        glass.contentView = viewport
         addSubview(glass)
     }
 
@@ -251,7 +273,12 @@ final class PanelSurface: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let rect = bounds.insetBy(dx: Self.padding, dy: Self.padding)
+        var rect = bounds.insetBy(dx: Self.padding, dy: Self.padding)
+        if let presentedHeight {
+            let h = min(rect.height,presentedHeight)
+            rect.origin.y = rect.maxY - h
+            rect.size.height = h
+        }
         glass.frame = rect
         shade.frame = bounds
         shade.shadowPath = CGPath(roundedRect:rect,cornerWidth:radius,cornerHeight:radius,transform:nil)
@@ -300,76 +327,155 @@ final class LauncherPanel: NSPanel {
         contentView = PanelSurface(frame:NSRect(origin:.zero,size:frame.size),content:host)
         bind(model)
         contentView?.layoutSubtreeIfNeeded()
+        NotificationCenter.default.addObserver(self,selector:#selector(screensChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         NotificationCenter.default.addObserver(self,selector:#selector(focusInput),name:.focusSearch,object:nil)
     }
 
     func bind(_ next: Model) {
+        filePicker.cancel()
         if model !== next {
             model = next
             host.rootView = LauncherView(model:next)
             NotificationCenter.default.post(name:.focusSearch,object:nil)
         }
-        model.presentAttachments = { [weak self] in self?.attachmentMenu() }
+        model.pickFile = { [weak self] in self?.chooseFile() }
         model.resize = { [weak self] in self?.resizePanel() }
         model.dismiss = { [weak self] in self?.hidePanel() }
     }
 
-    private func layoutFrame(in area: NSRect) -> NSRect {
+    func layoutFrame(in area: NSRect) -> NSRect {
         let prefs = model.preferences
         let width = min(CGFloat(prefs.width),area.width-20)
         let fraction: CGFloat = prefs.position == "upper" ? 0.28 : prefs.position == "center" ? 0.46 : 0.65
-        let margin = min(area.height*fraction, max(0,area.height-model.height-10))
-        return NSRect(x:(area.midX-width/2).rounded(), y:(area.maxY-margin-model.height).rounded(), width:width, height:model.height)
+        // Choose the top edge from the display, never from the current row count.
+        let reserve: CGFloat = prefs.position == "lower" ? 340 : prefs.position == "center" ? 400 : 460
+        let margin = min((area.height*fraction).rounded(),max(0,area.height-reserve-12))
+        let top = (area.maxY-margin).rounded(.down)
+        let requested = model.height.rounded(.up)
+        let available = max(68,top-area.minY-10)
+        var height = min(requested,available)
+        if requested > available, !model.rows.isEmpty, model.tool == nil, !model.showingAnswer,
+           !model.actions, model.preview == nil, model.shelf == nil, !model.hasAttachment {
+            let excess = ceil((requested-available)/model.rowHeight)
+            height = max(68,requested-excess*model.rowHeight)
+        }
+        return NSRect(x:(area.midX-width/2).rounded(),y:top-height,width:width,height:height)
             .insetBy(dx:-PanelSurface.padding,dy:-PanelSurface.padding)
+    }
+
+    private var motion: PanelMotion?
+    private var displayClock: CADisplayLink?
+    private var lastTick: CFTimeInterval = 0
+    private var requestedFrame: NSRect?
+    private var openingScreen: NSScreen?
+    private var surface: PanelSurface { contentView as! PanelSurface }
+
+    private func stopMotion() {
+        displayClock?.invalidate()
+        displayClock = nil
+        motion = nil
+        lastTick = 0
+    }
+
+    @objc private func screensChanged() {
+        guard isVisible else { return }
+        openingScreen = screen ?? NSScreen.main
+        requestedFrame = nil
+        resizePanel()
     }
 
     func resizePanel() {
         let prefs = model.preferences
-        appearance = prefs.appearance == "system" ? nil : NSAppearance(named:prefs.appearance == "dark" ? .darkAqua : .aqua)
-        guard let area = (screen ?? NSScreen.main)?.visibleFrame else { return }
+        let theme: NSAppearance.Name? = prefs.appearance == "system" ? nil : prefs.appearance == "dark" ? .darkAqua : .aqua
+        if appearance?.name != theme { appearance = theme.flatMap(NSAppearance.init(named:)) }
+        guard let area = (openingScreen ?? screen ?? NSScreen.main)?.visibleFrame else { return }
         let target = layoutFrame(in:area)
-        guard frame != target else { return }
-        if isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.12
-                context.timingFunction = CAMediaTimingFunction(name:.easeOut)
-                animator().setFrame(target, display: true)
-            }
-        } else { setFrame(target, display: false) }
+        guard requestedFrame != target || !isVisible else { return }
+        requestedFrame = target
+        guard isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              frame.maxY == target.maxY, frame.width == target.width, frame.minX == target.minX else {
+            finishResize(target)
+            return
+        }
+        let padding = PanelSurface.padding * 2
+        var next = motion ?? PanelMotion(frame.height - padding)
+        next.aim(at:target.height - padding)
+        if next.settled { finishResize(target); return }
+        motion = next
+        // Resize the backing window at most once in each direction. Its
+        // transparent space contains the entire transition and the shadow.
+        if target.height > frame.height {
+            surface.present(height:next.height,destination:next.target)
+            setFrame(target,display:false)
+        }
+        surface.present(height:next.height,destination:next.target)
+        if displayClock == nil {
+            let clock = displayLink(target:self,selector:#selector(tick(_:)))
+            lastTick = CACurrentMediaTime()
+            displayClock = clock
+            clock.add(to:.main,forMode:.common)
+        }
     }
 
-    var presentingMenu = false
-    var pickingFile = false
+    @objc private func tick(_ clock: CADisplayLink) {
+        guard clock === displayClock, let target = requestedFrame, var current = motion else { return }
+        let now = clock.targetTimestamp
+        current.advance(seconds:min(now-lastTick, max(clock.duration,now-clock.timestamp)))
+        lastTick = max(now,lastTick)
+        motion = current
+        if current.settled || !isVisible || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            finishResize(target)
+        } else {
+            let scale = backingScaleFactor
+            surface.present(height:(current.height*scale).rounded()/scale,destination:current.target)
+        }
+    }
+
+    private func finishResize(_ target:NSRect) {
+        stopMotion()
+        if frame != target { setFrame(target,display:false) }
+        surface.present(height:nil,destination:nil)
+    }
+
+    let filePicker = FilePicker()
+    var pickingFile: Bool { filePicker.busy }
     private var monitor: Any?
     func showPanel() {
         guard !isVisible else { return }
         model.desk?.front = NSWorkspace.shared.frontmostApplication
+        openingScreen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         model.reopen()
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
-            setFrame(layoutFrame(in:screen.visibleFrame), display:true)
-        }
+        resizePanel()
         focusInput()
         makeKeyAndOrderFront(nil)
         focusInput()
         monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown,.rightMouseDown,.otherMouseDown]) { [weak self] _ in
-            if self?.pickingFile == false && self?.presentingMenu == false { self?.hidePanel() }
+            if self?.pickingFile == false { self?.hidePanel() }
         }
     }
 
     override func resignKey() {
         super.resignKey()
-        if isVisible && !pickingFile && !presentingMenu { hidePanel() }
+        if isVisible && !pickingFile { hidePanel() }
     }
 
     func hidePanel() {
+        filePicker.cancel()
         if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
         guard isVisible else { return }
+        stopMotion()
+        requestedFrame = nil
+        openingScreen = nil
         orderOut(nil)
         model.hide()
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, firstResponder === self, !pickingFile, !presentingMenu { focusInput() }
+        if event.type == .keyDown && pickingFile {
+            filePicker.cancel()
+            if Int(event.keyCode) == kVK_Escape { return }
+        }
+        if event.type == .keyDown, firstResponder === self, !pickingFile { focusInput() }
         if event.type == .keyDown && event.modifierFlags.intersection([.command,.shift,.option,.control]) == .command,
            Int(event.keyCode) == kVK_ANSI_V, model.canAttach, model.pasteAttachment(.general) { return }
         if event.type == .keyDown && event.isARepeat &&
@@ -380,6 +486,10 @@ final class LauncherPanel: NSPanel {
         }
         if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
             switch Int(event.keyCode) {
+            case kVK_LeftArrow where model.shelf != nil: model.shelf?.move(-1)
+            case kVK_RightArrow where model.shelf != nil: model.shelf?.move(1)
+            case kVK_Space where model.shelf != nil:
+                if let i = model.shelf?.cursor { model.shelf?.toggle(i) }
             case kVK_Space where model.tool?.key == "tray" && model.query.isEmpty: model.markTray(model.toolIndex,range:event.modifierFlags.contains(.shift))
             case kVK_Escape: model.back()
             case kVK_Tab where !event.modifierFlags.contains(.shift): model.ask()
@@ -396,6 +506,7 @@ final class LauncherPanel: NSPanel {
         if event.modifierFlags.contains(.command) {
             if event.isARepeat && ["n","j","o","b","k","f","r","s"].contains(event.charactersIgnoringModifiers?.lowercased() ?? "") { return true }
             switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c" where model.shelf != nil && !model.shelf!.selection.isEmpty: model.copyTray(); return true
             case "c" where model.tool?.key == "tray" && !event.modifierFlags.contains(.option): model.copyTray(); return true
             case "f" where !model.running && model.control == nil: model.beginFind(model.query); return true
             case "j" where event.modifierFlags.contains(.shift): model.attachSelection(); return true
@@ -410,12 +521,13 @@ final class LauncherPanel: NSPanel {
             case "v" where !event.modifierFlags.contains(.shift) && model.canAttach:
                 if model.pasteAttachment(.general) { return true }
             case "b": model.openTool("tasks"); return true
+            case "r" where model.shelf != nil: model.reloadShelf(); return true
             case "r" where model.findMode: model.beginFind(model.query); return true
             case "r" where model.tool != nil: model.openTool(model.tool!.key); return true
             case "k": model.toggleActions(); return true
             case "y": model.perform(.preview); return true
             case "c" where event.modifierFlags.contains(.option): model.perform(.copy); return true
-            case "r" where model.showingAnswer && !model.running:
+            case "r" where model.canFollowUp:
                 model.replying = true
                 NotificationCenter.default.post(name:.focusSearch,object:nil)
                 return true

@@ -5,6 +5,10 @@ import Carbon.HIToolbox
 @main
 final class Launcher: NSObject, NSApplicationDelegate {
     static func main() {
+        if CommandLine.arguments.contains("--pick-file") {
+            FilePicker.helper()
+            return
+        }
         if CommandLine.arguments.contains("--snapshot-tabs") {
             TabRecord.helper()
             return
@@ -19,6 +23,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
     private var panel: LauncherPanel!
     private var desk: Desk!
+    private var appRefresh: Timer?
     private var warmup: FileWarmup!
     private var hotKey: EventHotKeyRef?
     private let settings = SettingsStore(url:SettingsStore.location)
@@ -32,6 +37,8 @@ final class Launcher: NSObject, NSApplicationDelegate {
         item.button?.image = Brand.mark
         item.button?.toolTip = product+" — "+tagline
         desk = Desk(panel.model)
+        appRefresh = desk.watchApplications()
+        desk.local.trayReader = TrayBridge.history
         warmup = FileWarmup(desk.local.suggestions)
         desk.local.spot = Spot.installed()
         if CommandLine.arguments.contains("--check-spot") {
@@ -178,5 +185,5 @@ final class Launcher: NSObject, NSApplicationDelegate {
         activeKey = key
     }
     @objc func toggle() { if panel.isVisible { panel.hidePanel() } else { panel.showPanel() } }
-    func applicationWillTerminate(_ notification: Notification) { for model in desk.models { model.stop(); model.removeContext() } }
+    func applicationWillTerminate(_ notification: Notification) { panel.filePicker.cancel(); for model in desk.models { model.stop(); model.removeContext() } }
 }

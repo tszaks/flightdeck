@@ -37,7 +37,34 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             await asyncio.wait_for(handle(self.gateway, dict(session="s", **kwargs)), 1)
-        return json.loads(out.getvalue())
+        self.frames = [json.loads(line) for line in out.getvalue().splitlines()]
+        return self.frames[-1]
+
+    async def test_delivery_before_disconnect(self):
+        await self.gateway.events.put(ConnectionError())
+        result = await self.send(control=card(self.gateway.prompt), reply="once")
+        self.assertEqual(self.frames[0], {"type":"delivered"})
+        self.assertIn("delivered, outcome unknown", result["text"])
+        self.assertNotEqual(result["exit_code"], 0)
+
+    async def test_timeout_before_receipt(self):
+        async def stalled(method, **kwargs):
+            raise asyncio.TimeoutError()
+        self.gateway.rpc = stalled
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.send(control=card(self.gateway.prompt),reply="deny")
+        self.assertFalse(self.gateway.calls)
+
+    async def test_terminal_refusal_is_not_disconnect(self):
+        await self.gateway.events.put({"params": dict(session_id="s", type="message.complete",
+            payload={"text":"Operation refused", "outcome":"failed"})})
+        result = await self.send(control=card(self.gateway.prompt),reply="once")
+        self.assertEqual(result, dict(type="result",session_id="s",exit_code=1,text="Operation refused"))
+
+    async def test_deny_does_not_include_jobs(self):
+        self.gateway.prompt.update(jobs=[dict(index=1,name="one")])
+        await self.send(control=card(self.gateway.prompt), reply="deny")
+        self.assertEqual(self.gateway.calls[0][1], dict(session_id="s",prompt_id="p",execution_generation=7,choice="deny"))
 
     async def test_bound_reply(self):
         result = await self.send()
@@ -73,6 +100,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
             type="message.complete",payload={"text":"old reply"})})
         result = await self.send(control=card(self.gateway.prompt),reply="deny")
         self.assertEqual(result["text"],"Done")
+        self.assertEqual(self.gateway.calls[-1][1]["choice"], "deny")
 
     async def test_refuse_malformed_prompt(self):
         for changes in [dict(prompt_id=""),dict(execution_generation=None),dict(choices="once"),

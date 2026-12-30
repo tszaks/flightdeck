@@ -95,7 +95,8 @@ extension Model {
     }
 
     func copyTray(batch: Bool = false) {
-        var files = trayFiles
+        let shelfID = shelf?.id
+        var files = shelf?.selection ?? trayFiles
         if batch, visibleItems.indices.contains(toolIndex), let group = visibleItems[toolIndex].batch {
             files = tool?.items.filter { $0.batch == group }.compactMap(\.asset) ?? []
         }
@@ -107,15 +108,18 @@ extension Model {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let items = try? TrayBridge.prepare(selected)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.tool?.id == generation else { return }
+                guard let self, self.tool?.id == generation, self.shelf?.id == shelfID else { return }
                 let board = NSPasteboard.general
                 guard let items, selected.allSatisfy(\.current), board.changeCount == count else {
-                    self.tool?.message = "Couldn’t copy. Check the originals or try a smaller selection."
+                    if shelfID != nil { self.attachmentError("Couldn’t copy. Refresh Tray or try a smaller selection.") }
+                    else { self.tool?.message = "Couldn’t copy. Check the originals or try a smaller selection." }
                     return
                 }
                 board.clearContents()
                 if board.writeObjects(items) {
-                    self.dismiss()
+                    if shelfID != nil { self.closeShelf() } else { self.dismiss() }
+                } else if shelfID != nil {
+                    self.attachmentError("Copy failed. Try dragging the images.")
                 } else {
                     self.tool?.message = "Copy failed. Try dragging the images."
                 }

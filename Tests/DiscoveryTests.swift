@@ -19,6 +19,7 @@ extension Tests {
         m.settingsStore = settings
         settings.changed = { [weak m] in m?.apply($0, warning: $1) }
         settings.start()
+        settings.save(Preferences(include:[root.path]))
         m.search("remember Atlas means the design project")
         m.enter()
         check(

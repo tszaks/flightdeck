@@ -14,6 +14,26 @@ final class Desk {
         connect(model)
         local.changed = { [weak self] in self?.update() }
     }
+    private var refreshingApps = false
+    func watchApplications(roots: [String] = Search.applicationRoots, interval: TimeInterval = 30) -> Timer {
+        Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            guard !self.refreshingApps else { return }
+            self.refreshingApps = true
+            DispatchQueue.global(qos: .utility).async {
+                let hits = Search.applications(roots: roots) + Search.settings
+                let index = hits.map(Search.Entry.init)
+                DispatchQueue.main.async {
+                    self.refreshingApps = false
+                    guard timer.isValid, self.active.index.map(\.hit) != hits else { return }
+                    for model in self.models {
+                        model.index = index
+                        if model.finnFallback { model.search(model.query) }
+                    }
+                }
+            }
+        }
+    }
     func connect(_ model: Model) {
         model.desk = self
         model.local = local
@@ -118,6 +138,7 @@ struct Attachment {
     let content: String
     var temporary: URL?
     var symbol = "text.quote"
+    var captures: [TrayAsset] = []
     func remove() {
         if let temporary { try? FileManager.default.removeItem(at: temporary) }
     }
@@ -159,58 +180,29 @@ extension Model {
 
     func attachSelection() {
         guard canAttach else { return }
-        attachmentChoices().first?.perform(self)
+        guard let front = desk?.front, AXIsProcessTrusted() else {
+            attachmentError("Allow Accessibility in Privacy & Security to share a selection.")
+            return
+        }
+        let revision = generation
+        let pid = front.processIdentifier
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let text = SelectionSource.read(pid)
+            DispatchQueue.main.async {
+                guard let self, self.canAttach, self.generation == revision, !front.isTerminated else { return }
+                guard let text else {
+                    self.shelf?.offersSelection = false
+                    self.attachmentError("Select up to 32 KB of text in the other app, or paste it here.")
+                    return
+                }
+                self.attach(Attachment(label: String(text.prefix(60)), content: text))
+            }
+        }
     }
 
     func contextMenu() {
         guard canAttach else { return }
-        presentAttachments()
-    }
-
-    func attachmentChoices() -> [ToolItem] {
-        let front = desk?.front
-        let name = front?.localizedName ?? "front app"
-        return [
-            ToolItem(title: "Selected text", detail: name, symbol: "text.cursor") { model in
-                guard let front, AXIsProcessTrusted() else {
-                    model.attachmentError("Allow Accessibility in Privacy & Security to share a selection.")
-                    return
-                }
-                let app = AXUIElementCreateApplication(front.processIdentifier)
-                guard let raw = Accessibility.value(app, kAXFocusedUIElementAttribute),
-                    CFGetTypeID(raw) == AXUIElementGetTypeID()
-                else {
-                    model.attachmentError("No focused text found.")
-                    return
-                }
-                let element = raw as! AXUIElement
-                guard Accessibility.value(element, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
-                    let text = Accessibility.value(element, kAXSelectedTextAttribute) as? String, !text.isEmpty,
-                    text.utf8.count <= 32000
-                else {
-                    model.attachmentError("Select up to 32 KB of non-private text in the other app.")
-                    return
-                }
-                model.attach(
-                    Attachment(
-                        label: "\(name) · \(text.count) characters · " + String(text.prefix(60)), content: text))
-            },
-            ToolItem(title: "Active window title", detail: name, symbol: "macwindow") { model in
-                guard let front, AXIsProcessTrusted(),
-                    let raw = Accessibility.value(
-                        AXUIElementCreateApplication(front.processIdentifier), kAXFocusedWindowAttribute),
-                    CFGetTypeID(raw) == AXUIElementGetTypeID(),
-                    let title = Accessibility.value(raw as! AXUIElement, kAXTitleAttribute) as? String
-                else {
-                    model.attachmentError("Window unavailable. Check Accessibility access.")
-                    return
-                }
-                model.attach(Attachment(label: name + " · " + title, content: name + " · " + title, symbol:"macwindow"))
-            },
-            ToolItem(title: "App name", detail: name, symbol: "app") { model in
-                if front != nil { model.attach(Attachment(label: name, content: name, symbol:"app")) }
-            },
-        ]
+        toggleShelf()
     }
 
     func attachImage(_ board:NSPasteboard) {
@@ -268,5 +260,35 @@ extension Model {
         search("")
         warning = store.value.shortcuts[key] == item ? "Saved · " + key : "Use a short word for the shortcut."
         resize()
+    }
+}
+
+enum SelectionSource {
+    private static func focused(_ pid:pid_t) -> AXUIElement? {
+        guard pid != getpid(), AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        guard let raw = Accessibility.value(app,kAXFocusedUIElementAttribute),
+              CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        let field = raw as! AXUIElement
+        AXUIElementSetMessagingTimeout(field,0.15)
+        guard Accessibility.value(field,kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole else { return nil }
+        return field
+    }
+
+    // Opening Tray checks availability without fetching the selected content.
+    static func available(_ pid:pid_t) -> Bool {
+        guard let field = focused(pid),
+              let raw = Accessibility.value(field,kAXSelectedTextRangeAttribute),
+              CFGetTypeID(raw) == AXValueGetTypeID() else { return false }
+        var range = CFRange()
+        return AXValueGetValue(raw as! AXValue,.cfRange,&range) && (1...32000).contains(range.length)
+    }
+
+    static func read(_ pid:pid_t) -> String? {
+        guard let field = focused(pid),
+              let text = Accessibility.value(field,kAXSelectedTextAttribute) as? String,
+              text.utf8.count <= 32000, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
+        return text
     }
 }

@@ -33,6 +33,18 @@ def card(prompt):
 
 
 async def handle(client, request):
+    # Bound the handshake independently of the time a resumed task may take.
+    pending = await asyncio.wait_for(negotiate(client, request), timeout=15)
+    if "control" not in request:
+        return
+    emit(type="delivered")
+    try:
+        await follow(client, request["session"], request["control"], pending)
+    except Exception:
+        emit(type="result", exit_code=1, text="Reply delivered, outcome unknown. Check this session in Hermes.")
+
+
+async def negotiate(client, request):
     sid = request["session"]
     snapshot = await client.rpc("session.resume", session_id=sid)
     if snapshot["stored_session_id"] != sid or not snapshot.get("prompts"):
@@ -60,12 +72,16 @@ async def handle(client, request):
     receipt = await client.rpc(control["kind"] + ".respond", **params)
     if receipt.get("status") != "resolved" or receipt.get("prompt_id") != control["id"]:
         raise ValueError()
+    return pending
+
+
+async def follow(client, sid, control, pending):
     for other in pending:
         if other != control:
             emit(type="control", **other)
             return
     while True:
-        frame = await client.events.get()
+        frame = await asyncio.wait_for(client.events.get(), timeout=120)
         if isinstance(frame, Exception):
             raise frame
         event = frame.get("params", {})
@@ -99,8 +115,12 @@ async def main():
     sys.path.insert(0, str(Path.home() / ".hermes/hermes-agent"))
     from hermes_cli.gateway_client import connect_gateway
     request = json.load(sys.stdin)
-    async with connect_gateway(sessions_only=True) as client:
+    gateway = connect_gateway(sessions_only=True)
+    client = await asyncio.wait_for(gateway.__aenter__(), timeout=10)
+    try:
         await handle(client, request)
+    finally:
+        await asyncio.wait_for(gateway.__aexit__(*sys.exc_info()), timeout=5)
 
 
 if __name__ == "__main__":

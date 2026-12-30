@@ -15,6 +15,8 @@ extension Tests {
             return allowed ? NSAppleEventDescriptor(string: "Paused · Sample") : nil
         }
         m.search("spotify")
+        check(sent.isEmpty && m.selected?.kind == .app, "Spotify app opens first")
+        m.move(1)
         check(sent.isEmpty && m.selected?.command?.key == "spotify", "typing never controls player")
         m.enter()
         check(sent == ["Spotify read"] && m.tool?.message == "Paused · Sample", "read only on entry")

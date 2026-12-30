@@ -71,6 +71,9 @@ final class Habits {
 struct Definition: Equatable {
     let term: String
     let meaning: String
+    static func isNote(_ text: String) -> Bool {
+        text.range(of: #"(?i)^remember\s+.*\bmeans\b"#, options:.regularExpression) != nil
+    }
     static func parse(_ text: String) -> Definition? {
         guard text.lowercased().hasPrefix("remember "),
             let split = text.range(of: " means ", options: .caseInsensitive),
@@ -131,7 +134,11 @@ enum Discovery {
 extension Model {
     var usageContext: String { desk?.front?.bundleIdentifier ?? "" }
     func remember(_ definition: Definition) {
-        guard let store = settingsStore, store.warning.isEmpty else { return }
+        guard let store = settingsStore, store.warning.isEmpty else {
+            warning = "Note not saved. Check Flightdeck settings and try again."
+            resize()
+            return
+        }
         var prefs = store.value
         prefs.terms[definition.term] = definition.meaning
         store.save(prefs)
@@ -216,6 +223,11 @@ extension Model {
                         title: hit.name, detail: url.deletingLastPathComponent().lastPathComponent, symbol: "doc",
                         url: url
                     ) { $0.choose(hit) })
+            }
+            if let selected, interim.contains(selected.id), let url = selected.url,
+               !updated.contains(where: { $0.url == url }), self.preferences.allows(url),
+               FileManager.default.fileExists(atPath: url.path) {
+                updated.insert(selected, at: min(self.toolIndex, updated.count))
             }
             self.tool?.items = updated
             if let selected, let i = updated.firstIndex(where: { $0.id == selected.id || (selected.url != nil && $0.url == selected.url) }) {

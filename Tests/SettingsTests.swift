@@ -2,7 +2,7 @@ import SwiftUI
 
 extension Tests {
     static func settingsTests() throws {
-        let root = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
+        let root = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).resolvingSymlinksInPath()
             .appendingPathComponent(".build/test-"+UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:root) }
         let path = root.appendingPathComponent("settings.json")
@@ -60,7 +60,9 @@ extension Tests {
         for (word,destination) in ["gym":file.path, "docs":root.path, "note":app.url!.path, "web":"https://example.org"] {
             model.search(word.uppercased())
             let url = model.selected?.shortcut?.destination(model.index)
-            check((url?.isFileURL == true ? url?.path : url?.absoluteString) == destination,"shortcut "+word)
+            if url?.isFileURL == true {
+                check(url?.resolvingSymlinksInPath().path == URL(fileURLWithPath:destination).resolvingSymlinksInPath().path,"shortcut "+word)
+            } else { check(url?.absoluteString == destination, "shortcut "+word) }
         }
         try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:file.path)
         check(prefs.shortcuts["gym"]?.destination(model.index) == nil,"executable document blocked")

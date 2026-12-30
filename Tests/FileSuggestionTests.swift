@@ -18,7 +18,7 @@ extension Tests {
         model.search("project res")
         check(model.selected == hit, "refine returned files synchronously")
         files.callbacks.last?([])
-        check(!model.rows.contains(hit), "authoritative empty results")
+        check(model.selected == hit, "an omitted on-disk result stays selected")
         model.local.suggestions.remember([hit])
         model.beginFind("proj", tabs: [])
         check(model.visibleItems.count == 1, "prefill universal search")

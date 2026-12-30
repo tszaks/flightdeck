@@ -101,6 +101,7 @@ extension Tests {
         check(matches == 1000, "indexed first-choice accuracy")
         model.beginFind("resume 19001", tabs: [])
         check(model.selected?.name == "Project résumé 19001.pdf", "immediate file result in universal search")
+        try FileManager.default.removeItem(at: temp.appendingPathComponent("Project résumé 19001.pdf"))
         (model.files as? FakeFiles)?.callbacks.last?([])
         check(model.selectionLost && model.selected == nil, "removed file must not redirect Return")
         model.back()

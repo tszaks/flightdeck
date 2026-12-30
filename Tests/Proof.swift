@@ -101,25 +101,37 @@ enum Proof {
         fake.events.last?(.result(Tests.checklist,"sample",0))
         discovery.checked = [0]
         try render(discovery,"checklist")
+        let compact = Model(index:(1...14).map{Hit(name:"Project \($0)",kind:.app)},backend:fake,files:FakeFiles())
+        config.maxResults = 10
+        config.position = "lower"
+        compact.apply(config,warning:"")
+        let compactPanel = LauncherPanel(compact)
+        let small = NSRect(x:0,y:0,width:1024,height:640)
+        compact.search("project")
+        try render(compact,"compact-results",height:compactPanel.layoutFrame(in:small).height-2*PanelSurface.padding)
+        compact.search("What changed?")
+        compact.ask()
+        fake.events.last?(.result(String(repeating:"Review the configuration and the deployment notes. ",count:10)+"\n"+(1...5).map{"https://example.org/review/\($0)"}.joined(separator:"\n"),"fixture",0))
+        try render(compact,"compact-answer",height:compactPanel.layoutFrame(in:small).height-2*PanelSurface.padding)
     }
 
-    static func render(_ model: Model, _ state: String) throws {
+    static func render(_ model: Model, _ state: String, height:CGFloat? = nil) throws {
         for dark in [false,true] {
             let scheme = dark ? "dark" : "light"
             let root = LauncherView(model:model)
                 .environment(\.colorScheme,dark ? .dark : .light)
-                .frame(width:CGFloat(model.preferences.width),height:model.height)
+                .frame(width:CGFloat(model.preferences.width),height:height ?? model.height)
                 .background(Color(white:dark ? 0.17 : 0.96))
                 .clipShape(RoundedRectangle(cornerRadius:26))
             let host = NSHostingView(rootView:root)
-            host.frame = NSRect(x:0,y:0,width:CGFloat(model.preferences.width),height:model.height)
+            host.frame = NSRect(x:0,y:0,width:CGFloat(model.preferences.width),height:height ?? model.height)
             let window = NSWindow(contentRect:host.frame,styleMask:.borderless,backing:.buffered,defer:false)
             window.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
             window.isOpaque = false
             window.backgroundColor = .clear
             window.contentView = host
             host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until:Date().addingTimeInterval(0.04))
+            RunLoop.main.run(until:Date().addingTimeInterval(state.hasPrefix("tray-") ? 0.25 : 0.04))
             let rep = host.bitmapImageRepForCachingDisplay(in:host.bounds)!
             host.cacheDisplay(in:host.bounds,to:rep)
             try rep.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"dist/proof/\(state)-\(scheme).png"))

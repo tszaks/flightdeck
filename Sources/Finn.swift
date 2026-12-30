@@ -9,7 +9,7 @@ struct Control: Codable, Equatable {
 }
 
 enum Event: Equatable {
-    case control(Control)
+    case control(Control), delivered
     case session(String), status(String), delta(String), result(String, String?, Int)
 
     static func parse(_ line: Data) -> Event? {
@@ -91,6 +91,39 @@ struct Hermes: FinnBackend {
         return try launch(python, ["-IB",script.path], input: input, receive: receive)
     }
 
+    // Drain stderr independently. Only fixed diagnostic labels leave this reader.
+    private final class Diagnostics {
+        let pipe = Pipe()
+        let ready = DispatchGroup()
+        var reason: String?
+        func read() {
+            ready.enter()
+            DispatchQueue.global(qos:.utility).async { [self] in
+                defer { ready.leave() }
+                var sample = Data()
+                while true {
+                    let bytes = pipe.fileHandleForReading.availableData
+                    if bytes.isEmpty { break }
+                    sample.append(bytes.prefix(8192 - sample.count))
+                }
+                let text = String(decoding: sample, as: UTF8.self).lowercased()
+                let labels = [
+                    ("authentication", "Authentication failed. Check the Hermes login."),
+                    ("unauthorized", "Authentication failed. Check the Hermes login."),
+                    ("api key", "Check the API key for the Hermes provider."),
+                    ("permission denied", "Permission denied while starting Hermes."),
+                    ("no module named", "A required Hermes module is missing."),
+                    ("profile", "Check the Hermes profile configuration."),
+                    ("connection refused", "The Hermes gateway refused the connection."),
+                    ("timed out", "The Hermes connection timed out."),
+                    ("rate limit", "The provider rate limit was reached."),
+                    ("not found", "A required Hermes resource was not found.")
+                ]
+                reason = labels.first { text.contains($0.0) }?.1
+            }
+        }
+    }
+
     private func launch(_ executable: URL, _ args: [String], input: Data? = nil,
                         receive: @escaping (Event) -> Void) throws -> () -> Void {
         let child = Process(), pipe = Pipe()
@@ -103,9 +136,11 @@ struct Hermes: FinnBackend {
         if input != nil { child.standardInput = stdin }
         else { child.standardInput = FileHandle.nullDevice }
         if input != nil { child.environment?["HERMES_HOME"] = NSHomeDirectory()+"/.hermes/profiles/finn" }
-        child.standardError = FileHandle.nullDevice
+        let diagnostics = Diagnostics()
+        child.standardError = diagnostics.pipe
         child.standardOutput = pipe
         try child.run()
+        diagnostics.read()
         DispatchQueue.global(qos: .userInitiated).async {
             if let input {
                 try? stdin.fileHandleForWriting.write(contentsOf: input)
@@ -114,7 +149,9 @@ struct Hermes: FinnBackend {
             var buffer = Data()
             func deliver(_ event: Event) { DispatchQueue.main.async { receive(event) } }
             func consume(_ line: Data) {
-                if input != nil, let control = try? JSONDecoder().decode(Control.self, from: line) {
+                if input != nil, let frame = try? JSONSerialization.jsonObject(with: line) as? [String:Any],
+                   frame["type"] as? String == "delivered" { deliver(.delivered) }
+                else if input != nil, let control = try? JSONDecoder().decode(Control.self, from: line) {
                     deliver(.control(control))
                 } else if let event = Event.parse(line) { deliver(event) }
             }
@@ -130,7 +167,8 @@ struct Hermes: FinnBackend {
             if !buffer.isEmpty { consume(buffer) }
             child.waitUntilExit()
             // Ignored if a terminal result already closed this turn.
-            deliver(.result("Hermes exited without an answer (\(child.terminationStatus)).", nil, 1))
+            let reason = diagnostics.ready.wait(timeout:.now()+0.25) == .success ? diagnostics.reason : nil
+            deliver(.result(reason ?? "Hermes exited without an answer (\(child.terminationStatus)).", nil, 1))
         }
         return { if child.isRunning { child.terminate() } }
     }

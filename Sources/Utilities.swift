@@ -66,6 +66,11 @@ extension Model {
     }
     func openTool(_ key: String) {
         guard let command = Command.find(key) else { return }
+        if command.key == "lock screen" {
+            if lockScreen() { dismiss() }
+            else { warning = "Lock Screen needs Accessibility access. Press ⌃⌘Q to lock directly."; resize() }
+            return
+        }
         if tool == nil && key != "attach" {
             savedDraft = Command.find(query)?.key == key ? "" : query
         }
