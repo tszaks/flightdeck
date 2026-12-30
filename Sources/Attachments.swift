@@ -1,6 +1,37 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+// Keep the original identity through retries. A path can be reused by another file.
+struct FileTarget {
+    let url: URL
+    private let original: Identity?
+
+    private struct Identity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let seconds: Int
+        let nanos: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard url.isFileURL, stat(url.path, &info) == 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            seconds = info.st_mtimespec.tv_sec
+            nanos = info.st_mtimespec.tv_nsec
+        }
+    }
+
+    init(_ url: URL) {
+        self.url = url
+        original = Identity(url)
+    }
+
+    var current: Bool { original != nil && Identity(url) == original }
+}
+
 extension Model {
     var canAttach: Bool { !running && control == nil && tool == nil && !actions && preview == nil }
 

@@ -142,8 +142,14 @@ extension Model {
         var prefs = store.value
         prefs.terms[definition.term] = definition.meaning
         store.save(prefs)
+        guard store.warning.isEmpty, store.value.terms[definition.term] == definition.meaning else {
+            warning = "Note not saved. Check Flightdeck settings and try again."
+            resize()
+            return
+        }
+        replying = false
         search("")
-        if store.warning.isEmpty { openTool("memory") }
+        openTool("memory")
     }
     func showMemory() {
         tool?.message = "Type “remember Atlas means my design project” in Search. Select a note to forget it."

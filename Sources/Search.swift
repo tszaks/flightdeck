@@ -46,7 +46,9 @@ enum Search {
                 includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             for case let url as URL in walk {
                 if url.pathExtension == "app" {
-                    hits.append(Hit(name: url.deletingPathExtension().lastPathComponent, kind: .app, url: url))
+                    let display = manager.displayName(atPath: url.path)
+                    let name = display.hasSuffix(".app") ? String(display.dropLast(4)) : display
+                    hits.append(Hit(name: name, kind: .app, url: url))
                     walk.skipDescendants()
                 } else if walk.level >= 3 || !allowed(url) { walk.skipDescendants() }
             }
@@ -138,9 +140,13 @@ enum Search {
             return true
         }
 
+        func exactApp(_ entry: Entry) -> Bool {
+            entry.hit.kind == .app && !joined.isEmpty && entry.compact == joined
+        }
+
         func tier(_ entry:Entry) -> (Int,Int)? {
             guard !key.isEmpty else { return nil }
-            if entry.key == key { return (8,0) }
+            if entry.key == key || exactApp(entry) { return (8,0) }
             if entry.hit.kind == .file, normalize((entry.hit.name as NSString).deletingPathExtension) == key { return (7,0) }
             if entry.key.hasPrefix(key) { return (6,0) }
             if let range = entry.key.range(of:" "+key) {
@@ -163,7 +169,7 @@ enum Search {
         for entry in entries {
             guard let (tier,offset) = pattern.tier(entry),
                   let order = preferences.results.firstIndex(of:entry.hit.category) else { continue }
-            let rank = (tier >= 4 ? 200000 : tier == 3 ? 100000 : 0)
+            let rank = (tier == 8 && entry.hit.kind != .file ? 300000 : tier >= 4 ? 200000 : tier == 3 ? 100000 : 0)
             let usage = min(8,max(0,picks[entry.id] ?? 0))
             scored.append((rank-order*10000+tier*1000+usage*100-min(offset,49),entry.hit))
         }
@@ -183,7 +189,7 @@ struct MathParser {
     private var input: ArraySlice<Character>
     static func solve(_ text: String) -> String? {
         guard text.count <= 256, text.contains(where: { "+-*/×÷^%".contains($0) }),
-              text.range(of: #"^\s*\d{4}-\d{1,2}-\d{1,2}\s*$"#, options: .regularExpression) == nil else { return nil }
+              text.range(of: #"^\s*(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/](?:\d{2}|\d{4}))\s*$"#, options: .regularExpression) == nil else { return nil }
         let expression = text.replacingOccurrences(of: #"(?i)%\s+of\s+"#, with:"/100*", options:.regularExpression)
         var parser = MathParser(input: ArraySlice(expression))
         guard let value = parser.expression(), parser.peek == nil, value.isFinite else { return nil }
@@ -199,7 +205,11 @@ struct MathParser {
         guard var n = term() else { return nil }
         while let op = peek, op == "+" || op == "-" {
             input.removeFirst()
-            guard let rhs = term() else { return nil }
+            guard var rhs = term() else { return nil }
+            if peek == "%" {
+                input.removeFirst()
+                rhs = n * (rhs / 100)
+            }
             n = op == "+" ? n + rhs : n - rhs
         }
         return n

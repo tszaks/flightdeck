@@ -36,6 +36,7 @@ extension Tests {
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try fieldReview(root)
         try dailyUse(root)
         privateInput(root)
         try localDestinations(root)
@@ -44,6 +45,164 @@ extension Tests {
         try catalog(root)
         everydayKeys()
         expiryAndClipboard()
+    }
+
+    private static func fieldReview(_ root: URL) throws {
+        func command(_ key: String, _ code: Int, _ k: Keyboard) {
+            let e = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                windowNumber: k.panel.windowNumber, context: nil, characters: key,
+                charactersIgnoringModifiers: key,
+                isARepeat: false, keyCode: UInt16(code))!
+            _ = k.panel.performKeyEquivalent(with: e)
+        }
+        let note = Keyboard()
+        let file = root.appendingPathComponent("bad-settings.json")
+        try Data("{".utf8).write(to: file)
+        let store = SettingsStore(url: file)
+        store.start()
+        note.model.settingsStore = store
+        note.type("plan a walk")
+        note.submit()
+        note.finn.events.last?(.result("Ready", "s", 0))
+        let draft = "remember desk means upstairs"
+        note.type(draft)
+        note.submit()
+        check(!note.model.finnFallback && !note.model.notice.isEmpty, "failed note stays a local action")
+        note.submit()
+        note.key("\t", kVK_Tab)
+        check(
+            note.finn.questions.count == 1 && note.model.query == draft,
+            "retry and Tab never transmit a local note")
+        try Data(#"{"version":1}"#.utf8).write(to: file)
+        store.reload()
+        note.submit()
+        check(
+            store.value.terms["desk"] == "upstairs" && note.finn.questions.count == 1,
+            "retry saves locally after recovery")
+
+        let url = root.appendingPathComponent("brief.txt")
+        try Data("sample".utf8).write(to: url)
+        for failure in ["throw", "exit", "delete", "replace", "hide", "save"] {
+            let k = Keyboard()
+            k.model.attachFiles([url])
+            k.type("summarize this")
+            if failure == "delete" || failure == "replace" {
+                if failure == "delete" {
+                    try FileManager.default.removeItem(at: url)
+                } else {
+                    try Data("replacement".utf8).write(to: url, options: .atomic)
+                }
+                k.submit()
+                check(k.finn.questions.isEmpty && !k.model.notice.isEmpty, "refuse stale file " + failure)
+                try Data("sample".utf8).write(to: url)
+                continue
+            }
+            if failure == "hide" {
+                k.model.hide()
+                k.model.reopen()
+            } else if failure == "save" {
+                command("s", kVK_ANSI_S, k)
+            } else {
+                k.finn.unavailable = failure == "throw"
+                k.submit()
+                if failure == "exit" { k.finn.events.last?(.result("Offline", nil, 1)) }
+                k.finn.unavailable = false
+            }
+            check(
+                k.model.target == url && k.model.query == "summarize this",
+                "keep file and question " + failure)
+            let count = k.finn.questions.count
+            k.submit()
+            check(
+                k.finn.questions.count == count + 1 && k.finn.questions.last == url.path + "\nsummarize this",
+                "same request " + failure)
+        }
+        let clip = Keyboard()
+        clip.model.attach(Attachment(label: "Excerpt", content: "example"))
+        clip.type("read this")
+        clip.finn.unavailable = true
+        clip.submit()
+        check(clip.model.attachment?.content == "example", "retain context after failed launch")
+
+        let chat = Keyboard([Hit(name: "Notes", kind: .app)])
+        let desk = Desk(chat.model)
+        desk.display = { [weak chat] in chat?.panel.bind($0) }
+        chat.type("plan a trip")
+        chat.submit()
+        chat.finn.events.last?(.result("Ready", "s", 0))
+        chat.key("\u{1b}", kVK_Escape)
+        chat.model.reopen()
+        check(
+            desk.active !== chat.model && desk.active.fieldOnly, "seen answer reopens in search immediately")
+        for c in "notes" {
+            chat.panel.queryField?.sync(desk.active)
+            chat.panel.sendEvent(
+                NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: chat.panel.windowNumber, context: nil, characters: String(c),
+                    charactersIgnoringModifiers: String(c), isARepeat: false, keyCode: 0)!)
+        }
+        check(desk.active.selected?.kind == .app, "Notes after chat chooses local app")
+        desk.active.search("")
+        command("r", kVK_ANSI_R, chat)
+        check(
+            desk.active === chat.model && chat.model.session == "s" && chat.model.query.isEmpty,
+            "resume previous chat from empty search")
+        desk.select(chat.model)
+        chat.model.search("")
+        chat.type("book a room")
+        command("s", kVK_ANSI_S, chat)
+        check(chat.model.query == "book a room", "save shortcut does not replace reply")
+        chat.finn.unavailable = false
+        chat.submit()
+        chat.finn.events.last?(.result("Offline", nil, 1))
+        check(
+            chat.model.answer == "Ready" && chat.model.query == "book a room",
+            "failed follow-up keeps prior answer and reply")
+
+        let catalog = Keyboard(
+            Search.settings + ["FindMy", "Bluetooth File Exchange", "Tray"].map { Hit(name: $0, kind: .app) })
+        for (q, kind) in [("find my", Hit.Kind.app), ("bluetooth", .setting), ("tray", .tool)] {
+            catalog.model.search("")
+            catalog.type(q)
+            check(catalog.model.selected?.kind == kind, "catalog destination " + q)
+        }
+        catalog.model.local.trayReader = { nil }
+        catalog.model.selectionProbe = { _ in false }
+        check(catalog.model.rows.dropFirst().first?.kind == .app, "standalone Tray remains available")
+        catalog.submit()
+        check(catalog.model.shelf != nil && catalog.finn.questions.isEmpty, "Tray opens inside the launcher")
+        let timer = Keyboard()
+        timer.type("1h 30m timer")
+        timer.submit()
+        check(
+            timer.model.local.until.map { abs($0.timeIntervalSinceNow - 5400) < 2 } == true,
+            "compound timer starts locally")
+        timer.model.local.countdown(nil)
+        for bad in ["timer 1h 2h", "timer 24h1s", "timer 1m2h", "timer 1h junk", "timer 0m"] {
+            check(Command.duration(bad) == nil, "bounded timer grammar")
+        }
+        check(
+            MathParser.solve("12 - 10 - 2") == "0" && MathParser.solve("80 + 25%") == "100",
+            "unambiguous arithmetic")
+        check(Command.convert("2 lb 5 in to kg") == nil, "reject mixed dimensions")
+        for date in ["12/30/2026", "12-30-2026", "12/31/26", "2026/12/30", "2026-12-30"] {
+            let k = Keyboard()
+            k.type(date)
+            check(
+                !k.model.rows.contains { $0.kind == .math } && k.model.requiresExplicitAsk,
+                "date held " + date)
+        }
+        for (q, result) in [
+            ("10 minute timer", "Start 00:10:00"), ("timer 1h 30m", "Start 01:30:00"),
+            ("timer 1h30m", "Start 01:30:00"), ("85 - 20%", "68"), ("1 hour to minutes", "60 min"),
+            ("5 ft 10 in to cm", "177.8"), ("show downloads", "Downloads"),
+        ] {
+            let k = Keyboard()
+            k.type(q)
+            check(k.model.selected?.name.hasPrefix(result) == true, "everyday wording " + q)
+        }
     }
 
     private static func dailyUse(_ root: URL) throws {
@@ -159,23 +318,26 @@ extension Tests {
         check(tray.model.shelf?.selection.count == 2, "Tray keeps picks across filters")
         let groups = [
             TrayBatch(phone: false, files: shelf.captures.prefix(3).map(\.asset), receivedAt: nil),
-            TrayBatch(phone: true, files: shelf.captures.suffix(2).map(\.asset), receivedAt: nil),
+            TrayBatch(phone: true, files: shelf.captures.suffix(2).reversed().map(\.asset), receivedAt: nil),
         ]
         let data = try JSONEncoder().encode(groups)
         tray.model.local.trayReader = { data }
         tray.model.selectionProbe = { _ in false }
         tray.model.reloadShelf()
         let until = Date().addingTimeInterval(2)
-        while tray.model.shelf?.captures.isEmpty == true && Date() < until {
+        while tray.model.shelf?.cursor != 1 && Date() < until {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
         check(
-            tray.model.shelf?.source == .incoming && tray.model.shelf?.selection.count == 2,
+            tray.model.shelf?.source == .incoming && tray.model.shelf?.selection.count == 2 && tray.model.shelf?.cursor == 1,
             "Tray refresh keeps filter and picks")
         tray.model.local.trayReader = { Data([0]) }
         tray.model.reloadShelf()
         check(tray.model.shelf?.selection.count == 2, "refresh keeps visible Tray picks while loading")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        let failureDeadline = Date().addingTimeInterval(2)
+        while tray.model.notice.isEmpty && Date() < failureDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         check(
             tray.model.shelf?.selection.count == 2 && !tray.model.notice.isEmpty,
             "failed refresh keeps picks with a reason")

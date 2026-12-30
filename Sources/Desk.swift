@@ -63,6 +63,20 @@ final class Desk {
             models.removeAll { $0 === expired && $0 !== active && $0.status == "Saved result" }
         }
     }
+    private weak var lastConversation: Model?
+
+    func reopenSearch() {
+        lastConversation = active
+        newTask()
+    }
+
+    func resumeConversation() {
+        guard active.fieldOnly, active.query.isEmpty, let lastConversation,
+              models.contains(where: { $0 === lastConversation }), lastConversation.canFollowUp else { return }
+        select(lastConversation)
+        if active.canFollowUp { active.replying = true }
+    }
+
     func newTask() {
         if let blank = models.first(where: { $0.question.isEmpty && !$0.running && $0.draftText.isEmpty && $0.pausedDraft.isEmpty && $0.attachment == nil && $0.target == nil }) {
             select(blank)
@@ -90,8 +104,10 @@ final class Desk {
     func select(_ model: Model) {
         if active !== model {
             model.picks.merge(active.picks, uniquingKeysWith: max)
-            active.pausedDraft = active.control == nil ? active.draftText : ""
-            active.hide(switching:true)
+            if !active.hidden {
+                active.pausedDraft = active.control == nil ? active.draftText : ""
+                active.hide(switching:true)
+            }
             active.resize = {}
             active.dismiss = {}
             active = model

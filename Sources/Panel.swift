@@ -513,7 +513,7 @@ final class LauncherPanel: NSPanel {
             case "f" where !model.running && model.control == nil: model.beginFind(model.query); return true
             case "j" where event.modifierFlags.contains(.shift): model.attachSelection(); return true
             case "n": model.desk?.newTask(); return true
-            case "s" where model.shelf != nil: return true
+            case "s" where model.shelf != nil || model.hasAttachment || !model.draftText.isEmpty || !model.query.isEmpty: return true
             case "s" where !model.running && model.control == nil:
                 model.search("save this as ")
                 NotificationCenter.default.post(name:.focusSearch,object:nil)
@@ -530,6 +530,9 @@ final class LauncherPanel: NSPanel {
             case "k": model.toggleActions(); return true
             case "y": model.perform(.preview); return true
             case "c" where event.modifierFlags.contains(.option): model.perform(.copy); return true
+            case "r" where model.fieldOnly && model.query.isEmpty:
+                model.desk?.resumeConversation()
+                return true
             case "r" where model.canFollowUp:
                 model.replying = true
                 NotificationCenter.default.post(name:.focusSearch,object:nil)

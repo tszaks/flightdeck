@@ -154,7 +154,12 @@ final class Model: ObservableObject {
     @Published var answer = ""
     @Published var control: Control?
     @Published var replying = false
-    @Published var target: URL?
+    @Published private var fileTarget: FileTarget?
+    private var submittedFile: FileTarget?
+    var target: URL? {
+        get { fileTarget?.url }
+        set { fileTarget = newValue.map(FileTarget.init) }
+    }
     @Published var actions = false
     @Published var actionIndex = 0
     @Published var preview: URL?
@@ -263,6 +268,7 @@ final class Model: ObservableObject {
     private var cancel: (() -> Void)?
     private(set) var session: String?
     private var closed: Date?
+    var hidden: Bool { closed != nil }
     private var expiry: DispatchWorkItem?
     private var navigated = false
     @Published var selectionLost = false
@@ -337,7 +343,8 @@ final class Model: ObservableObject {
                              kind:.shortcut, shortcut:shortcut), at:0)
             local = Array(local.prefix(preferences.maxResults))
         }
-        let exactApp = local.first { $0.kind == .app && $0.name.compare(q,options:[.caseInsensitive,.diacriticInsensitive]) == .orderedSame }
+        let pattern = Search.Pattern(q)
+        let exactApp = local.first { $0.kind == .app && pattern.exactApp(Search.Entry($0)) }
         if shortcut == nil,let note = Definition.parse(q) {
             local = [Hit(name:"Remember “"+note.term+"”",kind:.tool,command:Command(key:"note",title:"Remember",symbol:"bookmark",detail:preferences.terms[note.term] == nil ? "Save locally" : "Update locally"))]
         } else if shortcut == nil,q.lowercased().hasPrefix("find ") {
@@ -348,7 +355,9 @@ final class Model: ObservableObject {
             local.insert(Hit(name:command.title,kind:.tool,command:command),at:0)
         }
         let exactTool = local.contains { $0.kind == .tool }
-        if exactTool, let exactApp {
+        // Tray's inline picker is the primary destination for its own command.
+        // Keep the standalone utility available as the next result.
+        if exactTool, local.first?.command?.key != "tray", let exactApp {
             local.removeAll { $0 == exactApp }
             local.insert(exactApp,at:0)
         }
@@ -489,6 +498,11 @@ final class Model: ObservableObject {
     func choose(_ hit: Hit, reveal: Bool = false) {
         if let command = hit.command {
             guard !reveal else { return }
+            if command.key == "tray", canAttach {
+                search("")
+                toggleShelf()
+                return
+            }
             if command.key == "note",let note = Definition.parse(query.trimmingCharacters(in:.whitespacesAndNewlines)) { remember(note); return }
             if command.key == "scoped" { beginFind(query); return }
             if command.key == "find" { beginFind(String(query.trimmingCharacters(in:.whitespaces).dropFirst(5))); return }
@@ -603,18 +617,13 @@ final class Model: ObservableObject {
     func enter(reveal: Bool = false) {
         if let shelf { if !reveal { attachCaptures(shelf.selection) }; return }
         if selectionLost { return }
-        if !reveal && tool == nil && !actions && preview == nil && control == nil && (replying || hasAttachment),
-           let note = Definition.parse(query.trimmingCharacters(in:.whitespacesAndNewlines)) {
-            guard !hasAttachment else { warning = "Remove the attachment to save a local note."; resize(); return }
-            replying = false
-            remember(note)
-            return
-        }
-        if !reveal && tool == nil && !actions && preview == nil && (invalidNote || requiresExplicitAsk) {
-            if invalidNote { warning = "Note not saved. Use a short term and meaning without sensitive information." }
-            else { blockedReturn = true }
-            resize()
-            return
+        if !reveal && !actions && preview == nil {
+            if handleLocalNote() { return }
+            if tool == nil && requiresExplicitAsk {
+                blockedReturn = true
+                resize()
+                return
+            }
         }
         if let key = tool?.key, (key == "weather" || key.hasPrefix("weather ")), !query.isEmpty, !reveal, Self.saveKey(query) == nil {
             let city = query.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -637,11 +646,30 @@ final class Model: ObservableObject {
         }
     }
 
-    func ask() {
-        if shelf != nil || actions || preview != nil { return }
-        if invalidNote {
+    // Both Return and Tab must resolve a reserved local command before considering chat.
+    private func handleLocalNote() -> Bool {
+        guard control == nil, tool == nil else { return false }
+        let text = query.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard Definition.isNote(text) else { return false }
+        if hasAttachment {
+            attachmentError("Remove the attachment to save a local note.")
+        } else if let note = Definition.parse(text) {
+            remember(note)
+        } else {
             warning = "Note not saved. Use a short term and meaning without sensitive information."
             resize()
+        }
+        return true
+    }
+
+    func ask() {
+        if shelf != nil || actions || preview != nil || handleLocalNote() { return }
+        if let fileTarget, !fileTarget.current {
+            attachmentError("The file changed or disappeared. Remove it and choose it again.")
+            return
+        }
+        if let temporary = attachment?.temporary, !FileManager.default.fileExists(atPath:temporary.path) {
+            attachmentError("The image is no longer available. Remove it and paste it again.")
             return
         }
         if let captures = attachment?.captures, !captures.allSatisfy(\.current) {
@@ -685,6 +713,7 @@ final class Model: ObservableObject {
             return
         }
         let path = target?.path
+        submittedFile = fileTarget
         target = nil
         desk?.archive(self)
         if !answer.isEmpty || card != nil {
@@ -729,6 +758,27 @@ final class Model: ObservableObject {
         previous = nil
         if answer.isEmpty && card == nil { answer = reason }
         else { warning = reason }
+    }
+
+    private func releaseSubmission() {
+        submittedFile = nil
+        inFlight?.remove()
+        inFlight = nil
+    }
+
+    private func recoverDraft(_ reason: String) {
+        let draft = question
+        let canRestore = answer.isEmpty && streamBuffer.isEmpty && query.isEmpty && tool == nil
+            && pausedDraft.isEmpty && !hasAttachment
+        interrupted(reason)
+        guard canRestore else { releaseSubmission(); return }
+        fileTarget = submittedFile
+        submittedFile = nil
+        attachment = inFlight
+        inFlight = nil
+        replying = true
+        search(draft)
+        if hasAttachment || answer != reason { warning = reason }
     }
 
     private func start(text: String?, pending: Control? = nil, detached: String? = nil) {
@@ -797,22 +847,13 @@ final class Model: ObservableObject {
                 if self.closed != nil { self.scheduleExpiry(from: Date()) }
                 self.status = detached != nil ? "Input required" : code == 0 ? "Finn" : "Hermes"
                 if code != 0 && pending == nil && detached == nil {
-                    let restoreDraft = self.previous == nil && self.answer.isEmpty && self.streamBuffer.isEmpty
-                        && self.query.isEmpty && self.tool == nil && self.closed == nil && self.pausedDraft.isEmpty
-                    self.interrupted(message.isEmpty ? "Hermes stopped unexpectedly." : message)
-                    if restoreDraft {
-                        self.replying = true
-                        self.search(self.question)
-                    }
-                    self.inFlight?.remove()
-                    self.inFlight = nil
+                    self.recoverDraft(message.isEmpty ? "Hermes stopped unexpectedly." : message)
                     break
                 }
                 self.previous = nil
                 self.answer = self.replyDelivered && code != 0 && value == nil ? self.uncertainOutcome :
                     detached ?? (message.isEmpty ? "No answer returned." : message)
-                self.inFlight?.remove()
-                self.inFlight = nil
+                self.releaseSubmission()
                 if code == 0 {
                     (self.answer,self.card) = Card.parse(self.answer)
                     self.links = Results.rows(self.answer)
@@ -839,8 +880,7 @@ final class Model: ObservableObject {
             if turn == id { cancel = stop }
         } catch {
             turn = nil
-            inFlight?.remove()
-            inFlight = nil
+            if pending != nil || detached != nil { releaseSubmission() }
             if let pending {
                 restorePrompt(pending)
                 activity()
@@ -851,18 +891,14 @@ final class Model: ObservableObject {
             status = detached == nil ? "Couldn’t start Hermes" : "Input required"
             if let detached { answer = detached }
             else {
-                let draft = question
-                interrupted("Check the local Hermes installation and Finn profile.")
-                replying = true
-                search(draft)
+                recoverDraft("Check the local Hermes installation and Finn profile.")
             }
             resize()
         }
     }
 
     func removeContext() {
-        inFlight?.remove()
-        inFlight = nil
+        releaseSubmission()
         attachment?.remove()
         attachment = nil
     }
@@ -872,8 +908,7 @@ final class Model: ObservableObject {
         turn = nil
         cancel?()
         cancel = nil
-        inFlight?.remove()
-        inFlight = nil
+        releaseSubmission()
         activity()
         status = "Stopped"
         if let pendingReply {
@@ -897,6 +932,11 @@ final class Model: ObservableObject {
 
     private func expireIfNeeded(_ now: Date) {
         guard let closed, now.timeIntervalSince(closed) >= 180, !running else { return }
+        if hasAttachment && pausedDraft.isEmpty {
+            removeContext()
+            target = nil
+            search("")
+        }
         followUpDraft = ""
         searchDraft = ""
         if desk != nil && !question.isEmpty {
@@ -916,8 +956,13 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        if !switching && hasAttachment && LocalState.eligible(draftText,types:[]) {
+            shelf = nil
+            scheduleExpiry(from: now)
+            return
+        }
         if !switching {
-            followUpDraft = replying && control == nil && !running && LocalState.eligible(draftText,types:[]) ? draftText : ""
+            followUpDraft = replying && !hasAttachment && control == nil && !running && LocalState.eligible(draftText,types:[]) ? draftText : ""
             attachment?.remove()
             attachment = nil
             target = nil
@@ -932,16 +977,16 @@ final class Model: ObservableObject {
     }
 
     func reopen(at now: Date = Date(), fromLauncher: Bool = true) {
-        expiry?.cancel()
-        let expired = closed.map { now.timeIntervalSince($0) >= 180 } ?? false
         expireIfNeeded(now)
-        // Keep unread results and pending decisions visible. A seen, expired
-        // conversation is still available through Activity.
-        if fromLauncher, expired, !running, !unread, control == nil, !question.isEmpty,
-           let desk, desk.active === self {
-            desk.newTask()
+        // Reopening a read answer is a new search. The previous task keeps
+        // its original three-minute deadline, including while search is open.
+        if fromLauncher, closed != nil, !running, !unread, control == nil, !question.isEmpty,
+           followUpDraft.isEmpty, searchDraft.isEmpty, pausedDraft.isEmpty, !hasAttachment,
+           query.isEmpty, let desk, desk.active === self {
+            desk.reopenSearch()
             return
         }
+        expiry?.cancel()
         closed = nil
         unread = false
         if !followUpDraft.isEmpty {

@@ -23,6 +23,12 @@ struct Command: Equatable {
     static func find(_ raw: String) -> Command? {
         let q = raw.lowercased()
         guard !q.isEmpty else { return nil }
+        if q.hasPrefix("show ") {
+            let requested = String(q.dropFirst(5))
+            if let tool = names.first(where: { $0.0 == requested }) {
+                return Command(key:tool.0,title:tool.1,symbol:tool.2)
+            }
+        }
         if q == "lock screen" { return Command(key:q,title:"Lock Screen",symbol:"lock",detail:"Lock") }
         if q == "apple music" { return Command(key:q,title:"Apple Music controls",symbol:"music.note") }
         if let seconds = duration(q) {
@@ -50,16 +56,35 @@ struct Command: Equatable {
         let text = String(q.dropFirst(7)).trimmingCharacters(in: .whitespaces)
         return text.capitalized
     }
+    static let timeUnits: [String: UnitDuration] = [
+        "s":.seconds, "sec":.seconds, "secs":.seconds, "second":.seconds, "seconds":.seconds,
+        "min":.minutes, "mins":.minutes, "minute":.minutes, "minutes":.minutes,
+        "h":.hours, "hr":.hours, "hrs":.hours, "hour":.hours, "hours":.hours
+    ]
     static func duration(_ q: String) -> Int? {
-        guard q.hasPrefix("timer ") else { return nil }
-        let text = q.dropFirst(6).trimmingCharacters(in: .whitespaces)
-        let digits = text.prefix(while: { $0.isNumber })
-        let unit = text.dropFirst(digits.count).trimmingCharacters(in:.whitespaces)
-        let scales = ["s":1,"sec":1,"second":1,"seconds":1,"m":60,"min":60,"minute":60,"minutes":60,
-                      "h":3600,"hr":3600,"hour":3600,"hours":3600]
-        guard let scale = scales[unit], let n = Int(digits), n > 0, n <= 86400 / scale
+        var rest: Substring
+        if q.hasPrefix("timer ") { rest = q.dropFirst(6) }
+        else if q.hasSuffix(" timer") { rest = q.dropLast(6) }
         else { return nil }
-        return n * scale
+        func spaces() { rest = rest.drop(while: { $0.isWhitespace }) }
+        spaces()
+        var total = 0
+        var previous = Int.max
+        while !rest.isEmpty {
+            let digits = rest.prefix(while: { $0.isNumber })
+            guard let value = Int(digits) else { return nil }
+            rest = rest.dropFirst(digits.count)
+            spaces()
+            let unit = rest.prefix(while: { $0.isLetter })
+            guard let duration = timeUnits[unit == "m" ? "min" : String(unit)] else { return nil }
+            let scale = Int(duration.converter.baseUnitValue(fromValue: 1))
+            guard scale < previous, value <= (86400 - total) / scale else { return nil }
+            previous = scale
+            total += value * scale
+            rest = rest.dropFirst(unit.count)
+            spaces()
+        }
+        return total > 0 ? total : nil
     }
     static func clock(_ n: Int) -> String { String(format: "%02d:%02d:%02d", n / 3600, n / 60 % 60, n % 60) }
     static let currencies = Set(Locale.Currency.isoCurrencies.map(\.identifier))
@@ -86,16 +111,26 @@ struct Command: Equatable {
             "gal": UnitVolume.gallons, "ml": UnitVolume.milliliters, "l": UnitVolume.liters,
             "cups": UnitVolume.cups, "tsp": UnitVolume.teaspoons, "tbsp": UnitVolume.tablespoons,
         ],
-        ["s": UnitDuration.seconds, "min": UnitDuration.minutes, "h": UnitDuration.hours],
+        timeUnits,
     ]
     static func convert(_ q: String) -> String? {
-        guard let (amount, from, to) = conversion(q) else { return nil }
+        guard q.count <= 256 else { return nil }
+        let parts = q.lowercased().replacingOccurrences(of: #"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)"#,
+            with: " ", options: .regularExpression).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard parts.count >= 4, parts.count.isMultiple(of:2), ["to","in"].contains(parts[parts.count-2]),
+              let target = parts.last else { return nil }
         for group in units {
-            if let a = group[from], let b = group[to] {
-                let value = b.converter.value(fromBaseUnitValue: a.converter.baseUnitValue(fromValue: amount))
-                guard value.isFinite else { return nil }
-                return value.formatted(.number.precision(.fractionLength(0...6))) + " " + b.symbol
+            guard let output = group[target] else { continue }
+            // Only additive units can be combined. Absolute temperatures have offsets.
+            if parts.count > 4 && output is UnitTemperature { return nil }
+            var total = 0.0
+            for i in stride(from:0,to:parts.count-2,by:2) {
+                guard let amount = Double(parts[i]), let source = group[parts[i+1]] else { return nil }
+                total += source.converter.baseUnitValue(fromValue:amount)
             }
+            let value = output.converter.value(fromBaseUnitValue:total)
+            guard value.isFinite else { return nil }
+            return value.formatted(.number.precision(.fractionLength(0...6))) + " " + output.symbol
         }
         return nil
     }
