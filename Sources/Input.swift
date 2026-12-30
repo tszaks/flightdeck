@@ -12,8 +12,7 @@ final class QueryField: NSTextField, NSTextFieldDelegate {
     }
     func controlTextDidChange(_ notification: Notification) {
         if let model, model.query != stringValue {
-            if model.canFollowUp { model.replying = true }
-            model.search(stringValue)
+            model.editField(stringValue)
         }
     }
     func sync(_ source: Model) {

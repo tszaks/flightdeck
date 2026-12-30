@@ -25,20 +25,22 @@ struct TrayShelf {
         captures.filter { source == .all || $0.incoming == (source == .incoming) }
     }
     var selection: [TrayAsset] {
-        if multiple { return visible.map(\.asset).filter(marked.contains) }
+        if multiple { return captures.map(\.asset).filter(marked.contains) }
         let items = visible
         return items.indices.contains(cursor) ? [items[cursor].asset] : []
     }
     mutating func filter(_ next: Source) {
         guard source != next else { return }
         source = next
-        marked = []
         cursor = 0
     }
     mutating func move(_ distance: Int) {
         let count = visible.count
         guard count > 0 else { return }
-        cursor = (cursor + distance % count + count) % count
+        // A short last row has no tile below its final column.
+        if distance == 3 && cursor / 3 == (count - 1) / 3 { return }
+        if distance == -3 && cursor < 3 { return }
+        cursor = min(count - 1, max(0, cursor + distance))
     }
     mutating func toggle(_ index: Int) {
         let items = visible
@@ -49,10 +51,10 @@ struct TrayShelf {
         if !marked.insert(asset).inserted { marked.remove(asset) }
     }
 
-    mutating func populate(_ data: Data?) {
+    mutating func populate(_ data: Data?) -> Bool {
         guard let data else {
             message = "No Tray history yet. Open Tray and take a screenshot."
-            return
+            return false
         }
         do {
             let groups = try TrayBridge.decode(data)
@@ -65,7 +67,11 @@ struct TrayShelf {
                 }
             }
             message = captures.isEmpty ? "No captures available. Check access to the original files." : ""
-        } catch { message = "Couldn’t read Tray history. Refresh with ⌘R." }
+            return true
+        } catch {
+            message = "Couldn’t read Tray history. Refresh with ⌘R."
+            return false
+        }
     }
 }
 
@@ -79,7 +85,16 @@ extension Model {
         reloadShelf()
     }
     func reloadShelf() {
-        let state = TrayShelf()
+        var initial = TrayShelf()
+        initial.source = shelf?.source ?? .all
+        initial.multiple = shelf?.multiple ?? false
+        initial.marked = shelf?.marked ?? []
+        initial.cursor = shelf?.cursor ?? 0
+        initial.captures = shelf?.captures ?? []
+        if !initial.captures.isEmpty { initial.message = "" }
+        initial.offersSelection = shelf?.offersSelection ?? false
+        let state = initial
+        warning = settingsWarning
         cancelShelfSearch()
         shelf = state
         resize()
@@ -87,20 +102,29 @@ extension Model {
         let pid = desk?.front?.processIdentifier
         let checkSelection = selectionProbe
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard checkSelection(pid) else { return }
+            let available = checkSelection(pid)
             DispatchQueue.main.async {
                 guard let self, self.shelf?.id == state.id else { return }
-                self.shelf?.offersSelection = true
+                self.shelf?.offersSelection = available
             }
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var result = state
-            result.populate(read())
+            var result = TrayShelf()
+            let success = result.populate(read())
             let loaded = result
             DispatchQueue.main.async {
-                guard let self, self.shelf?.id == loaded.id else { return }
-                self.shelf?.captures = loaded.captures
-                self.shelf?.message = loaded.message
+                guard let self, var current = self.shelf, current.id == state.id else { return }
+                if !success && !current.captures.isEmpty {
+                    self.attachmentError("Couldn’t refresh Tray. Showing previous captures. Retry with ⌘R.")
+                    return
+                }
+                let items = current.visible
+                let cursor = items.indices.contains(current.cursor) ? items[current.cursor].asset : nil
+                current.captures = loaded.captures
+                current.marked.formIntersection(loaded.captures.map(\.asset))
+                current.cursor = current.visible.firstIndex { $0.asset == cursor } ?? 0
+                current.message = loaded.message
+                self.shelf = current
                 self.resize()
             }
         }
@@ -113,8 +137,17 @@ extension Model {
     }
     func chooseCapture(_ index: Int) {
         guard let shelf, shelf.visible.indices.contains(index) else { return }
-        if shelf.multiple { self.shelf?.toggle(index) } else { attachCaptures([shelf.visible[index].asset]) }
+        if shelf.multiple { toggleCapture(index) } else { attachCaptures([shelf.visible[index].asset]) }
     }
+    func toggleCapture(_ index: Int) {
+        shelf?.toggle(index)
+        if warning == Self.captureLimit {
+            warning = settingsWarning
+            resize()
+        }
+    }
+    private static let captureLimit = "Attach up to 12 captures at once."
+
     func attachCaptures(_ files: [TrayAsset]) {
         guard canAttach, !files.isEmpty else { return }
         guard files.allSatisfy(\.current) else {
@@ -125,7 +158,7 @@ extension Model {
         var combined = previous
         for file in files where !combined.contains(file) { combined.append(file) }
         guard combined.count <= 12 else {
-            attachmentError("Attach up to 12 captures at once.")
+            attachmentError(Self.captureLimit)
             return
         }
         shelf = nil
@@ -177,8 +210,8 @@ struct TrayShelfView: View {
                         model.shelf?.marked = []
                         model.shelf?.multiple = false
                     }
-                    Button("Attach \(shelf.marked.count)") { model.attachCaptures(shelf.selection) }
-                        .buttonStyle(.borderedProminent).disabled(shelf.marked.isEmpty)
+                    Button("Attach \(shelf.selection.count)") { model.attachCaptures(shelf.selection) }
+                        .buttonStyle(.borderedProminent).disabled(shelf.selection.isEmpty)
                 } else {
                     Button("Select") { model.shelf?.multiple = true }.disabled(shelf.visible.isEmpty)
                 }
@@ -207,7 +240,7 @@ struct TrayShelfView: View {
                                                 selected ? shelf.selection : [capture.asset]
                                             },
                                             click: { shift in
-                                                if shift { model.shelf?.toggle(i) } else { model.chooseCapture(i) }
+                                                if shift { model.toggleCapture(i) } else { model.chooseCapture(i) }
                                             })
                                     )
                                     .help(capture.asset.url.lastPathComponent)

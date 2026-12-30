@@ -57,11 +57,19 @@ enum Proof {
         try render(preview,"fallback")
         preview.search("exc")
         try render(preview,"results")
+        preview.search("how do I install node.js")
+        preview.enter()
+        try render(preview,"guarded")
+
         preview.search("How do I capture part of the screen?")
         preview.ask()
         try render(preview,"working")
         fake.events.last?(.result("Press Shift–Command–4, then drag over the area you want to capture. Release to save the screenshot to your desktop.\n\nHold Control as you release to copy it to the clipboard instead.\nhttps://support.apple.com/en-us/102646", "sample",0))
         try render(preview,"answer")
+        preview.replying = true
+        preview.search("And just a window?")
+        try render(preview,"follow-up")
+        preview.replying = false
         preview.search("Organize my project notes")
         preview.ask()
         fake.pending = Control(kind:"approval",id:"sample",generation:1,

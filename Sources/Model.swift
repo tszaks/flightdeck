@@ -14,14 +14,24 @@ final class Model: ObservableObject {
     var canFollowUp: Bool { showingAnswer && !running && control == nil && session != nil }
     var draftText:String { tool == nil ? query : savedDraft }
     @Published private(set) var waitingForFiles = false
+    @Published private var blockedReturn = false
+    private var draftNeedsTab = false
+    private var expiredSession = false
+    var expiredReply: Bool { expiredSession && replying && control == nil }
     private var invalidNote: Bool {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return control == nil && Definition.isNote(text) && Definition.parse(text) == nil
     }
+    var showsSendHint: Bool {
+        guard shelf == nil, tool == nil, control == nil, !actions, preview == nil,
+              !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              !Definition.isNote(query.trimmingCharacters(in:.whitespacesAndNewlines)) else { return false }
+        return finnFallback || replying || hasAttachment
+    }
     var requiresExplicitAsk:Bool {
         guard control == nil, finnFallback || replying || hasAttachment else { return false }
         let q = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        return !q.isEmpty && (waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") || q.contains("://") || q.contains("@") ||
+        return !q.isEmpty && (expiredReply || blockedReturn || waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") || q.contains("://") || q.contains("@") ||
             q.range(of:#"\.([A-Za-z0-9]{1,12})$"#,options:.regularExpression) != nil ||
             q.allSatisfy { $0.isNumber || " ()+-*/÷×.".contains($0) } ||
             invalidNote || LocalState.sensitive(q, allowDates:true))
@@ -84,6 +94,8 @@ final class Model: ObservableObject {
     @Published var warning = ""
     var notice: String {
         if selectionLost { return "That file is no longer available. Use ↑ or ↓ to choose another result." }
+        if expiredReply { return "Session expired. Press Tab to start a new conversation." }
+        if blockedReturn && requiresExplicitAsk { return "Press Tab to send this to Finn" }
         return warning
     }
     var keyWarning = ""
@@ -156,7 +168,7 @@ final class Model: ObservableObject {
             return Hit(name:url.lastPathComponent,kind:.file,url:url)
         }
         if target != nil || attachment != nil { return nil }
-        if showingAnswer { return links.indices.contains(linkIndex) ? links[linkIndex] : nil }
+        if showingAnswer { return !replying && links.indices.contains(linkIndex) ? links[linkIndex] : nil }
         return rows.indices.contains(selection) ? rows[selection] : nil
     }
     var running: Bool { turn != nil }
@@ -263,9 +275,31 @@ final class Model: ObservableObject {
         self.index = index.map(Search.Entry.init)
     }
 
+    func editField(_ text: String) {
+        if control == nil && text.isEmpty { replying = false }
+        else if canFollowUp { replying = true }
+        if shelf != nil {
+            // Editing a draft must not close the picker or submit without its marked items.
+            generation += 1
+            query = text
+            definitions = []
+            blockedReturn = false
+            return
+        }
+        search(text)
+    }
+
+    func restoreDraft(_ text: String) {
+        let guarded = draftNeedsTab
+        draftNeedsTab = false
+        search(text)
+        if guarded { blockedReturn = true; resize() }
+    }
+
     func search(_ text: String) {
         shelf = nil
         if tool == nil { parentTool = nil }
+        if text != query { blockedReturn = false }
         if text != query && warning != settingsWarning { warning = settingsWarning }
         if !marked.isEmpty { marked.removeAll() }
         navigated = false
@@ -430,7 +464,7 @@ final class Model: ObservableObject {
             return
         }
         if showingAnswer {
-            if !links.isEmpty { linkIndex = (linkIndex + amount + links.count) % links.count }
+            if !replying && !links.isEmpty { linkIndex = (linkIndex + amount + links.count) % links.count }
             return
         }
         if rows.isEmpty && query.isEmpty && !hasAttachment && !selectionLost {
@@ -577,7 +611,8 @@ final class Model: ObservableObject {
             return
         }
         if !reveal && tool == nil && !actions && preview == nil && (invalidNote || requiresExplicitAsk) {
-            warning = invalidNote ? "Note not saved. Use a short term and meaning without sensitive information." : "Press Tab to send this to Finn"
+            if invalidNote { warning = "Note not saved. Use a short term and meaning without sensitive information." }
+            else { blockedReturn = true }
             resize()
             return
         }
@@ -603,7 +638,7 @@ final class Model: ObservableObject {
     }
 
     func ask() {
-        if shelf != nil { return }
+        if shelf != nil || actions || preview != nil { return }
         if invalidNote {
             warning = "Note not saved. Use a short term and meaning without sensitive information."
             resize()
@@ -697,6 +732,7 @@ final class Model: ObservableObject {
     }
 
     private func start(text: String?, pending: Control? = nil, detached: String? = nil) {
+        expiredSession = false
         pendingReply = pending
         replyDelivered = false
         clearStream()
@@ -864,7 +900,10 @@ final class Model: ObservableObject {
         followUpDraft = ""
         searchDraft = ""
         if desk != nil && !question.isEmpty {
-            if control == nil { session = nil }
+            if control == nil {
+                expiredSession = true
+                session = nil
+            }
             return
         }
         control = nil
@@ -886,14 +925,23 @@ final class Model: ObservableObject {
         tool = nil
         parentTool = nil
         savedDraft = ""
+        draftNeedsTab = blockedReturn && (!searchDraft.isEmpty || !followUpDraft.isEmpty || !pausedDraft.isEmpty)
         replying = control != nil || (switching && replying && !pausedDraft.isEmpty)
         scheduleExpiry(from: now)
         search("")
     }
 
-    func reopen(at now: Date = Date()) {
+    func reopen(at now: Date = Date(), fromLauncher: Bool = true) {
         expiry?.cancel()
+        let expired = closed.map { now.timeIntervalSince($0) >= 180 } ?? false
         expireIfNeeded(now)
+        // Keep unread results and pending decisions visible. A seen, expired
+        // conversation is still available through Activity.
+        if fromLauncher, expired, !running, !unread, control == nil, !question.isEmpty,
+           let desk, desk.active === self {
+            desk.newTask()
+            return
+        }
         closed = nil
         unread = false
         if !followUpDraft.isEmpty {
@@ -901,13 +949,13 @@ final class Model: ObservableObject {
             followUpDraft = ""
             if control == nil && !running {
                 replying = true
-                search(text)
+                restoreDraft(text)
             }
         }
         if !searchDraft.isEmpty && control == nil && !running {
             let text = searchDraft
             searchDraft = ""
-            search(text)
+            restoreDraft(text)
         }
         if question.isEmpty && tool == nil && query.isEmpty { search("") }
         activity()

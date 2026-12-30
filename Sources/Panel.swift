@@ -38,6 +38,7 @@ struct LauncherView: View {
             return "Filter " + tool.title.lowercased()
         }
         if model.hasAttachment { return "What would you like to know?" }
+        if model.expiredReply { return "Start a new conversation" }
         if model.replying { return "Reply to Finn" }
         return model.canFollowUp ? "Ask a follow-up" : "Search"
     }
@@ -49,7 +50,7 @@ struct LauncherView: View {
                     .foregroundStyle(.secondary)
                 SearchInput(model:model,placeholder:placeholder)
                     .frame(maxWidth:.infinity)
-                if model.shelf == nil && (model.finnFallback || (model.hasAttachment && !model.query.isEmpty)) {
+                if model.showsSendHint {
                     Button { model.ask() } label: {
                         HStack(spacing:5) {
                             DelayedSpinner().opacity(model.waitingForFiles ? 1 : 0)
@@ -116,9 +117,9 @@ struct LauncherView: View {
                         if model.suggestSave && !model.replying {
                             Button("Save shortcut") { model.search("save this as "); focusInput() }
                         }
-                        if model.canFollowUp && !model.replying {
-                            Button("Reply  ⌘R") {
-                                model.replying = true
+                        if model.canFollowUp && model.desk != nil {
+                            Button("New search  ⌘N") {
+                                model.desk?.newTask()
                                 focusInput()
                             }
                         }
@@ -150,16 +151,17 @@ struct LauncherView: View {
                             ScrollView {
                                 VStack(spacing: 1) {
                                     ForEach(Array(model.links.enumerated()), id: \.offset) { i, hit in
+                                        let selected = !model.replying && model.linkIndex == i
                                         Button { model.choose(hit) } label: {
                                             HStack {
                                                 Image(systemName:hit.kind == .link ? "link" : "doc")
                                                 Text(verbatim:hit.name).lineLimit(1).truncationMode(.middle)
                                                 Spacer()
-                                                if model.linkIndex == i { Image(systemName:"return") }
+                                                if selected { Image(systemName:"return") }
                                             }.padding(.horizontal,10).frame(height:37).contentShape(Rectangle())
                                         }.buttonStyle(.plain).id(i)
-                                            .foregroundStyle(model.linkIndex == i ? model.preferences.selectionText : Color.primary)
-                                            .background(model.linkIndex == i ? model.preferences.color : .clear, in:RoundedRectangle(cornerRadius:10))
+                                            .foregroundStyle(selected ? model.preferences.selectionText : Color.primary)
+                                            .background(selected ? model.preferences.color : .clear, in:RoundedRectangle(cornerRadius:10))
                                     }
                                 }
                             }.frame(minHeight:38,idealHeight:CGFloat(min(3,model.links.count))*38,maxHeight:CGFloat(min(3,model.links.count))*38)
@@ -489,7 +491,7 @@ final class LauncherPanel: NSPanel {
             case kVK_LeftArrow where model.shelf != nil: model.shelf?.move(-1)
             case kVK_RightArrow where model.shelf != nil: model.shelf?.move(1)
             case kVK_Space where model.shelf != nil:
-                if let i = model.shelf?.cursor { model.shelf?.toggle(i) }
+                if let i = model.shelf?.cursor { model.toggleCapture(i) }
             case kVK_Space where model.tool?.key == "tray" && model.query.isEmpty: model.markTray(model.toolIndex,range:event.modifierFlags.contains(.shift))
             case kVK_Escape: model.back()
             case kVK_Tab where !event.modifierFlags.contains(.shift): model.ask()
@@ -511,6 +513,7 @@ final class LauncherPanel: NSPanel {
             case "f" where !model.running && model.control == nil: model.beginFind(model.query); return true
             case "j" where event.modifierFlags.contains(.shift): model.attachSelection(); return true
             case "n": model.desk?.newTask(); return true
+            case "s" where model.shelf != nil: return true
             case "s" where !model.running && model.control == nil:
                 model.search("save this as ")
                 NotificationCenter.default.post(name:.focusSearch,object:nil)

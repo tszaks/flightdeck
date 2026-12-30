@@ -76,7 +76,7 @@ final class Desk {
             files: active.files is MetadataFiles ? MetadataFiles() : active.files, defaults: active.defaults)
         model.index = active.index
         model.settingsStore = active.settingsStore
-        model.apply(active.preferences, warning: active.warning)
+        model.apply(active.preferences, warning: active.settingsWarning)
         connect(model)
         models.insert(model, at: 0)
         return model
@@ -99,9 +99,9 @@ final class Desk {
         }
         model.parentTool = nil
         model.closeTool()
-        model.reopen()
+        model.reopen(fromLauncher: false)
         if !model.pausedDraft.isEmpty {
-            model.search(model.pausedDraft)
+            model.restoreDraft(model.pausedDraft)
             model.pausedDraft = ""
         }
         update()

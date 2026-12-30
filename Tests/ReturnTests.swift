@@ -36,6 +36,7 @@ extension Tests {
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try dailyUse(root)
         privateInput(root)
         try localDestinations(root)
         approvals()
@@ -43,6 +44,156 @@ extension Tests {
         try catalog(root)
         everydayKeys()
         expiryAndClipboard()
+    }
+
+    private static func dailyUse(_ root: URL) throws {
+        let names = [
+            "Calendar", "Notes", "Mail", "Music", "Weather", "Spotify", "Finder", "System Settings",
+            "Safari", "Calculator", "Contacts", "Messages", "Preview", "Photos", "Maps", "FaceTime",
+            "Reminders", "Clock", "App Store", "Find My",
+        ]
+        let apps = names.map { Hit(name: $0, kind: .app, url: root.appendingPathComponent($0 + ".app")) }
+        let launcher = Keyboard(apps)
+        var opened: URL?
+        launcher.model.openDestination = {
+            opened = $0
+            return true
+        }
+        for app in apps {
+            launcher.model.reopen()
+            launcher.type(app.name.lowercased())
+            opened = nil
+            if launcher.model.selected?.kind == .app { launcher.submit() }
+            check(opened == app.url && launcher.finn.questions.isEmpty, "keyboard launch " + app.name)
+            launcher.model.search("")
+        }
+        let early = Keyboard()
+        early.key("b", kVK_ANSI_B)
+        early.key("u", kVK_ANSI_U)
+        check(early.model.waitingForFiles, "local lookup is pending")
+        early.submit()
+        early.files.callbacks.last?([])
+        early.submit()
+        check(
+            early.finn.questions.isEmpty && early.model.requiresExplicitAsk,
+            "second Return cannot silently change to send")
+        early.key("\t", kVK_Tab)
+        check(early.finn.questions == ["bu"], "explicit Tab still works")
+        let hidden = Keyboard()
+        hidden.key("b", kVK_ANSI_B)
+        hidden.key("u", kVK_ANSI_U)
+        hidden.submit()
+        hidden.key("\u{1b}", kVK_Escape)
+        hidden.model.reopen()
+        hidden.files.callbacks.last?([])
+        hidden.submit()
+        check(
+            hidden.finn.questions.isEmpty && hidden.model.query == "bu",
+            "restored blocked draft cannot auto-send")
+        let match = Keyboard()
+        match.key("b", kVK_ANSI_B)
+        match.key("u", kVK_ANSI_U)
+        match.submit()
+        match.files.callbacks.last?([Hit(name: "budget", kind: .file)])
+        check(
+            match.model.selected?.kind == .file && match.model.notice.isEmpty, "no stale Tab hint over a file"
+        )
+        let answer = Keyboard()
+        answer.type("show a link")
+        answer.submit()
+        answer.finn.events.last?(.result("https://example.org", "s", 0))
+        check(answer.model.selected?.kind == .link, "answer link is actionable")
+        answer.type("tell me more")
+        check(
+            answer.model.selected == nil && answer.model.showsSendHint,
+            "no highlighted link while Return sends a reply")
+        (answer.panel.queryField?.currentEditor() as? NSTextView)?.selectAll(nil)
+        answer.key("\u{7f}", kVK_Delete)
+        check(
+            answer.model.query.isEmpty && answer.model.selected?.kind == .link,
+            "clearing a reply restores link navigation")
+        let desk = Desk(answer.model)
+        answer.model.warning = "Transient notice"
+        desk.newTask()
+        check(desk.active.notice.isEmpty, "new search does not inherit another task's notice")
+        let paused = Keyboard()
+        let history = Desk(paused.model)
+        paused.type("plan a trip")
+        paused.submit()
+        paused.finn.events.last?(.result("Travel tomorrow?", "s", 0))
+        paused.type("no")
+        history.newTask()
+        paused.model.reopen(at: Date().addingTimeInterval(181))
+        history.select(paused.model)
+        paused.submit()
+        check(
+            paused.finn.questions.count == 1 && paused.model.query == "no"
+                && paused.model.notice.contains("expired"),
+            "expired paused draft requires explicit new session")
+        paused.key("\t", kVK_Tab)
+        check(paused.finn.questions.last == "no" && paused.finn.sessions == [nil, nil], "explicit restart")
+        let actions = Keyboard(apps)
+        actions.type("calendar")
+        actions.model.toggleActions()
+        actions.key("\t", kVK_Tab)
+        check(actions.model.actions && actions.finn.questions.isEmpty, "Tab inside actions stays local")
+        let tray = Keyboard()
+        var shelf = TrayShelf()
+        for i in 0..<5 {
+            let url = root.appendingPathComponent("capture-\(i).png")
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: "Assets/AppIcon.png"), to: url)
+            shelf.captures.append(.init(asset: try asset(url), incoming: i > 2))
+        }
+        tray.model.shelf = shelf
+        tray.key("\u{f703}", kVK_RightArrow)
+        tray.key("\u{f703}", kVK_RightArrow)
+        tray.key("\u{f701}", kVK_DownArrow)
+        check(tray.model.shelf?.cursor == 4, "Down reaches the short final row")
+        tray.key("\u{f701}", kVK_DownArrow)
+        check(tray.model.shelf?.cursor == 4, "Down at the bottom stays put")
+        tray.key("\u{f700}", kVK_UpArrow)
+        check(tray.model.shelf?.cursor == 1, "Up stays in the current column")
+        tray.key(" ", kVK_Space)
+        tray.model.shelf?.filter(.incoming)
+        tray.key(" ", kVK_Space)
+        check(tray.model.shelf?.selection.count == 2, "Tray keeps picks across filters")
+        let groups = [
+            TrayBatch(phone: false, files: shelf.captures.prefix(3).map(\.asset), receivedAt: nil),
+            TrayBatch(phone: true, files: shelf.captures.suffix(2).map(\.asset), receivedAt: nil),
+        ]
+        let data = try JSONEncoder().encode(groups)
+        tray.model.local.trayReader = { data }
+        tray.model.selectionProbe = { _ in false }
+        tray.model.reloadShelf()
+        let until = Date().addingTimeInterval(2)
+        while tray.model.shelf?.captures.isEmpty == true && Date() < until {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        check(
+            tray.model.shelf?.source == .incoming && tray.model.shelf?.selection.count == 2,
+            "Tray refresh keeps filter and picks")
+        tray.model.local.trayReader = { Data([0]) }
+        tray.model.reloadShelf()
+        check(tray.model.shelf?.selection.count == 2, "refresh keeps visible Tray picks while loading")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        check(
+            tray.model.shelf?.selection.count == 2 && !tray.model.notice.isEmpty,
+            "failed refresh keeps picks with a reason")
+        tray.key("x", kVK_ANSI_X)
+        check(
+            tray.model.shelf?.selection.count == 2 && tray.model.query == "x",
+            "editing draft preserves Tray picks")
+        let save = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: tray.panel.windowNumber, context: nil, characters: "s",
+            charactersIgnoringModifiers: "s",
+            isARepeat: false, keyCode: UInt16(kVK_ANSI_S))!
+        _ = tray.panel.performKeyEquivalent(with: save)
+        check(
+            tray.model.query == "x" && tray.model.shelf?.selection.count == 2,
+            "save cannot overwrite Tray draft")
+        tray.key("\u{1b}", kVK_Escape)
+        check(tray.model.shelf == nil && tray.finn.questions.isEmpty, "Escape exits Tray locally")
     }
 
     private static func privateInput(_ root: URL) {
@@ -314,8 +465,33 @@ extension Tests {
         archived.model.hide(at: hidden)
         archived.model.reopen(at: hidden.addingTimeInterval(181))
         check(
-            !archived.model.canFollowUp && archiveDesk.active.answer == "Done",
+            !archived.model.canFollowUp && archiveDesk.active.fieldOnly
+                && archiveDesk.models.contains { $0.answer == "Done" },
             "expired answer is history")
+        let unseen = Keyboard()
+        let unseenDesk = Desk(unseen.model)
+        unseen.type("draft an outline")
+        unseen.submit()
+        unseen.model.hide()
+        unseen.finn.events.last?(.result("Ready", "s", 0))
+        unseen.model.reopen(at: Date().addingTimeInterval(181))
+        check(
+            unseenDesk.active === unseen.model && unseen.model.answer == "Ready",
+            "unread result survives expiry")
+        let pending = Keyboard()
+        let pendingDesk = Desk(pending.model)
+        pending.type("organize documents")
+        pending.submit()
+        pending.finn.pending = Control(
+            kind: "approval", id: "p", generation: 7, message: "Proceed?", choices: ["once", "deny"])
+        pending.finn.events.last?(.result("pending", "s", 3))
+        pending.type("once")
+        pending.model.hide()
+        pending.model.reopen(at: Date().addingTimeInterval(181))
+        check(
+            pendingDesk.active === pending.model && pending.model.control != nil
+                && pending.model.query.isEmpty && pending.finn.replies.isEmpty,
+            "pending decision survives expiry with a blank field")
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         board.setString("sample", forType: .string)
