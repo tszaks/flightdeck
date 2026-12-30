@@ -6,6 +6,13 @@ enum LocalAction: String, CaseIterable {
 }
 
 enum Results {
+    static func directLink(_ text:String) -> Hit? {
+        guard !text.contains(where:{$0.isWhitespace}),let link = URL(string:text),
+              ["http","https"].contains(link.scheme?.lowercased()),
+              let host = link.host,!host.isEmpty,link.user == nil,link.password == nil else { return nil }
+        return Hit(name:text,kind:.link,url:link)
+    }
+
     // Keep only explicit HTTP(S) destinations and local paths. Never fetch previews.
     static let pattern = try! NSRegularExpression(pattern:
         #"https?://[^\s<>\x22\x60]+|[\x60\x22](?:~/|/)[^\x60\x22\n]+[\x60\x22]|\]\((?:~/|/)[^)]+\)|(?<![\w:/])(?:~/|/(?!/))[^\s<>\x22\x60]+"#)

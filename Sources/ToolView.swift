@@ -26,18 +26,27 @@ struct ToolView: View {
                         Button("Copy batch") { model.copyTray(batch: true) }
                     }
                 }
+                if tool.message.hasSuffix("…") && tool.items.isEmpty { DelayedSpinner() }
                 Text("Esc to return").font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal, 10)
             if model.findMode {
                 Button(Discovery.label(model.query)) { model.askEverywhere() }
                     .disabled(model.query.isEmpty || model.running || model.control != nil).padding(.horizontal,10)
                 if !tool.message.isEmpty { Text(tool.message).font(.caption).foregroundStyle(.secondary).padding(.horizontal,10) }
-                if model.visibleItems.isEmpty { Text("No local matches").foregroundStyle(.secondary).padding(10) }
+                if model.visibleItems.isEmpty && tool.message.isEmpty {
+                    Text(model.query.isEmpty ? "Type to search local results." : "No local matches").foregroundStyle(.secondary).padding(10)
+                }
             } else if let key = Model.saveKey(model.query) {
                 Text(key.isEmpty ? "Name your shortcut, then press Return." : "Save as " + key + "  ↩").padding(
                     .horizontal, 10)
+            } else if !model.query.isEmpty && !tool.items.isEmpty && model.visibleItems.isEmpty {
+                HStack {
+                    Text("No matches").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Clear filter") { model.search("") }
+                }.padding(.horizontal,10)
             } else if !tool.message.isEmpty {
-                Text(verbatim: tool.message).foregroundStyle(.secondary).padding(.horizontal, 10)
+                Text(verbatim: tool.message).lineLimit(2).truncationMode(.middle).foregroundStyle(.secondary).padding(.horizontal, 10)
             }
             if let card = tool.card {
                 ReadingPane { CardView(card: card, draft: { _ in }).padding(.horizontal, 12) }

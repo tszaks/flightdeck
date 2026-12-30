@@ -4,7 +4,7 @@ let product = "Flightdeck"
 let tagline = "Where everything takes off."
 
 struct Hit: Equatable {
-    enum Kind { case app, file, setting, math, ask, link, shortcut, tool }
+    enum Kind { case app, file, setting, math, link, shortcut, tool }
     let name: String
     let kind: Kind
     var url: URL? = nil
@@ -20,7 +20,6 @@ struct Hit: Equatable {
         }
     }
     var id: String { url?.absoluteString ?? name }
-    static let ask = Hit(name: "Ask Finn", kind: .ask)
 }
 
 enum Search {

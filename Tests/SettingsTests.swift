@@ -43,7 +43,7 @@ extension Tests {
         }
         try Data(#"{"version":1,"results":["apps"]}"#.utf8).write(to:path)
         waitFor("recover after invalid edit") { model.warning.isEmpty && model.preferences.results == ["apps"] }
-        check(model.rows == [app,.ask],"live hide category")
+        check(model.rows == [app],"live hide category")
         var prefs = Preferences()
         let file = root.appendingPathComponent("Miles log.csv")
         try Data("private".utf8).write(to:file)

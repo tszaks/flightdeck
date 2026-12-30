@@ -1,5 +1,6 @@
 import SwiftUI
 import Quartz
+import UniformTypeIdentifiers
 
 struct Preview: NSViewRepresentable {
     let url: URL
@@ -13,16 +14,30 @@ struct Preview: NSViewRepresentable {
 }
 import Carbon.HIToolbox
 
+struct DelayedSpinner: View {
+    @State private var visible = false
+    var body: some View {
+        ProgressView().controlSize(.small).opacity(visible ? 1 : 0)
+            .task {
+                try? await Task.sleep(for:.milliseconds(180))
+                if !Task.isCancelled { visible = true }
+            }
+    }
+}
+
 struct LauncherView: View {
     @ObservedObject var model: Model
     @FocusState private var focused: Bool
 
+    @State private var dragActive = false
     var placeholder: String {
         if model.findMode { return "Search everywhere" }
         if model.tool?.key == "weather" { return "City" }
-        if model.tool != nil { return "Filter" }
-        if model.attachment != nil { return "Ask Finn" }
-        if model.target != nil { return "Ask Finn about this file" }
+        if let tool = model.tool {
+            if tool.key.hasPrefix("weather ") { return "Another city" }
+            return "Filter " + tool.title.lowercased()
+        }
+        if model.hasAttachment { return "What would you like to know?" }
         if model.replying { return "Reply to Finn" }
         return model.showingAnswer ? "Ask a follow-up" : "Search"
     }
@@ -36,21 +51,29 @@ struct LauncherView: View {
                           text: Binding(get: { model.query }, set: { model.search($0) }))
                     .textFieldStyle(.plain).font(.system(size: CGFloat(model.preferences.textSize)+11)).focused($focused)
                     .disableAutocorrection(true)
+                    .accessibilityLabel(placeholder)
                     .onAppear { focused = true }
                     .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { _ in focused = true }
-                if model.desk != nil && model.tool == nil && !model.running && model.control == nil && model.target == nil {
-                    Button { model.contextMenu() } label: { Image(systemName:"paperclip").font(.system(size:17)) }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).help("Attach context (⌘J)")
+                if model.finnFallback || (model.hasAttachment && !model.query.isEmpty) {
+                    Button { model.ask() } label: {
+                        HStack(spacing:5) {
+                            if model.waitingForFiles { DelayedSpinner() }
+                            Text("Finn")
+                            Image(systemName:model.requiresExplicitAsk ? "arrow.right.to.line" : "return")
+                        }.font(.system(size:13,weight:.medium)).foregroundStyle(.secondary).fixedSize()
+                    }.buttonStyle(.plain).accessibilityLabel("Ask Finn").help(model.requiresExplicitAsk ? "Tab to ask Finn" : "Return to ask Finn")
                 }
                 if model.running {
                     Button("Stop") { model.stop() }.controlSize(.large)
                 } else if let hit = model.selected, hit.url?.isFileURL == true {
                     Button("Actions  ⌘K") { model.toggleActions() }.buttonStyle(.plain).foregroundStyle(.secondary)
-                } else if let hit = model.rows.first, hit.kind == .app {
-                    icon(hit).frame(width: 38, height: 38)
+                }
+                if model.canAttach {
+                    Button { model.contextMenu() } label: { Image(systemName:"paperclip").font(.system(size:18)).frame(width:30,height:32).contentShape(Rectangle()) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Attach context").help("Attach context (⌘J)")
                 }
             }.padding(.horizontal, 22).frame(height: 68)
-            Divider().padding(.horizontal, 16)
+            if !model.fieldOnly && !model.hasAttachment { Divider().padding(.horizontal, 16) }
             if !model.definitions.isEmpty {
                 HStack {
                     ForEach(model.definitions,id:\.term) { note in
@@ -61,16 +84,9 @@ struct LauncherView: View {
                     Spacer()
                 }.padding(.horizontal,18).frame(height:34)
             }
-            if let attachment = model.attachment {
-                HStack {
-                    Image(systemName:"paperclip")
-                    Text(verbatim:attachment.label).lineLimit(1)
-                    Spacer()
-                    Button { model.back() } label: { Image(systemName:"xmark.circle.fill") }.buttonStyle(.plain)
-                }.foregroundStyle(.secondary).padding(.horizontal,22).frame(height:36)
-            }
-            if !model.warning.isEmpty {
-                Text(model.warning).font(.callout).foregroundStyle(.secondary).frame(height:29)
+            if model.hasAttachment { AttachmentChip(model:model) }
+            if !model.notice.isEmpty {
+                Text(model.notice).font(.callout).lineLimit(2).foregroundStyle(.secondary).padding(.horizontal,16).frame(height:32)
             }
             if let url = model.preview {
                 Preview(url:url).padding(12)
@@ -91,18 +107,16 @@ struct LauncherView: View {
                 }.padding(.horizontal,10)
             } else if let tool = model.tool {
                 ToolView(model:model,tool:tool)
-            } else if model.attachment != nil {
-                Button("Ask Finn with attachment  ↩") { model.ask() }.buttonStyle(.plain).padding()
-            } else if let url = model.target {
-                Label(url.path,systemImage:"doc").lineLimit(1).truncationMode(.middle).padding()
+            } else if model.hasAttachment {
+                EmptyView()
             } else if model.showingAnswer {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack {
                         Image(nsImage:Brand.mark).foregroundStyle(.secondary)
-                        Text(model.status).fontWeight(.medium)
-                        if model.running { ProgressView().controlSize(.small) }
+                        Text(model.status).fontWeight(.medium).lineLimit(1).layoutPriority(1)
+                        if model.running { DelayedSpinner() }
                         Spacer()
-                        Text(verbatim:model.question).lineLimit(1).foregroundStyle(.secondary)
+                        Text(verbatim:model.question).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(model.question)
                         if model.suggestSave && !model.replying {
                             Button("Save shortcut") { model.search("save this as "); focused = true }
                         }
@@ -117,10 +131,10 @@ struct LauncherView: View {
                         }
                     }
                     if let control = model.control, !control.choices.isEmpty {
-                        Text(verbatim:control.choices.joined(separator:"   /   ")).foregroundStyle(.secondary)
+                        Text(verbatim:"Type " + control.choices.joined(separator:" or ")).foregroundStyle(.secondary).lineLimit(2)
                     }
                     if !model.answer.isEmpty {
-                        ReadingPane {
+                        ReadingPane(offset: $model.answerOffset) {
                             VStack(alignment:.leading,spacing:6) {
                                 Text(verbatim: model.answer).font(.system(size: CGFloat(model.preferences.textSize))).lineSpacing(4)
                                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -132,7 +146,7 @@ struct LauncherView: View {
                                     }.id(card.title)
                                 }
                             }
-                        }
+                        }.id(model.answerID)
                     }
                     if !model.links.isEmpty {
                         ScrollViewReader { proxy in
@@ -157,30 +171,34 @@ struct LauncherView: View {
                     }
                 }.padding(.horizontal, 22).padding(.vertical, 14)
                 Spacer(minLength: 0)
-            } else {
+            } else if !model.rows.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(Array(model.rows.enumerated()), id: \.offset) { i, hit in
-                        let selected = model.selection == i && (!model.query.isEmpty || hit != .ask) && !(hit == .ask && model.requiresExplicitAsk)
+                        let selected = !model.selectionLost && model.selection == i
                         Button { model.choose(hit) } label: {
                             HStack(spacing: 12) {
                                 icon(hit).frame(width: 28, height: 28)
-                                Text(hit.name).font(.system(size: CGFloat(model.preferences.textSize))).lineLimit(1)
+                                Text(verbatim:hit.kind == .link ? (hit.url?.host ?? hit.name) : hit.name).font(.system(size: CGFloat(model.preferences.textSize))).lineLimit(1).truncationMode(.middle).layoutPriority(1)
                                 if hit.kind == .file {
                                     Text(hit.url?.deletingLastPathComponent().lastPathComponent ?? "").lineLimit(1).opacity(0.65)
                                 }
                                 Spacer()
-                                Text(detail(hit)).opacity(0.72)
-                                if selected { Image(systemName: "return") }
+                                if !detail(hit).isEmpty { Text(detail(hit)).fixedSize().opacity(0.72) }
+                                if selected { Image(systemName: "return").accessibilityHidden(true) }
                             }.padding(.horizontal, 13).frame(height: model.rowHeight)
                                 .foregroundStyle(selected ? model.preferences.selectionText : Color.primary)
                                 .background(selected ? model.preferences.color : .clear, in: RoundedRectangle(cornerRadius: 12))
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .help(hit.url?.isFileURL == true ? hit.url!.path : hit.name)
                     }
                 }.padding(.horizontal, 9).padding(.top, 4)
                 Spacer(minLength: 0)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .overlay { if dragActive && model.canAttach { RoundedRectangle(cornerRadius:25).strokeBorder(model.preferences.color,lineWidth:2).allowsHitTesting(false) } }
+            .onDrop(of:[UTType.fileURL],isTargeted:$dragActive,perform:model.dropFiles)
     }
 
     func detail(_ hit: Hit) -> String {
@@ -188,20 +206,22 @@ struct LauncherView: View {
         case .tool: return hit.command?.detail ?? "Open"
         case .shortcut: return "Shortcut"
         case .app: return "Application"
-        case .file, .link: return ""
+        case .link: return "Open in browser"
+        case .file: return hit.url?.hasDirectoryPath == true ? "Folder" : ""
         case .setting: return "System Settings"
         case .math: return "Copy result"
-        case .ask: return model.requiresExplicitAsk ? (model.waitingForFiles ? "Searching files…   Tab to send ⇥" : "Tab to send ⇥") : "Tab ⇥"
         }
     }
 
     @ViewBuilder func icon(_ hit: Hit) -> some View {
-        if hit.kind == .ask { Image(nsImage:Brand.mark).resizable().scaledToFit().frame(width:22) } else if let command = hit.command {
+        if let command = hit.command {
             Image(systemName:command.symbol).font(.system(size:20))
+        } else if hit.kind == .link {
+            Image(systemName:"globe").font(.system(size:20))
         } else if let url = hit.url, url.isFileURL {
             Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().aspectRatio(contentMode: .fit)
         } else {
-            Image(systemName: hit.kind == .shortcut ? "arrow.turn.down.right" : hit.kind == .ask ? "bubble.left" : hit.kind == .math ? "equal.circle" : "gearshape.fill")
+            Image(systemName: hit.kind == .shortcut ? "arrow.turn.down.right" : hit.kind == .math ? "equal.circle" : "gearshape.fill")
                 .font(.system(size: 20, weight: .medium))
         }
     }
@@ -283,6 +303,7 @@ final class LauncherPanel: NSPanel {
             host.rootView = LauncherView(model:next)
             NotificationCenter.default.post(name:.focusSearch,object:nil)
         }
+        model.presentAttachments = { [weak self] in self?.attachmentMenu() }
         model.resize = { [weak self] in self?.resizePanel() }
         model.dismiss = { [weak self] in self?.hidePanel() }
     }
@@ -292,7 +313,7 @@ final class LauncherPanel: NSPanel {
         let width = min(CGFloat(prefs.width),area.width-20)
         let fraction: CGFloat = prefs.position == "upper" ? 0.28 : prefs.position == "center" ? 0.46 : 0.65
         let margin = min(area.height*fraction, max(0,area.height-model.height-10))
-        return NSRect(x:area.midX-width/2, y:area.maxY-margin-model.height, width:width, height:model.height)
+        return NSRect(x:(area.midX-width/2).rounded(), y:(area.maxY-margin-model.height).rounded(), width:width, height:model.height)
             .insetBy(dx:-PanelSurface.padding,dy:-PanelSurface.padding)
     }
 
@@ -304,14 +325,18 @@ final class LauncherPanel: NSPanel {
         guard frame != target else { return }
         if isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.14
+                context.duration = 0.12
+                context.timingFunction = CAMediaTimingFunction(name:.easeOut)
                 animator().setFrame(target, display: true)
             }
         } else { setFrame(target, display: false) }
     }
 
+    var presentingMenu = false
+    var pickingFile = false
     private var monitor: Any?
     func showPanel() {
+        guard !isVisible else { return }
         model.desk?.front = NSWorkspace.shared.frontmostApplication
         model.reopen()
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
@@ -320,13 +345,13 @@ final class LauncherPanel: NSPanel {
         makeKeyAndOrderFront(nil)
         NotificationCenter.default.post(name: .focusSearch, object: nil)
         monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown,.rightMouseDown,.otherMouseDown]) { [weak self] _ in
-            self?.hidePanel()
+            if self?.pickingFile == false && self?.presentingMenu == false { self?.hidePanel() }
         }
     }
 
     override func resignKey() {
         super.resignKey()
-        if isVisible { hidePanel() }
+        if isVisible && !pickingFile && !presentingMenu { hidePanel() }
     }
 
     func hidePanel() {
@@ -337,6 +362,10 @@ final class LauncherPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown && event.modifierFlags.intersection([.command,.shift,.option,.control]) == .command,
+           Int(event.keyCode) == kVK_ANSI_V, model.canAttach, model.pasteAttachment(.general) { return }
+        if event.type == .keyDown && event.isARepeat &&
+            [kVK_Return,kVK_ANSI_KeypadEnter,kVK_Tab,kVK_Escape].contains(Int(event.keyCode)) { return }
         if event.type == .keyDown, model.card?.kind == .form, model.showingAnswer, let editor = firstResponder as? NSTextView, let field = editor.delegate as? NSTextField, field.placeholderString == "Value", Int(event.keyCode) != kVK_Escape {
             super.sendEvent(event)
             return
@@ -345,7 +374,7 @@ final class LauncherPanel: NSPanel {
             switch Int(event.keyCode) {
             case kVK_Space where model.tool?.key == "tray" && model.query.isEmpty: model.markTray(model.toolIndex,range:event.modifierFlags.contains(.shift))
             case kVK_Escape: model.back()
-            case kVK_Tab: model.ask()
+            case kVK_Tab where !event.modifierFlags.contains(.shift): model.ask()
             case kVK_UpArrow: model.move(-1)
             case kVK_DownArrow: model.move(1)
             case kVK_Return, kVK_ANSI_KeypadEnter:
@@ -357,6 +386,7 @@ final class LauncherPanel: NSPanel {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.contains(.command) {
+            if event.isARepeat && ["n","j","o","b","k","f","r","s"].contains(event.charactersIgnoringModifiers?.lowercased() ?? "") { return true }
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c" where model.tool?.key == "tray" && !event.modifierFlags.contains(.option): model.copyTray(); return true
             case "f" where !model.running && model.control == nil: model.beginFind(model.query); return true
@@ -368,6 +398,9 @@ final class LauncherPanel: NSPanel {
                 return true
             case "v" where event.modifierFlags.contains(.shift): model.openTool("clipboard"); return true
             case "j": model.contextMenu(); return true
+            case "o" where model.canAttach: chooseFile(); return true
+            case "v" where !event.modifierFlags.contains(.shift) && model.canAttach:
+                if model.pasteAttachment(.general) { return true }
             case "b": model.openTool("tasks"); return true
             case "r" where model.findMode: model.beginFind(model.query); return true
             case "r" where model.tool != nil: model.openTool(model.tool!.key); return true

@@ -2,12 +2,21 @@ import Charts
 import SwiftUI
 
 struct ReadingPane<Content: View>: View {
+    @Binding var offset: CGFloat
+    @State private var position = ScrollPosition(edge:.top)
     @ViewBuilder var content: () -> Content
+    init(offset:Binding<CGFloat> = .constant(0), @ViewBuilder content:@escaping ()->Content) {
+        _offset = offset
+        self.content = content
+    }
     @State private var edges = [false, false]
     var body: some View {
         ScrollView {
             content().padding(.vertical, 4)
         }
+        .scrollPosition($position)
+        .onAppear { if offset > 0 { position.scrollTo(y:offset) } }
+        .onScrollGeometryChange(for:CGFloat.self) { geometry in max(0,geometry.visibleRect.minY) } action: { _,y in offset = y }
         .onScrollGeometryChange(for: [Bool].self) { geometry in
             [geometry.visibleRect.minY > 1, geometry.visibleRect.maxY < geometry.contentSize.height - 1]
         } action: { _, flags in

@@ -24,7 +24,7 @@ Press **⌥ Space**. Try `act mon`, `15 km to mi`, or `timer 15m`. Type `tools` 
 
 **Search locally.** Launch apps, find files and folders, switch windows, preview a document, or browse your recent captures. The launcher learns from your picks. Typing a search stays on your Mac.
 
-**Ask Finn.** With [Hermes Agent](https://github.com/NousResearch/hermes-agent) configured, press Tab to ask a question. Return also submits when Ask Finn is selected. Keep working while a request runs and come back to an answer, chart, checklist, or approval request.
+**Ask Finn.** With [Hermes Agent](https://github.com/NousResearch/hermes-agent) configured, press Tab to ask a question. When nothing matches, the field shows **Finn ↩** and Return submits. When a result is selected, Return opens it. Keep working while a request runs and come back to an answer, chart, checklist, or approval request.
 
 <p align="center">
   <img src="docs/checklist-dark.png" width="48%" alt="Interactive launch checklist with progress">

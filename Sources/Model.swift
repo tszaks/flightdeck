@@ -8,12 +8,13 @@ final class Model: ObservableObject {
     var unread = false
     var savedDraft = ""
     var pausedDraft = ""
+    private var followUpDraft = ""
     var draftText:String { tool == nil ? query : savedDraft }
     @Published private(set) var waitingForFiles = false
     var requiresExplicitAsk:Bool {
-        guard !navigated, rows.indices.contains(selection), rows[selection] == .ask else { return false }
+        guard finnFallback else { return false }
         let q = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        return !q.isEmpty && (waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") ||
+        return !q.isEmpty && (waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") || q.contains("://") || q.contains("@") ||
             q.range(of:#"\.([A-Za-z0-9]{1,12})$"#,options:.regularExpression) != nil ||
             q.allSatisfy { $0.isNumber || " ()+-*/÷×.".contains($0) } ||
             q.range(of:#"(?i)(?:^\d{4,8}$|password|passphrase|api[_ -]?key|bearer |private key|secret|token|[A-Za-z0-9_+/=-]{24,})"#,options:.regularExpression) != nil)
@@ -42,7 +43,19 @@ final class Model: ObservableObject {
     }
     var lastTool: String?
     var canSave = false
-    @Published var tool: Tool?
+    var parentTool: (tool:Tool, filter:String, index:Int)?
+    private var layoutQueued = false
+    @Published var tool: Tool? {
+        didSet {
+            guard tool != nil, !layoutQueued else { return }
+            layoutQueued = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.layoutQueued = false
+                if self.tool != nil { self.resize() }
+            }
+        }
+    }
     @Published var marked = Set<TrayAsset>()
     @Published var toolIndex = 0
     @Published var checked = Set<Int>()
@@ -52,17 +65,23 @@ final class Model: ObservableObject {
     let backend: FinnBackend
     var settingsStore: SettingsStore?
     @Published var preferences = Preferences()
+    var settingsWarning = ""
     @Published var warning = ""
+    var notice: String {
+        if selectionLost { return "That file is no longer available. Use ↑ or ↓ to choose another result." }
+        return warning
+    }
     var keyWarning = ""
     var rowHeight: CGFloat { 44 + CGFloat(max(0,preferences.textSize-16)) }
-    var height: CGFloat { contentHeight + (definitions.isEmpty ? 0 : 34) + (attachment == nil ? 0 : 36) + (warning.isEmpty ? 0 : 29) }
+    var height: CGFloat { contentHeight + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32) }
     func apply(_ prefs: Preferences, warning message: String) {
         let old = preferences
         if old.include != prefs.include || old.skip != prefs.skip || old.results != prefs.results {
             local.suggestions.reset()
         }
         preferences = prefs
-        warning = message.isEmpty ? keyWarning : message
+        settingsWarning = message.isEmpty ? keyWarning : message
+        warning = settingsWarning
         (files as? MetadataFiles)?.preferences = prefs
         if old.includeOtherBrowsers != prefs.includeOtherBrowsers {
             tabSnapshot.removeAll()
@@ -80,10 +99,20 @@ final class Model: ObservableObject {
     var index: [Search.Entry]
     var picks: [String:Int]
     @Published var query = ""
-    @Published var rows = [Hit.ask]
+    @Published var rows = [Hit]()
+    var finnFallback: Bool {
+        !selectionLost && tool == nil && target == nil && attachment == nil && !replying &&
+        selection == rows.count && !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+    }
+    var hasAttachment: Bool { tool == nil && (attachment != nil || target != nil) }
+    var fieldOnly: Bool {
+        rows.isEmpty && tool == nil && !showingAnswer && target == nil && attachment == nil && !actions && preview == nil && notice.isEmpty && definitions.isEmpty
+    }
     @Published var selection = 0
     @Published var question = ""
     @Published var status = ""
+    var answerOffset:CGFloat = 0
+    @Published var answerID = UUID()
     @Published var answer = ""
     @Published var control: Control?
     @Published var replying = false
@@ -101,6 +130,7 @@ final class Model: ObservableObject {
         }
         if target != nil || attachment != nil { return nil }
         if showingAnswer { return links.indices.contains(linkIndex) ? links[linkIndex] : nil }
+        if selectionLost { return nil }
         return rows.indices.contains(selection) ? rows[selection] : nil
     }
     var running: Bool { turn != nil }
@@ -108,12 +138,15 @@ final class Model: ObservableObject {
     private var contentHeight: CGFloat {
         if preview != nil { return 440 }
         if actions { return 322 }
-        if findMode {
-            let extra: CGFloat = tool?.message.isEmpty == false ? 30 : 0
-            return min(460, 172 + extra + rowHeight * CGFloat(max(1,visibleItems.count)))
+        if let tool {
+            if tool.key == "weather" { return 172 }
+            if tool.card != nil { return 450 }
+            let row = tool.key == "tray" || tool.key == "screenshots" ? 73 : rowHeight+1
+            let detail: CGFloat = tool.message.isEmpty ? 0 : (tool.message.count > 52 ? 52 : 30)
+            let extra: CGFloat = findMode ? 34 : 0
+            return min(460, 139 + detail + extra + row * CGFloat(max(1,visibleItems.count)))
         }
-        if tool != nil { return 420 }
-        if attachment != nil || target != nil { return 125 }
+        if hasAttachment { return 68 }
         if showingAnswer {
             if let card {
                 if card.kind == .checklist {
@@ -129,8 +162,9 @@ final class Model: ObservableObject {
             let body = max(CGFloat(lines)*25,ceil(measured*1.25)+10)
             return min(440, (control == nil ? 156 : 188) + body + CGFloat(min(4,links.count))*39)
         }
-        return 81 + CGFloat(rows.count)*rowHeight
+        return rows.isEmpty ? 68 : 81 + CGFloat(rows.count)*rowHeight
     }
+    var presentAttachments: () -> Void = {}
     var resize: () -> Void = {}
     var dismiss: () -> Void = {}
     private(set) var generation = 0
@@ -174,6 +208,7 @@ final class Model: ObservableObject {
     private var closed: Date?
     private var expiry: DispatchWorkItem?
     private var navigated = false
+    @Published private(set) var selectionLost = false
 
     init(index: [Hit], backend: FinnBackend = Hermes(), files: Files = MetadataFiles(), defaults: UserDefaults? = nil) {
         self.backend = backend
@@ -184,8 +219,11 @@ final class Model: ObservableObject {
     }
 
     func search(_ text: String) {
+        if tool == nil { parentTool = nil }
+        if text != query && warning != settingsWarning { warning = settingsWarning }
         if !marked.isEmpty { marked.removeAll() }
         navigated = false
+        selectionLost = false
         generation += 1
         waitingForFiles = false
         files.cancel()
@@ -198,6 +236,12 @@ final class Model: ObservableObject {
         if tool != nil { toolIndex = 0; if findMode { updateFind(text) }; resize(); return }
         if replying || target != nil || attachment != nil { resize(); return }
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let link = Results.directLink(q) {
+            rows = [link]
+            selection = 0
+            resize()
+            return
+        }
         var local = Search.ranked(q, in: index, picks: picks, preferences:preferences)
         if !q.isEmpty { local = self.local.habits.order(local,query:q,context:usageContext) }
         let shortcut = preferences.shortcuts[q.lowercased()]
@@ -223,14 +267,6 @@ final class Model: ObservableObject {
             local.insert(contentsOf:matches.prefix(2).map { Hit(name:$0.title,kind:.tool,command:$0) },at:insertAt)
             local = Array(local.prefix(preferences.maxResults))
         }
-        if q.isEmpty,question.isEmpty, defaults != nil {
-            let eligible = index.map(\.hit).filter { preferences.results.contains($0.category) }
-            local = self.local.habits.suggestions(eligible,picks:picks,context:usageContext,defaults:defaults)
-            if self.local.until != nil { local.insert(Hit(name:"Timer",kind:.tool,command:Command.find("timer")),at:0) }
-            if let desk, desk.models.contains(where:{$0 !== self && !$0.question.isEmpty}) {
-                local.insert(Hit(name:"Finn activity",kind:.tool,command:Command.find("tasks")),at:0)
-            }
-        }
         if shortcut == nil, let order = preferences.results.firstIndex(of:"math"), let result = Command.convert(q) ?? MathParser.solve(q) {
             let position = local.firstIndex { hit in
                 !Search.strong(hit,q) || (preferences.results.firstIndex(of:hit.category) ?? 0) > order
@@ -238,7 +274,7 @@ final class Model: ObservableObject {
             local.insert(Hit(name:result,kind:.math),at:position)
             local = Array(local.prefix(preferences.maxResults))
         }
-        rows = local + [.ask]
+        rows = local
         selection = q.isEmpty || shortcut != nil || local.first.map { Search.strong($0,q) } == true ? 0 : local.count
         resize()
         guard !q.isEmpty, shortcut == nil, !exactTool, !local.contains(where:{ $0.kind == .math }), !preferences.include.isEmpty,
@@ -248,7 +284,7 @@ final class Model: ObservableObject {
         }
         func merge(_ hits:[Hit], final:Bool, into model:Model) {
             if final { model.waitingForFiles = false }
-            let selected = model.rows[model.selection]
+            let selected = model.selected
             let allowed = hits.filter { hit in hit.url.map { model.preferences.allows($0) } ?? true }
             let merged = Search.ranked(q, in: (local + allowed).map(Search.Entry.init), picks:model.picks, preferences:model.preferences)
             var mergedRows = model.local.habits.order(merged,query:q,context:model.usageContext)
@@ -256,13 +292,25 @@ final class Model: ObservableObject {
             let place = mergedRows.firstIndex { !Search.strong($0,q) } ?? mergedRows.count
             mergedRows.insert(contentsOf:tools,at:place)
             mergedRows = Array(mergedRows.prefix(model.preferences.maxResults))
-            model.rows = mergedRows + [.ask]
-            if model.navigated {
-                // Keep the user's explicit choice even when metadata arrives late.
-                if !model.rows.contains(selected) { model.rows.insert(selected, at: 0) }
-                model.selection = model.rows.firstIndex(of: selected) ?? 0
+            // Keep a visible strong destination under the cursor. Only promote
+            // a late match over an implicit fallback, never over a chosen row.
+            let oldIndex = model.selection
+            if let selected, (model.navigated || Search.strong(selected,q)),
+                (mergedRows.contains(selected) || local.contains(selected) || allowed.contains(selected)) {
+                mergedRows.removeAll { $0 == selected }
+                mergedRows = Array(mergedRows.prefix(model.preferences.maxResults-1))
+                model.selection = min(oldIndex,mergedRows.count)
+                mergedRows.insert(selected,at:model.selection)
+                model.rows = mergedRows
             } else {
+                model.rows = mergedRows
                 model.selection = mergedRows.first.map { Search.strong($0,q) } == true ? 0 : mergedRows.count
+                if model.navigated || selected?.kind == .file {
+                    model.actions = false
+                    model.preview = nil
+                    model.navigated = false
+                    model.selectionLost = true
+                }
             }
             model.resize()
         }
@@ -289,6 +337,14 @@ final class Model: ObservableObject {
         }
         if showingAnswer {
             if !links.isEmpty { linkIndex = (linkIndex + amount + links.count) % links.count }
+            return
+        }
+        guard !rows.isEmpty else { return }
+        if selectionLost || !rows.indices.contains(selection) {
+            selectionLost = false
+            navigated = true
+            selection = amount >= 0 ? 0 : rows.count-1
+            resize()
             return
         }
         navigated = true
@@ -326,7 +382,6 @@ final class Model: ObservableObject {
             }
             return
         }
-        if hit.kind == .ask { if !reveal { ask() }; return }
         if hit.kind == .math {
             if !reveal {
                 NSPasteboard.general.clearContents()
@@ -339,7 +394,11 @@ final class Model: ObservableObject {
         if reveal {
             guard url.isFileURL else { return }
             NSWorkspace.shared.activateFileViewerSelecting([url])
-        } else if !NSWorkspace.shared.open(url) { NSSound.beep(); return }
+        } else if !NSWorkspace.shared.open(url) {
+            warning = "Couldn’t open this item. Check that it still exists and you have access."
+            resize()
+            return
+        }
         if hit.kind == .link { dismiss(); return }
         local.habits.record(hit,query:query,context:usageContext,defaults:defaults)
         picks[hit.id, default: 0] += 1
@@ -389,14 +448,15 @@ final class Model: ObservableObject {
         else if actions { actions = false }
         else if tool != nil { closeTool() }
         else if attachment != nil { attachment?.remove(); attachment = nil; search(query) }
-        else if target != nil { target = nil; search("") }
+        else if target != nil { target = nil; search(query) }
         else if replying && control == nil { replying = false; search("") }
         else { dismiss(); return }
         resize()
     }
 
     func enter(reveal: Bool = false) {
-        if tool?.key == "weather", !reveal {
+        if selectionLost { return }
+        if let key = tool?.key, (key == "weather" || key.hasPrefix("weather ")), !reveal, Self.saveKey(query) == nil {
             let city = query.trimmingCharacters(in:.whitespacesAndNewlines)
             if !city.isEmpty { openTool("weather "+city.lowercased()) }
             return
@@ -409,8 +469,10 @@ final class Model: ObservableObject {
             else if visibleItems.indices.contains(toolIndex) { visibleItems[toolIndex].perform(self) }
         }
         else if attachment != nil || target != nil || replying { if !reveal { ask() } }
+        else if finnFallback {
+            if !reveal && !requiresExplicitAsk { ask() }
+        }
         else if let selected {
-            if selected == .ask && requiresExplicitAsk { return }
             choose(selected,reveal:reveal)
         }
     }
@@ -476,6 +538,8 @@ final class Model: ObservableObject {
     }
     private func start(text: String?, pending: Control? = nil, detached: String? = nil) {
         clearStream()
+        answerOffset = 0
+        answerID = UUID()
         suggestSave = false
         checked.removeAll()
         card = nil
@@ -592,6 +656,7 @@ final class Model: ObservableObject {
 
     private func expireIfNeeded(_ now: Date) {
         guard let closed, now.timeIntervalSince(closed) >= 180, !running else { return }
+        followUpDraft = ""
         if desk != nil && !question.isEmpty {
             if control == nil { session = nil }
             return
@@ -607,11 +672,13 @@ final class Model: ObservableObject {
 
     func hide(at now: Date = Date(), switching:Bool = false) {
         if !switching {
+            followUpDraft = replying && control == nil && !running && LocalState.eligible(draftText,types:[]) ? draftText : ""
             attachment?.remove()
             attachment = nil
             target = nil
         }
         tool = nil
+        parentTool = nil
         savedDraft = ""
         replying = control != nil
         scheduleExpiry(from: now)
@@ -623,6 +690,14 @@ final class Model: ObservableObject {
         expireIfNeeded(now)
         closed = nil
         unread = false
+        if !followUpDraft.isEmpty {
+            let text = followUpDraft
+            followUpDraft = ""
+            if control == nil && !running && session != nil {
+                replying = true
+                search(text)
+            }
+        }
         if question.isEmpty && tool == nil && query.isEmpty { search("") }
         activity()
         resize()

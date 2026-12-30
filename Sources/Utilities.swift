@@ -52,6 +52,13 @@ extension Model {
         toolIndex = previous.flatMap { old in visibleItems.firstIndex { $0.title == old.title && $0.symbol == old.symbol } } ?? 0
     }
     func closeTool() {
+        if let parent = parentTool,tool != nil {
+            parentTool = nil
+            tool = parent.tool
+            search(parent.filter)
+            toolIndex = min(parent.index,max(0,visibleItems.count-1))
+            return
+        }
         let draft = savedDraft
         savedDraft = ""
         tool = nil
@@ -67,8 +74,10 @@ extension Model {
             attachment = nil
             target = nil
         }
+        let parent = tool.flatMap { $0.key == "tools" && key != "tools" ? ($0,query,toolIndex) : parentTool }
         tool = nil
         search("")
+        parentTool = parent
         toolIndex = 0
         if !["attach", "tasks", "tools"].contains(key) { lastTool = key }
         tool = Tool(key: key, title: command.title)
@@ -97,7 +106,7 @@ extension Model {
                     }, at: 0)
             }
         case "tasks": showTasks()
-        case "attach": showAttachments()
+        case "attach": parentTool = nil; closeTool(); contextMenu()
         case "clipboard": showClips()
         case "tray":
             load {
@@ -141,7 +150,11 @@ extension Model {
                 switch result {
                 case .success(let items):
                     self.tool?.items = items
-                    self.tool?.message = items.isEmpty ? "Nothing available." : ""
+                    let empty = ["tray":"No recent captures. Keep Tray running to collect new ones.",
+                                 "screenshots":"No images in your screenshot folder.",
+                                 "downloads":"No visible files in Downloads.",
+                                 "airpods":"No paired devices found."]
+                    self.tool?.message = items.isEmpty ? (empty[self.tool?.key ?? ""] ?? "Nothing available.") : ""
                 case .failure:
                     self.tool?.message = "Couldn’t load this. Check access in System Settings."
                     if self.tool?.key == "wifi" {

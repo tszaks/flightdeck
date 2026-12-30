@@ -30,6 +30,7 @@ final class Desk {
         copy.apply(source.preferences,warning:"")
         copy.question = source.question
         copy.answer = source.answer
+        copy.answerOffset = source.answerOffset
         copy.card = source.card
         copy.checked = source.checked
         copy.links = source.links
@@ -115,6 +116,7 @@ struct Attachment {
     let label: String
     let content: String
     var temporary: URL?
+    var symbol = "text.quote"
     func remove() {
         if let temporary { try? FileManager.default.removeItem(at: temporary) }
     }
@@ -146,39 +148,38 @@ extension Model {
     func attach(_ value: Attachment?) {
         attachment?.remove()
         attachment = value
-        tool = nil
-        search(savedDraft)
+        target = nil
+        let draft = savedDraft
         savedDraft = ""
-        resize()
+        tool = nil
+        if query.isEmpty && !draft.isEmpty { query = draft }
+        refreshAttachment()
     }
 
     func attachSelection() {
-        guard !running,control == nil,target == nil else { return }
-        contextMenu()
-        tool?.items.first?.perform(self)
+        guard canAttach else { return }
+        attachmentChoices().first?.perform(self)
     }
 
     func contextMenu() {
-        guard control == nil, !running, target == nil else { return }
-        savedDraft = query
-        openTool("attach")
+        guard canAttach else { return }
+        presentAttachments()
     }
 
-    func showAttachments() {
+    func attachmentChoices() -> [ToolItem] {
         let front = desk?.front
         let name = front?.localizedName ?? "front app"
-        tool?.message = "Only the item you choose will be included with your next question."
-        tool?.items = [
+        return [
             ToolItem(title: "Selected text", detail: name, symbol: "text.cursor") { model in
                 guard let front, AXIsProcessTrusted() else {
-                    model.tool?.message = "Allow Accessibility in Privacy & Security to share a selection."
+                    model.attachmentError("Allow Accessibility in Privacy & Security to share a selection.")
                     return
                 }
                 let app = AXUIElementCreateApplication(front.processIdentifier)
                 guard let raw = Accessibility.value(app, kAXFocusedUIElementAttribute),
                     CFGetTypeID(raw) == AXUIElementGetTypeID()
                 else {
-                    model.tool?.message = "No focused text found."
+                    model.attachmentError("No focused text found.")
                     return
                 }
                 let element = raw as! AXUIElement
@@ -186,7 +187,7 @@ extension Model {
                     let text = Accessibility.value(element, kAXSelectedTextAttribute) as? String, !text.isEmpty,
                     text.utf8.count <= 32000
                 else {
-                    model.tool?.message = "Select up to 32 KB of non-private text in the other app."
+                    model.attachmentError("Select up to 32 KB of non-private text in the other app.")
                     return
                 }
                 model.attach(
@@ -200,30 +201,23 @@ extension Model {
                     CFGetTypeID(raw) == AXUIElementGetTypeID(),
                     let title = Accessibility.value(raw as! AXUIElement, kAXTitleAttribute) as? String
                 else {
-                    model.tool?.message = "Window unavailable. Check Accessibility access."
+                    model.attachmentError("Window unavailable. Check Accessibility access.")
                     return
                 }
-                model.attach(Attachment(label: name + " · " + title, content: name + " · " + title))
+                model.attach(Attachment(label: name + " · " + title, content: name + " · " + title, symbol:"macwindow"))
             },
             ToolItem(title: "App name", detail: name, symbol: "app") { model in
-                if front != nil { model.attach(Attachment(label: name, content: name)) }
+                if front != nil { model.attach(Attachment(label: name, content: name, symbol:"app")) }
             },
-            ToolItem(title: "File or folder from clipboard", symbol: "doc") { model in
-                guard
-                    let url = NSPasteboard.general.readObjects(
-                        forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL
-                else {
-                    model.tool?.message = "Copy a file or folder in Finder first."
-                    return
-                }
-                model.attach(Attachment(label: url.path, content: url.path))
-            },
-            ToolItem(title: "Screenshot from clipboard", symbol: "photo") { model in
-                guard let image = NSImage(pasteboard: .general), let data = image.tiffRepresentation,
+        ]
+    }
+
+    func attachImage(_ board:NSPasteboard) {
+                guard let image = NSImage(pasteboard: board), let data = image.tiffRepresentation,
                     let bitmap = NSBitmapImageRep(data: data),
                     let png = bitmap.representation(using: .png, properties: [:])
                 else {
-                    model.tool?.message = "Copy a screenshot with Control–Shift–Command–4 first."
+                    attachmentError("Copy a screenshot with Control–Shift–Command–4 first.")
                     return
                 }
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
@@ -231,15 +225,13 @@ extension Model {
                     FileManager.default.createFile(
                         atPath: file.path, contents: png, attributes: [.posixPermissions: 0o600])
                 else {
-                    model.tool?.message = "Can’t prepare the image."
+                    attachmentError("Can’t prepare the image.")
                     return
                 }
-                model.attach(
+                attach(
                     Attachment(
                         label: "Screenshot · \(bitmap.pixelsWide) × \(bitmap.pixelsHigh)",
                         content: "Read this attached image at " + file.path, temporary: file))
-            },
-        ]
     }
 
     func saveShortcut(_ raw: String) {
@@ -271,8 +263,9 @@ extension Model {
         var prefs = store.value
         prefs.shortcuts[key] = item
         store.save(prefs)
-        warning = store.value.shortcuts[key] == item ? "Saved · " + key : "Use a short word for the shortcut."
         tool = nil
         search("")
+        warning = store.value.shortcuts[key] == item ? "Saved · " + key : "Use a short word for the shortcut."
+        resize()
     }
 }

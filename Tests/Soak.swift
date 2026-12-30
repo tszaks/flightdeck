@@ -109,7 +109,7 @@ struct Soak {
             if pick(2) == 1 { old([stale]) }
             current([fresh])
             old([stale])
-            verify("stale ABA results", model.rows == [fresh, .ask] && model.selected == (explicit ? .ask : fresh))
+            verify("stale ABA results", model.rows == [fresh] && model.selected == fresh && !model.finnFallback)
             model.search("~/Desktop/private \(i).pdf")
             model.enter()
             verify("private Return", backend.questions.isEmpty)

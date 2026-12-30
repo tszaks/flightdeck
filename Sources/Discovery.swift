@@ -142,6 +142,7 @@ extension Model {
     }
     func beginFind(_ text: String, tabs: [ToolItem]? = nil) {
         guard control == nil, attachment == nil, target == nil else { return }
+        if tool == nil { savedDraft = query }
         tool = Tool(key: "find", title: "Search everywhere")
         tabSnapshot = tabs ?? []
         search(text)
