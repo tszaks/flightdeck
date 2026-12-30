@@ -1,0 +1,12 @@
+dist/
+build/
+.build/
+.DS_Store
+.env
+.env.*
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.pem
+__pycache__/
+*.pyc

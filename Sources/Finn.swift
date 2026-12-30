@@ -1,0 +1,137 @@
+import Foundation
+
+struct Control: Codable, Equatable {
+    let kind: String
+    let id: String
+    let generation: Int
+    let message: String
+    let choices: [String]
+}
+
+enum Event: Equatable {
+    case control(Control)
+    case session(String), status(String), delta(String), result(String, String?, Int)
+
+    static func parse(_ line: Data) -> Event? {
+        guard let json = try? JSONSerialization.jsonObject(with: line) as? [String:Any],
+              let type = json["type"] as? String else { return nil }
+        let id = (json["session_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let text = json["text"] as? String ?? ""
+        switch type {
+        case "system" where json["subtype"] as? String == "init": return id.map(Event.session)
+        case "text": return .delta(text)
+        case "tool_use": return .status("Using " + (json["name"] as? String ?? "a tool") + "…")
+        case "tool_result": return .status("Thinking…")
+        case "result":
+            guard let code = json["exit_code"] as? Int else { return nil }
+            let error = json["error"] as? String
+            return .result((code == 3 || text.isEmpty) ? error ?? text : text, id, code)
+        default: return nil
+        }
+    }
+}
+
+protocol FinnBackend {
+    func respond(session: String, control: Control?, reply: String?, receive: @escaping (Event) -> Void) throws -> () -> Void
+    // Deliver events serially on the main queue. Return a cancellation action.
+    func run(_ question: String, session: String?, receive: @escaping (Event) -> Void) throws -> () -> Void
+}
+
+struct Hermes: FinnBackend {
+    var executable: URL? = [NSHomeDirectory()+"/.local/bin/hermes",
+        NSHomeDirectory()+"/.hermes/hermes-agent/.hermes/bin/hermes",
+        "/opt/homebrew/bin/hermes", "/usr/local/bin/hermes"]
+        .first(where: FileManager.default.isExecutableFile).map { URL(fileURLWithPath: $0) }
+
+    static func arguments(_ question: String, session: String?, source: String = "launcher") -> [String] {
+        // argparse treats a leading dash as another flag without the equals form.
+        let query = question.hasPrefix("-") ? ["--query="+question] : ["-q",question]
+        return ["-p","finn","chat"] + query + ["--oneshot","--format","stream-json","--source",source]
+            + (session.map { ["--resume",$0] } ?? [])
+    }
+
+    func run(_ question: String, session: String?, receive: @escaping (Event) -> Void) throws -> () -> Void {
+        guard let executable else { throw CocoaError(.fileNoSuchFile) }
+        var stop: (() -> Void)?
+        var cancelled = false
+        func start(_ source: String) throws {
+            let args = Self.arguments(question, session: session, source: source)
+            var ended = false
+            stop = try launch(executable, args) { event in
+                guard !ended else { return }
+                if case .result = event { ended = true }
+                // This exact contract refusal happens before session.create or prompt.submit.
+                if !cancelled, source == "launcher", session == nil,
+                   event == .result("Gateway does not support source 'launcher'",nil,1) {
+                    do { try start("cli") } catch { receive(event) }
+                } else {
+                    if source == "cli", case .result(_,let id?,_) = event { routes.cliSessions.insert(id) }
+                    receive(event)
+                }
+            }
+        }
+        try start(session.map { routes.cliSessions.contains($0) } == true ? "cli" : "launcher")
+        return { cancelled = true; stop?() }
+    }
+
+    private final class Routes { var cliSessions = Set<String>() }
+    private let routes = Routes()
+
+    func respond(session: String, control: Control?, reply: String?, receive: @escaping (Event) -> Void) throws -> () -> Void {
+        struct Request: Encodable {
+            let session: String
+            let control: Control?
+            let reply: String?
+        }
+        guard let script = Bundle.main.url(forResource: "controls", withExtension: "py") else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
+        let input = try JSONEncoder().encode(Request(session: session, control: control, reply: reply))
+        return try launch(python, ["-IB",script.path], input: input, receive: receive)
+    }
+
+    private func launch(_ executable: URL, _ args: [String], input: Data? = nil,
+                        receive: @escaping (Event) -> Void) throws -> () -> Void {
+        let child = Process(), pipe = Pipe()
+        child.executableURL = executable
+        child.arguments = args
+        child.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        child.environment = ["HOME": NSHomeDirectory(), "USER": NSUserName(), "LANG":"en_US.UTF-8",
+            "PATH": NSHomeDirectory()+"/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
+        let stdin = Pipe()
+        if input != nil { child.standardInput = stdin }
+        else { child.standardInput = FileHandle.nullDevice }
+        if input != nil { child.environment?["HERMES_HOME"] = NSHomeDirectory()+"/.hermes/profiles/finn" }
+        child.standardError = FileHandle.nullDevice
+        child.standardOutput = pipe
+        try child.run()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let input {
+                try? stdin.fileHandleForWriting.write(contentsOf: input)
+                try? stdin.fileHandleForWriting.close()
+            }
+            var buffer = Data()
+            func deliver(_ event: Event) { DispatchQueue.main.async { receive(event) } }
+            func consume(_ line: Data) {
+                if input != nil, let control = try? JSONDecoder().decode(Control.self, from: line) {
+                    deliver(.control(control))
+                } else if let event = Event.parse(line) { deliver(event) }
+            }
+            while true {
+                let bytes = pipe.fileHandleForReading.availableData
+                if bytes.isEmpty { break }
+                buffer.append(bytes)
+                while let newline = buffer.firstIndex(of: 10) {
+                    consume(buffer.prefix(upTo: newline))
+                    buffer.removeSubrange(...newline)
+                }
+            }
+            if !buffer.isEmpty { consume(buffer) }
+            child.waitUntilExit()
+            // Ignored if a terminal result already closed this turn.
+            deliver(.result("Hermes exited without an answer (\(child.terminationStatus)).", nil, 1))
+        }
+        return { if child.isRunning { child.terminate() } }
+    }
+}

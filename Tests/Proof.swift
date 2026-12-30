@@ -1,0 +1,104 @@
+import SwiftUI
+
+enum Proof {
+    static func run() throws {
+        let apps = Search.applications()
+        let fake = FakeFinn()
+        let model = Model(index:apps+Search.settings,backend:fake,files:FakeFiles())
+        let panel = LauncherPanel(model)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout.size(ofValue:info)/4)
+        let code = withUnsafeMutablePointer(to:&info) {
+            $0.withMemoryRebound(to:integer_t.self,capacity:Int(count)) {
+                task_info(mach_task_self_,task_flavor_t(MACH_TASK_BASIC_INFO),$0,&count)
+            }
+        }
+        guard code == KERN_SUCCESS else { throw CocoaError(.fileReadUnknown) }
+        var samples = [Double]()
+        for _ in 0..<200 {
+            for query in ["e","ex","exc"] {
+                let start = DispatchTime.now().uptimeNanoseconds
+                model.search(query)
+                samples.append(Double(DispatchTime.now().uptimeNanoseconds-start)/1e6)
+            }
+        }
+        samples.sort()
+        var latencies = [Double]()
+        let lookup = Model(index:apps+Search.settings,backend:fake,files:FakeFiles())
+        let terms = ["sys set","act mon","vsc","excle","cal","prev","saf","music","calc","chr"]
+        for _ in 0..<100 {
+            for q in terms {
+                let start = DispatchTime.now().uptimeNanoseconds
+                lookup.search(q)
+                latencies.append(Double(DispatchTime.now().uptimeNanoseconds-start)/1e6)
+            }
+        }
+        latencies.sort()
+        let report = """
+        \(apps.count) apps, exc: \(model.rows.map(\.name))
+        Input handler to synchronous model results (600 samples), ms median \(samples[300]), p95 \(samples[570])
+        Mixed app searches (1,000 model-only samples), ms median \(latencies[500]), p95 \(latencies[950])
+        Hidden panel test process idle RSS \(Double(info.resident_size)/1048576) MiB
+        """
+        print(report)
+        try report.write(toFile:"dist/proof/measurements.txt",atomically:true,encoding:.utf8)
+        model.search("")
+        let preview = Model(index: apps+Search.settings, backend: fake, files: FakeFiles())
+        try render(preview,"empty")
+        preview.search("exc")
+        try render(preview,"results")
+        preview.search("How do I capture part of the screen?")
+        preview.ask()
+        try render(preview,"working")
+        fake.events.last?(.result("Press Shift–Command–4, then drag over the area you want to capture. Release to save the screenshot to your desktop.\n\nHold Control as you release to copy it to the clipboard instead.\nhttps://support.apple.com/en-us/102646", "sample",0))
+        try render(preview,"answer")
+        preview.search("Organize my project notes")
+        preview.ask()
+        fake.pending = Control(kind:"approval",id:"sample",generation:1,
+            message:"Move the three drafts into the Project Notes folder?",choices:["once","deny"])
+        fake.events.last?(.result("Input required","s",3))
+        try render(preview,"okay-needed")
+        let custom = Model(index:apps,backend:fake,files:FakeFiles())
+        var config = Preferences()
+        config.width = 760
+        config.textSize = 20
+        config.accent = "#3466BF"
+        custom.apply(config,warning:"")
+        custom.search("exc")
+        try render(custom,"customized")
+        let discovery = Model(index:[],backend:fake,files:FakeFiles())
+        discovery.beginFind("Atlas",tabs:[ToolItem(title:"Atlas · Launch notes",detail:"Safari",symbol:"rectangle.stack"),ToolItem(title:"Atlas · Design review",detail:"Chrome",symbol:"rectangle.stack")])
+        try render(discovery,"discovery")
+        discovery.closeTool()
+        discovery.search("Make a checklist for launch")
+        discovery.ask()
+        fake.events.last?(.result(Tests.checklist,"sample",0))
+        discovery.checked = [0]
+        try render(discovery,"checklist")
+    }
+
+    static func render(_ model: Model, _ state: String) throws {
+        for dark in [false,true] {
+            let scheme = dark ? "dark" : "light"
+            let root = LauncherView(model:model)
+                .environment(\.colorScheme,dark ? .dark : .light)
+                .frame(width:CGFloat(model.preferences.width),height:model.height)
+                .background(Color(white:dark ? 0.17 : 0.96))
+                .clipShape(RoundedRectangle(cornerRadius:26))
+            let host = NSHostingView(rootView:root)
+            host.frame = NSRect(x:0,y:0,width:CGFloat(model.preferences.width),height:model.height)
+            let window = NSWindow(contentRect:host.frame,styleMask:.borderless,backing:.buffered,defer:false)
+            window.appearance = NSAppearance(named:dark ? .darkAqua : .aqua)
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until:Date().addingTimeInterval(0.04))
+            let rep = host.bitmapImageRepForCachingDisplay(in:host.bounds)!
+            host.cacheDisplay(in:host.bounds,to:rep)
+            try rep.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"dist/proof/\(state)-\(scheme).png"))
+        }
+    }
+}

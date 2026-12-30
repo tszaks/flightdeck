@@ -1,0 +1,110 @@
+"""Only for a detached Hermes turn. No chat submission or shell evaluation."""
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+
+def emit(**event):
+    print(json.dumps(event), flush=True)
+
+
+def card(prompt):
+    kind = prompt["kind"]
+    if (kind not in ("approval", "clarify")
+            or not isinstance(prompt.get("prompt_id"), str) or not prompt["prompt_id"].strip()
+            or type(prompt.get("execution_generation")) is not int
+            or not isinstance(prompt.get("choices", []), list)
+            or not all(isinstance(item, str) for item in prompt.get("choices", []))):
+        raise ValueError()
+    parts = [prompt.get(key) for key in ("description", "question", "command", "why", "runs_on")]
+    parts.extend(f"{job['index']}. {job.get('summary') or job['name']}" for job in prompt.get("jobs", []))
+    for key in ("effect", "file_diff", "edit", "boundary"):
+        if prompt.get(key):
+            parts.append(json.dumps(prompt[key], ensure_ascii=False, indent=2))
+    text = "\n".join(part for part in parts if part)
+    choices = prompt.get("choices") or []
+    if kind == "approval":
+        choices = [c for c in choices if c in ("once", "deny")]
+    if not text.strip() or (kind == "approval" and not choices):
+        raise ValueError()
+    return dict(kind=kind, id=prompt["prompt_id"], generation=prompt["execution_generation"],
+                message=text, choices=choices)
+
+
+async def handle(client, request):
+    sid = request["session"]
+    snapshot = await client.rpc("session.resume", session_id=sid)
+    if snapshot["stored_session_id"] != sid or not snapshot.get("prompts"):
+        raise ValueError()
+    pending = [card(p) for p in snapshot["prompts"]]
+    if "control" not in request:
+        emit(type="control", **pending[0])
+        return
+    control = request["control"]
+    if control not in pending:
+        raise ValueError()
+    answer = request["reply"]
+    if not answer.strip():
+        raise ValueError()
+    params = dict(session_id=sid, prompt_id=control["id"], execution_generation=control["generation"])
+    if control["kind"] == "approval":
+        if answer not in control["choices"]:
+            raise ValueError()
+        params["choice"] = answer
+        jobs = snapshot["prompts"][pending.index(control)].get("jobs")
+        if jobs and answer == "once":
+            params["include"] = [j["index"] for j in jobs]
+    else:
+        params["answer"] = answer
+    receipt = await client.rpc(control["kind"] + ".respond", **params)
+    if receipt.get("status") != "resolved" or receipt.get("prompt_id") != control["id"]:
+        raise ValueError()
+    for other in pending:
+        if other != control:
+            emit(type="control", **other)
+            return
+    while True:
+        frame = await client.events.get()
+        if isinstance(frame, Exception):
+            raise frame
+        event = frame.get("params", {})
+        if event.get("session_id") != sid:
+            continue
+        kind, payload = event.get("type"), event.get("payload", {})
+        generation = event.get("execution_generation", payload.get("execution_generation"))
+        if generation is not None and generation != control["generation"]:
+            if type(generation) is int and generation < control["generation"]:
+                continue
+            raise ValueError()
+        if kind == "session.replay_gap":
+            raise ValueError()
+        if kind in ("approval.request", "clarify.request"):
+            if payload.get("prompt_id") != control["id"]:
+                emit(type="control", **card(payload))
+                return
+        elif kind == "tool.start":
+            emit(type="tool_use", name=payload.get("tool_name"))
+        elif kind == "tool.complete":
+            emit(type="tool_result")
+        elif kind == "message.delta":
+            emit(type="text", text=payload.get("text") or payload.get("delta") or payload.get("content"))
+        elif kind == "message.complete":
+            emit(type="result", text=payload.get("text") or payload.get("content") or "",
+                 exit_code=int(payload.get("outcome", "completed") != "completed"), session_id=sid)
+            return
+
+
+async def main():
+    sys.path.insert(0, str(Path.home() / ".hermes/hermes-agent"))
+    from hermes_cli.gateway_client import connect_gateway
+    request = json.load(sys.stdin)
+    async with connect_gateway(sessions_only=True) as client:
+        await handle(client, request)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception:
+        emit(type="result", exit_code=1, text="Couldn’t verify the pending request. Check this session in Hermes before retrying.")
