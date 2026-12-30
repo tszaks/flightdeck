@@ -39,6 +39,15 @@ extension Tests {
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        linkAndReplyChecks()
+        for i in 0..<3 {
+            let t = 0.36 + Double(i) * 0.17
+            check(TypingBubble.intensity(i, elapsed: t) > 0.99, "typing indicator sequential peak")
+            check(TypingBubble.intensity(i, elapsed: 1.3) == 0, "typing indicator rests between pulses")
+        }
+        bridgeChecks()
+        try interruptionChecks(root)
+        draftTransitions()
         try capturePrivacy(root)
         threadChecks()
         conversationLayout()
@@ -52,6 +61,286 @@ extension Tests {
         try catalog(root)
         everydayKeys()
         expiryAndClipboard()
+    }
+
+    private static func linkAndReplyChecks() {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        k.type("help with screenshots")
+        k.submit()
+        k.type("what about a window")
+        check(
+            k.model.replying && k.model.inConversation && k.model.query == "what about a window",
+            "typing during dots stays in conversation")
+        k.submit()
+        check(
+            k.finn.questions.count == 1 && !k.model.notice.isEmpty,
+            "unfinished follow-up stays visible until reply")
+        let answer = "See [the guide](https://example.org/guide) or https://example.org/help for details."
+        k.finn.events[0](.result(answer, "s", 0))
+        let rich = k.model.currentExchange.richAnswer
+        check(
+            String(rich.characters) == "See the guide or https://example.org/help for details.",
+            "preserve link placement inside a sentence")
+        check(rich.runs.compactMap(\.link).count == 2, "both links clickable")
+        let sibling = "https://example.org/a and https://example.org/ab."
+        let sample = ConversationTurn(
+            id: UUID(), question: "links", answer: sibling, displayText: sibling, card: nil,
+            checked: [], links: Results.rows(sibling), height: 0)
+        check(
+            sample.richAnswer.runs.compactMap(\.link).map(\.absoluteString) == [
+                "https://example.org/a", "https://example.org/ab",
+            ], "link destinations never match by prefix")
+        check(
+            k.model.query == "what about a window" && k.model.notice.isEmpty,
+            "keep follow-up when answer arrives")
+        k.submit()
+        check(
+            desk.active === k.model && k.finn.sessions.last == "s",
+            "send drafted follow-up in the same conversation")
+        let preview = Keyboard()
+        let tasks = Desk(preview.model)
+        var count = 0
+        tasks.local.messagesReader = { cb in
+            count += 1
+            cb(count == 1 ? nil : MessagesExchange(question: "hello", answer: "hi", timestamp: 10))
+        }
+        preview.model.openTool("tasks")
+        preview.type("messages")
+        preview.submit()
+        preview.type("next")
+        _ = preview.panel.performKeyEquivalent(
+            with: NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: 0, windowNumber: preview.panel.windowNumber, context: nil, characters: "r",
+                charactersIgnoringModifiers: "r", isARepeat: false, keyCode: UInt16(kVK_ANSI_R))!)
+        check(count == 2 && preview.model.tool?.exchange?.answer == "hi", "retry the preview on Command R")
+        preview.model.hide()
+        preview.model.reopen()
+        check(
+            preview.model.tool?.exchange?.answer == "hi" && preview.model.query == "next",
+            "keep draft bound to reviewed exchange across hide")
+        preview.submit()
+        check(preview.finn.questions.isEmpty, "no silent send after preview restoration")
+    }
+
+    private static func bridgeChecks() {
+        let sample = MessagesExchange(
+            question: "Where should I start?", answer: "Meet at the trailhead.", timestamp: 100)
+        for mode in ["normal", "cancel", "late", "failure", "note", "missing"] {
+            let k = Keyboard()
+            let desk = Desk(k.model)
+            var loaded = 0
+            var resolve: ((MessagesExchange?) -> Void)?
+            desk.local.messagesReader = { done in
+                loaded += 1
+                resolve = done
+            }
+            _ = k.panel.performKeyEquivalent(
+                with: NSEvent.keyEvent(
+                    with: .keyDown, location: .zero,
+                    modifierFlags: .command, timestamp: 0, windowNumber: k.panel.windowNumber, context: nil,
+                    characters: "b", charactersIgnoringModifiers: "b", isARepeat: false,
+                    keyCode: UInt16(kVK_ANSI_B))!)
+            check(loaded == 0, "Activity does not read message content")
+            k.type("messages")
+            k.submit()
+            check(loaded == 1 && k.model.tool?.key == "messages", "request explicit preview")
+            if mode == "late" { k.key("\u{1b}", kVK_Escape) }
+            resolve?(mode == "missing" ? nil : sample)
+            if mode == "late" {
+                check(k.model.tool == nil && k.finn.questions.isEmpty, "late Messages preview discarded")
+                continue
+            }
+            if mode == "missing" {
+                check(
+                    k.model.tool?.exchange == nil && k.model.tool?.message.isEmpty == false,
+                    "missing chat explained")
+                continue
+            }
+            check(
+                k.model.tool?.exchange == sample && k.finn.questions.isEmpty,
+                "show exact handoff before sending")
+            if mode == "cancel" {
+                k.key("\u{1b}", kVK_Escape)
+                check(
+                    k.model.tool == nil && k.model.transcript.isEmpty && k.finn.questions.isEmpty,
+                    "cancel clears private preview")
+                continue
+            }
+            k.type(mode == "note" ? "remember office means desk" : "how far is that")
+            k.submit()
+            check(k.finn.questions.isEmpty, "Return cannot submit preview")
+            if mode == "normal" {
+                k.key("\u{1b}", kVK_Escape)
+                check(
+                    k.model.query == "how far is that" && k.model.tool?.exchange == sample,
+                    "confirm discard before losing a preview draft")
+            }
+            k.finn.unavailable = mode == "failure"
+            k.key("\t", kVK_Tab)
+            if mode == "note" {
+                check(k.finn.questions.isEmpty, "never include local notes in a handoff")
+                continue
+            }
+            if mode == "failure" {
+                check(
+                    k.model.tool?.exchange == sample && k.model.query == "how far is that",
+                    "failed start keeps exact preview")
+                k.finn.unavailable = false
+                k.key("\t", kVK_Tab)
+            }
+            check(
+                k.finn.questions == ["how far is that\n\n" + sample.context] && k.finn.sessions == [nil],
+                "Messages context only in a new local turn")
+            k.finn.events.last?(.result("Two miles", "s", 0))
+            check(
+                k.model.transcript.first?.answer == sample.answer && k.model.answer == "Two miles",
+                "continuation in order")
+            k.type("what else")
+            k.submit()
+            check(
+                k.finn.questions.last == "what else" && k.finn.sessions.last == "s",
+                "never repeat handoff context")
+        }
+    }
+
+    private static func interruptionChecks(_ root: URL) throws {
+        let file = root.appendingPathComponent("carry.txt")
+        try Data("fixture".utf8).write(to: file)
+        for mode in ["file", "excerpt", "hidden"] {
+            let k = Keyboard()
+            let desk = Desk(k.model)
+            k.type("first task")
+            k.submit()
+            check(LauncherView(model: k.model).placeholder.isEmpty, "no search label while waiting")
+            k.model.search("d")
+            for c in "escribe this" { k.key(String(c), kVK_ANSI_A) }
+            k.files.callbacks.last?([])
+            if mode == "hidden" { k.key("\u{1b}", kVK_Escape) }
+            k.finn.events[0](.result("first answer", "first", 0))
+            switch mode {
+            case "file": k.model.attachFiles([file])
+            case "excerpt": k.model.attach(Attachment(label: "Snippet", content: "sample excerpt"))
+            default:
+                k.model.reopen()
+                check(
+                    k.model.query == "describe this" && k.model.intent.independent,
+                    "keep independent draft after Escape")
+                k.files.callbacks.last?([])
+            }
+            k.submit()
+            check(
+                k.finn.sessions.count == 2 && k.finn.sessions.last! == nil && desk.active !== k.model,
+                "independent task owns request " + mode)
+            if mode == "file" {
+                check(k.finn.questions.last == file.path + "\ndescribe this", "file goes to new task only")
+            }
+            if mode == "excerpt" {
+                check(
+                    k.finn.questions.last?.hasSuffix("sample excerpt") == true,
+                    "selection goes to new task only")
+            }
+            check(!k.model.hasAttachment && k.model.answer == "first answer", "original task stays intact")
+        }
+    }
+
+    private static func draftTransitions() {
+        func activity(_ k: Keyboard) {
+            _ = k.panel.performKeyEquivalent(
+                with: NSEvent.keyEvent(
+                    with: .keyDown, location: .zero,
+                    modifierFlags: .command, timestamp: 0, windowNumber: k.panel.windowNumber, context: nil,
+                    characters: "b", charactersIgnoringModifiers: "b", isARepeat: false,
+                    keyCode: UInt16(kVK_ANSI_B))!)
+            k.key("\u{1b}", kVK_Escape)
+        }
+        let guarded = Keyboard()
+        let owner = Desk(guarded.model)
+        guarded.key("b", kVK_ANSI_B)
+        guarded.key("u", kVK_ANSI_U)
+        guarded.submit()
+        activity(guarded)
+        guarded.files.callbacks.last?([])
+        guarded.submit()
+        check(
+            guarded.finn.questions.isEmpty && owner.active.requiresExplicitAsk,
+            "Activity preserves blocked Return")
+        for mode in ["activity", "escape", "switch", "failure", "inFlight"] {
+            let k = Keyboard()
+            let desk = Desk(k.model)
+            k.model.preferences.terms = ["atlas": "omitted context", "garden": "visible context"]
+            if mode == "inFlight" {
+                k.type("first request")
+                k.submit()
+            }
+            if mode == "inFlight" {
+                k.model.search("atlas garden")
+                k.files.callbacks.last?([])
+            } else {
+                k.type("atlas garden")
+            }
+            guard let note = k.model.definitions.first(where: { $0.term == "atlas" }) else {
+                check(false, "note fixture")
+                continue
+            }
+            k.model.omit(note)
+            switch mode {
+            case "activity": activity(k)
+            case "escape":
+                k.key("\u{1b}", kVK_Escape)
+                k.model.reopen()
+            case "switch":
+                desk.newTask()
+                desk.select(k.model)
+            case "failure":
+                k.finn.unavailable = true
+                k.submit()
+                k.finn.unavailable = false
+            default: break
+            }
+            k.files.callbacks.last?([])
+            k.submit()
+            let request = k.finn.questions.last ?? ""
+            check(
+                !request.contains("omitted context") && request.contains("visible context"),
+                "omission preserved " + mode)
+        }
+        for completeFirst in [true, false] {
+            let k = Keyboard()
+            let desk = Desk(k.model)
+            k.type("original task")
+            k.submit()
+            k.model.search("new question")
+            k.files.callbacks.last?([])
+            if completeFirst { k.finn.events[0](.result("result", "first", 0)) }
+            k.submit()
+            check(
+                k.finn.sessions.count == 2 && k.finn.sessions[1] == nil && desk.active !== k.model,
+                "New search isolates draft regardless of timing")
+        }
+        let partial = Keyboard()
+        partial.type("begin")
+        partial.submit()
+        partial.finn.events[0](.session("s"))
+        partial.finn.events[0](.delta("partial"))
+        partial.model.stop()
+        partial.type("continue")
+        partial.submit()
+        check(partial.model.transcript.last?.answer == "partial", "continuing keeps interrupted answer")
+        let approval = Keyboard()
+        let tasks = Desk(approval.model)
+        approval.type("do a task")
+        approval.submit()
+        approval.finn.pending = Control(
+            kind: "approval", id: "p", generation: 1, message: "Proceed?", choices: ["once", "deny"])
+        approval.finn.events[0](.result("pending", "s", 3))
+        approval.type("once")
+        activity(approval)
+        approval.submit()
+        check(
+            tasks.active.control != nil && approval.finn.replies.isEmpty,
+            "returning to approval never reuses typed consent")
     }
 
     private static func capturePrivacy(_ root: URL) throws {
@@ -244,13 +533,13 @@ extension Tests {
         pending.keyWithoutSyncForChat("a", kVK_ANSI_A)
         pending.keyWithoutSyncForChat("l", kVK_ANSI_L)
         check(
-            pending.model.running && pending.model.selected?.name == "Calculator"
+            pending.model.running && pending.model.replying && pending.model.selected == nil
                 && pending.model.query == "cal",
-            "typing in the compact waiting field starts a local search")
+            "typing while waiting stays in the conversation")
         pending.finn.events.last?(.result("Done", "background", 0))
         check(
             pending.model.query == "cal" && pending.finn.questions.count == 1,
-            "background answer leaves new search intact")
+            "incoming answer leaves the follow-up intact")
         k.finn.events.last?(.delta("Doing well."))
         settle()
         check(k.model.height < 195, "one streamed line does not open an empty reading pane")
@@ -329,6 +618,18 @@ extension Tests {
 
         let url = "https://example.org/reference"
         working.model.links = Results.rows(url)
+        working.model.answer = "Read this.\n\n" + url
+        check(
+            working.model.currentExchange.webLinks.first?.url?.host == "example.org",
+            "one source uses the verified host")
+        let rendered = working.model.currentExchange.richAnswer
+        check(
+            String(rendered.characters) == "Read this. example.org"
+                && rendered.runs.last?.link?.absoluteString == url, "inline label retains full URL")
+        working.model.answer = "Visit " + url + " today."
+        check(
+            String(working.model.currentExchange.richAnswer.characters)
+                == "Visit https://example.org/reference today.", "inline URL appears only once")
         working.model.answer = "Read this.\n\n" + url
         check(
             working.model.readingText == "Read this." && working.model.answer.hasSuffix(url),

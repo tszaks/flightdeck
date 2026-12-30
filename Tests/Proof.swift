@@ -49,6 +49,18 @@ enum Proof {
         let desk = Desk(preview)
         defer { withExtendedLifetime(desk) {} }
         try render(preview,"empty")
+        let bridge = Model(index:[],backend:fake,files:FakeFiles())
+        let messagesDesk = Desk(bridge)
+        messagesDesk.local.messagesReader = { done in
+            done(MessagesExchange(question:"Can we still fit in a run before dinner?",
+                 answer:"Yes. Take the river path and turn back at the footbridge for a 30-minute loop.",
+                 timestamp:Date().addingTimeInterval(-780).timeIntervalSince1970))
+        }
+        bridge.openTool("tasks")
+        bridge.previewMessages()
+        bridge.search("What if I only have twenty minutes?")
+        try render(bridge,"messages-preview")
+
         preview.showFirstLaunchHints()
         try render(preview,"first-launch")
         let localOnly = Model(index: [],backend:Hermes(executable:nil),files:FakeFiles())
@@ -105,7 +117,7 @@ enum Proof {
         fake.events.last?(.delta("Press Shift–Command–4, then drag over the area you want to capture."))
         RunLoop.main.run(until: Date().addingTimeInterval(0.07))
         try render(preview,"streaming")
-        fake.events.last?(.result("Press Shift–Command–4, then drag over the area you want to capture. Release to save the screenshot to your desktop.\n\nHold Control as you release to copy it to the clipboard instead.\nhttps://support.apple.com/en-us/102646", "sample",0))
+        fake.events.last?(.result("Press Shift–Command–4, then drag over the area you want to capture. Release to save the screenshot to your desktop.\n\nHold Control as you release to copy it instead. [Apple’s screenshot guide](https://support.apple.com/en-us/102646) has the other shortcuts.", "sample",0))
         try render(preview,"answer")
         preview.replying = true
         preview.search("And just a window?")

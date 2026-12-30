@@ -172,10 +172,55 @@ async def follow(client, sid, control, pending):
             return
 
 
+def message_preview(db, home):
+    """Read one completed DM. Never search other contacts or stitch sessions together."""
+    if not home:
+        return None
+    session = db.execute("""
+        SELECT id FROM sessions WHERE source='photon' AND chat_type='dm'
+        AND profile_name='finn' AND chat_id=? AND hidden=0 AND archived=0
+        ORDER BY started_at DESC LIMIT 1""", (home,)).fetchone()
+    if not session:
+        return None
+    rows = db.execute("""
+        SELECT role,substr(content,1,4097),platform_message_id,display_kind,tool_calls IS NULL,timestamp
+        FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant')
+        ORDER BY id DESC LIMIT 64""", session).fetchall()
+    if not rows:
+        return None
+    reply = rows[0]
+    if reply[0] != 'assistant' or not reply[4] or reply[3]:
+        return None
+    prompt = next((r for r in rows if r[0] == 'user'), None)
+    if not prompt or not prompt[2] or prompt[3]:
+        return None
+    for text in (prompt[1], reply[1]):
+        if (not isinstance(text, str) or not text.strip() or len(text) > 4096 or '\0' in text
+                or text.lstrip().lower().startswith(('reaction:', '[silent]', '[tapback:', '[react:'))):
+            return None
+    return dict(question=prompt[1], answer=reply[1], timestamp=reply[5])
+
+
+def read_messages():
+    import sqlite3
+    from contextlib import closing
+    base = Path.home() / ".hermes/profiles/finn"
+    with (base / ".env").open(encoding="utf-8") as env:
+        home = next((line.split("=", 1)[1].strip().strip("\"'") for line in env
+                     if line.startswith("PHOTON_HOME_CHANNEL=")), None)
+    with closing(sqlite3.connect((base / "state.db").as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only=ON")
+        data = message_preview(db, home)
+    emit(type="result", exit_code=0 if data else 1, text=json.dumps(data) if data else "")
+
+
 async def main():
+    request = json.load(sys.stdin)
+    if request.get("operation") == "messages-preview":
+        read_messages()
+        return
     sys.path.insert(0, str(Path.home() / ".hermes/hermes-agent"))
     from hermes_cli.gateway_client import connect_gateway
-    request = json.load(sys.stdin)
     gateway = connect_gateway(sessions_only=True)
     client = await asyncio.wait_for(gateway.__aenter__(), timeout=10)
     try:

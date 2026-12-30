@@ -193,3 +193,43 @@ class Tapbacks(unittest.IsolatedAsyncioTestCase):
         self.bad_receipt = True
         with self.assertRaises(ValueError):
             await self.send(row=11,emoji="👍")
+
+
+class MessagesPreview(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+        CREATE TABLE sessions (id, chat_id, chat_type, source, started_at, archived, hidden, profile_name);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id, role, content, platform_message_id,
+                               display_kind, active, tool_calls, timestamp);
+        INSERT INTO sessions VALUES ('one','home','dm','photon',1,0,0,'finn'),
+          ('two','other','dm','photon',2,0,0,'finn'), ('three','home','group','photon',3,0,0,'finn');
+        INSERT INTO messages VALUES (1,'one','user','run tomorrow?','a',NULL,1,NULL,1),
+          (2,'one','tool','internal',NULL,NULL,1,NULL,2),
+          (3,'one','assistant','try a short run',NULL,NULL,1,NULL,3),
+          (4,'two','assistant','other',NULL,NULL,1,NULL,4),
+          (5,'three','assistant','group',NULL,NULL,1,NULL,5);
+        """)
+
+    def read(self, home="home"):
+        from controls import message_preview
+        return message_preview(self.db, home)
+
+    def test_only_configured_dm(self):
+        self.assertEqual(self.read(),dict(question="run tomorrow?",answer="try a short run",timestamp=3))
+        for home in ("",None,"unknown"):
+            self.assertIsNone(self.read(home))
+        self.db.execute("UPDATE sessions SET hidden=1 WHERE id='one'")
+        self.assertIsNone(self.read())
+
+    def test_no_incomplete_or_internal_exchange(self):
+        for change in ["UPDATE messages SET display_kind='internal_notification' WHERE id=1",
+                       "UPDATE messages SET tool_calls='[1]' WHERE id=3",
+                       "UPDATE messages SET active=0 WHERE id=3",
+                       "INSERT INTO messages VALUES (6,'one','user','still waiting','u',NULL,1,NULL,6)",
+                       "UPDATE messages SET content='[SILENT]' WHERE id=3"]:
+            self.db.execute(change)
+            self.assertIsNone(self.read())
+            self.db.rollback()

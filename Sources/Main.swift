@@ -39,6 +39,10 @@ final class Launcher: NSObject, NSApplicationDelegate {
         desk = Desk(panel.model)
         appRefresh = desk.watchApplications()
         desk.local.trayReader = TrayBridge.history
+        let profile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes/profiles/finn")
+        if FileManager.default.fileExists(atPath:profile.appendingPathComponent("state.db").path) {
+            desk.local.messagesReader = MessagesExchange.read
+        }
         let avatar = SettingsStore.location.deletingLastPathComponent().appendingPathComponent("ChatAvatar.png")
         if let cg = ThumbnailLoader.load(avatar,fit:false) {
             desk.local.chatAvatar = NSImage(cgImage:cg,size:.zero)

@@ -9,6 +9,62 @@ struct ConversationTurn: Identifiable {
     let checked: Set<Int>
     let links: [Hit]
     let height: CGFloat
+
+    // Turn only destinations already validated by Results into clickable text.
+    // Keep the original response intact for Copy and Tapback identity.
+    var webLinks: [Hit] {
+        links.filter { $0.kind == .link && $0.url?.absoluteString == $0.name }
+    }
+    var remainingLinks: [(offset:Int,element:Hit)] {
+        links.enumerated().filter { $0.element.kind != .link || $0.element.url?.absoluteString != $0.element.name }
+    }
+    var richAnswer: AttributedString {
+        let destinations = webLinks
+        guard !destinations.isEmpty else { return AttributedString(displayText) }
+        var result = AttributedString()
+        var cursor = answer.startIndex
+        for match in Results.pattern.matches(in: answer, range:NSRange(answer.startIndex...,in:answer)) {
+            guard let range = Range(match.range,in:answer), cursor <= range.lowerBound else { continue }
+            let raw = Results.destinationText(answer[range])
+            guard let url = URL(string:raw), destinations.contains(where: { $0.url == url }) else { continue }
+            var start = range.lowerBound
+            var end = answer.index(start,offsetBy:raw.count)
+            var label = raw
+            let preceding = answer[cursor..<start]
+            if preceding.hasSuffix("]("), answer[end...].hasPrefix(")"),
+               let bracket = preceding.lastIndex(of:"[") {
+                let words = String(answer[answer.index(after:bracket)..<answer.index(start,offsetBy:-2)])
+                if !words.isEmpty && !words.contains(where:\.isNewline) && !words.contains("://") {
+                    label = words
+                    start = bracket
+                    end = answer.index(after:end)
+                }
+            }
+            let prefix = String(answer[cursor..<start])
+            // Fold a bare source at the end of an answer into its last paragraph.
+            if prefix.last?.isNewline == true && label == raw {
+                result.append(AttributedString(String(prefix.reversed().drop(while: \.isWhitespace).reversed()) + " "))
+                if destinations.count == 1, let host = url.host(percentEncoded:true) { label = host }
+            } else {
+                result.append(AttributedString(prefix))
+            }
+            var source = AttributedString(label)
+            source.link = url
+            source.underlineStyle = .single
+            result.append(source)
+            cursor = end
+        }
+        result.append(AttributedString(String(answer[cursor...])))
+        return result
+    }
+
+}
+
+// These choices belong to the text being edited, not the tool currently on screen.
+struct DraftIntent {
+    var blockedReturn = false
+    var omitted = Set<String>()
+    var independent = false
 }
 
 final class Model: ObservableObject {
@@ -87,8 +143,11 @@ final class Model: ObservableObject {
     var canFollowUp: Bool { showingAnswer && !running && control == nil && session != nil }
     var draftText:String { tool == nil ? query : savedDraft }
     @Published private(set) var waitingForFiles = false
-    @Published private var blockedReturn = false
-    private var draftNeedsTab = false
+    @Published private(set) var intent = DraftIntent()
+    var toolIntent = DraftIntent()
+    var pausedIntent = DraftIntent()
+    private var sentIntent = DraftIntent()
+    var draftIntent: DraftIntent { tool == nil ? intent : toolIntent }
     private var expiredSession = false
     var expiredReply: Bool { expiredSession && replying && control == nil }
     private var invalidNote: Bool {
@@ -104,16 +163,15 @@ final class Model: ObservableObject {
     var requiresExplicitAsk:Bool {
         guard control == nil, finnFallback || replying || hasAttachment else { return false }
         let q = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        return !q.isEmpty && (expiredReply || blockedReturn || waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") || q.contains("://") || q.contains("@") ||
+        return !q.isEmpty && (expiredReply || intent.blockedReturn || waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") || q.contains("://") || q.contains("@") ||
             q.range(of:#"\.([A-Za-z0-9]{1,12})$"#,options:.regularExpression) != nil ||
             q.allSatisfy { $0.isNumber || " ()+-*/÷×.".contains($0) } ||
             invalidNote || LocalState.sensitive(q, allowDates:true))
     }
     var tabReader: (Bool,@escaping ([ToolItem])->Void)->Void = TabRecord.read
     var tabSnapshot = [ToolItem]()
-    private var omitted = Set<String>()
     func omit(_ note:Definition) {
-        omitted.insert(note.term)
+        intent.omitted.insert(note.term)
         definitions.removeAll { $0.term == note.term }
         resize()
     }
@@ -167,7 +225,7 @@ final class Model: ObservableObject {
     var notice: String {
         if selectionLost { return "That file is no longer available. Use ↑ or ↓ to choose another result." }
         if expiredReply { return "Session expired. Press Tab to start a new conversation." }
-        if blockedReturn && requiresExplicitAsk { return "Press Tab to send this to Finn" }
+        if intent.blockedReturn && requiresExplicitAsk { return "Press Tab to send this to Finn" }
         return warning
     }
     var keyWarning = ""
@@ -227,7 +285,7 @@ final class Model: ObservableObject {
     @Published var selection = 0
     @Published var question = ""
     @Published var status = ""
-    var answerOffset:CGFloat = 0
+    var answerOffset:CGFloat?
     @Published var answerID = UUID()
     @Published var answer = ""
     @Published var control: Control?
@@ -257,6 +315,7 @@ final class Model: ObservableObject {
     var running: Bool { turn != nil }
     var showingAnswer: Bool { !question.isEmpty && (query.isEmpty || replying) && target == nil && attachment == nil && tool == nil }
     var inConversation: Bool { showingAnswer && shelf == nil && !actions && preview == nil }
+    var composingDuringReply: Bool { running && replying && !query.isEmpty && inConversation }
     var awaitingAnswer: Bool { inConversation && running && answer.isEmpty && card == nil }
     var currentExchange: ConversationTurn {
         ConversationTurn(id:answerID,question:question,answer:answer,displayText:readingText,card:card,checked:checked,links:links,height:0)
@@ -278,8 +337,12 @@ final class Model: ObservableObject {
 
     private var exchangeHeight: CGFloat {
         var result = bubbleHeight(question)
-        if !answer.isEmpty { result += 10 + bubbleHeight(readingText) }
-        if !links.isEmpty { result += CGFloat(links.count) * 40 }
+        if !answer.isEmpty {
+            let turn = currentExchange
+            let body = turn.webLinks.isEmpty ? turn.displayText : String(turn.richAnswer.characters)
+            result += 10 + bubbleHeight(body)
+        }
+        if !links.isEmpty { result += CGFloat(currentExchange.remainingLinks.count) * 40 }
         if let card { result += card.kind == .checklist ? 84 + CGFloat(card.rows.count) * 32 : 395 }
         if control?.choices.isEmpty == false { result += 28 }
         if !running && !status.isEmpty && status != "Finn" { result += 24 }
@@ -313,6 +376,10 @@ final class Model: ObservableObject {
         if preview != nil { return 440 }
         if actions { return 322 }
         if let tool {
+            if tool.key == "messages" {
+                guard let exchange = tool.exchange else { return 174 }
+                return min(440, 171 + bubbleHeight(exchange.question) + bubbleHeight(exchange.answer))
+            }
             if tool.key == "weather" { return 172 }
             if tool.card != nil { return 450 }
             let row = tool.key == "tray" || tool.key == "screenshots" ? 73 : rowHeight+1
@@ -322,7 +389,7 @@ final class Model: ObservableObject {
         }
         if hasAttachment { return 68 }
         if showingAnswer {
-            let base: CGFloat = awaitingAnswer ? 66 : 78
+            let base: CGFloat = composingDuringReply ? (awaitingAnswer ? 120 : 78) : (awaitingAnswer ? 66 : (running ? 36 : 78))
             func reactionHeight(_ id: UUID) -> CGFloat {
                 guard let pair = receipts[id] else { return 0 }
                 return CGFloat([pair.outgoing,pair.incoming].filter { $0.user != nil || $0.agent != nil }.count) * 10
@@ -408,30 +475,31 @@ final class Model: ObservableObject {
 
     func editField(_ text: String) {
         if control == nil && text.isEmpty { replying = false }
-        else if canFollowUp { replying = true }
+        else if canFollowUp || (running && inConversation && pendingReply == nil) { replying = true }
         if shelf != nil {
             // Editing a draft must not close the picker or submit without its marked items.
             generation += 1
             query = text
             definitions = []
-            blockedReturn = false
+            intent.blockedReturn = false
             return
         }
         search(text)
     }
 
     func restoreDraft(_ text: String) {
-        let guarded = draftNeedsTab
-        draftNeedsTab = false
-        search(text)
-        if guarded { blockedReturn = true; resize() }
+        search(text, restoring: pausedIntent)
+        pausedIntent = DraftIntent()
     }
 
-    func search(_ text: String) {
+    func search(_ text: String, restoring state: DraftIntent? = nil) {
         if introducing && (!text.isEmpty || tool != nil || hasAttachment) { introducing = false }
         shelf = nil
         if tool == nil { parentTool = nil }
-        if text != query { blockedReturn = false }
+        if text.isEmpty { intent = DraftIntent() }
+        else if let state { intent = state }
+        else if text != query { intent.blockedReturn = false }
+        if running && !replying && tool == nil && !text.isEmpty { intent.independent = true }
         if text != query && warning != settingsWarning { warning = settingsWarning }
         if !marked.isEmpty { marked.removeAll() }
         navigated = false
@@ -440,9 +508,8 @@ final class Model: ObservableObject {
         waitingForFiles = false
         files.cancel()
         query = text
-        if text.isEmpty { omitted.removeAll() }
         if !findMode { tabSnapshot.removeAll() }
-        definitions = tool == nil && target == nil && attachment == nil && control == nil && !text.isEmpty && Definition.parse(text) == nil && !preferences.terms.isEmpty ? Array(Definition.matches(text,terms:preferences.terms).filter { !omitted.contains($0.term) }.prefix(3)) : []
+        definitions = tool == nil && target == nil && attachment == nil && control == nil && !text.isEmpty && Definition.parse(text) == nil && !preferences.terms.isEmpty ? Array(Definition.matches(text,terms:preferences.terms).filter { !intent.omitted.contains($0.term) }.prefix(3)) : []
         actions = false
         preview = nil
         if tool != nil { toolIndex = 0; if findMode { updateFind(text) }; resize(); return }
@@ -723,10 +790,17 @@ final class Model: ObservableObject {
         copy(answer + (card.map { "\n" + $0.plain } ?? ""), to: board)
     }
 
+    private static let discardPreview = "Press Escape again to discard your follow-up and close the preview."
+
     func back() {
         if shelf != nil { closeShelf(); return }
         if query.isEmpty && !rows.isEmpty && !showingAnswer && tool == nil && !actions && preview == nil && !hasAttachment {
             search("")
+            return
+        }
+        if tool?.key == "messages", !query.isEmpty, warning != Self.discardPreview {
+            warning = Self.discardPreview
+            resize()
             return
         }
         if preview != nil { preview = nil }
@@ -735,7 +809,7 @@ final class Model: ObservableObject {
         else if attachment != nil { attachment?.remove(); attachment = nil; search(query) }
         else if target != nil { target = nil; search(query) }
         else {
-            if !replying && !running && finnFallback && LocalState.eligible(query,types:[]) && !query.contains("@") {
+            if !replying && (!running || intent.independent) && finnFallback && LocalState.eligible(query,types:[]) && !query.contains("@") {
                 searchDraft = query
             }
             dismiss()
@@ -747,10 +821,11 @@ final class Model: ObservableObject {
     func enter(reveal: Bool = false) {
         if let shelf { if !reveal { attachCaptures(shelf.selection) }; return }
         if selectionLost { return }
+        if tool?.key == "messages" { return }
         if !reveal && !actions && preview == nil {
             if handleLocalNote() { return }
             if tool == nil && requiresExplicitAsk {
-                blockedReturn = true
+                intent.blockedReturn = true
                 resize()
                 return
             }
@@ -792,7 +867,37 @@ final class Model: ObservableObject {
         return true
     }
 
+    private static let waitForReply = "Press Return once Finn finishes replying."
+    private var submittedExchange: MessagesExchange?
+
+    private func continueMessages() {
+        guard let exchange = tool?.exchange else {
+            warning = tool?.message.hasSuffix("…") == true ? "Wait for the preview, then press Tab." : "Press ⌘R to retry the preview."
+            resize()
+            return
+        }
+        guard control == nil, !running, question.isEmpty, session == nil,
+              !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
+        let text = query
+        guard !Definition.isNote(text.trimmingCharacters(in:.whitespacesAndNewlines)) else {
+            warning = "Use Search to save a local note."
+            resize()
+            return
+        }
+        tool = nil
+        savedDraft = ""
+        beginQuestion(text,continuing:false)
+        submittedExchange = exchange
+        let height = bubbleHeight(exchange.question) + bubbleHeight(exchange.answer) + 10
+        transcript = [ConversationTurn(id:UUID(),question:exchange.question,answer:exchange.answer,
+            displayText:exchange.answer,card:nil,checked:[],links:[],height:height)]
+        canSave = false
+        lastTool = nil
+        start(text:text + "\n\n" + exchange.context)
+    }
+
     func ask() {
+        if tool?.key == "messages" { continueMessages(); return }
         if shelf != nil || actions || preview != nil || handleLocalNote() { return }
         if let fileTarget, !fileTarget.current {
             attachmentError("The file changed or disappeared. Remove it and choose it again.")
@@ -823,14 +928,25 @@ final class Model: ObservableObject {
             return
         }
         guard tool == nil,!query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
-        if running {
-            guard pendingReply == nil, let desk,desk.active === self else { return }
+        if running && replying {
+            warning = Self.waitForReply
+            resize()
+            return
+        }
+        if running || (intent.independent && desk != nil) {
+            guard pendingReply == nil, let desk, desk.active === self else { return }
             let draft = query
-            let visible = definitions
+            var state = intent
+            state.independent = false
+            let file = fileTarget
+            let context = attachment
+            fileTarget = nil
+            attachment = nil
             search("")
             desk.newTask()
-            desk.active.search(draft)
-            desk.active.definitions = visible
+            desk.active.fileTarget = file
+            desk.active.attachment = context
+            desk.active.search(draft, restoring: state)
             desk.active.ask()
             return
         }
@@ -854,7 +970,8 @@ final class Model: ObservableObject {
         let path = target?.path
         submittedFile = fileTarget
         target = nil
-        beginQuestion(text, continuing:true)
+        sentIntent = intent
+        beginQuestion(text, continuing: !intent.independent)
         inFlight = attachment
         attachment = nil
         canSave = path == nil && inFlight == nil && !replying && !Preferences.isCustomization(text)
@@ -887,6 +1004,7 @@ final class Model: ObservableObject {
             answer += streamBuffer.dropLast(tail)
         } else if streamingCard { answer += streamBuffer }
         clearStream()
+        if !answer.isEmpty && pendingReply == nil && session != nil { completed = true }
         if answer.isEmpty, let previous {
             if transcript.last?.id == previous.id { transcript.removeLast() }
             question = previous.question
@@ -903,6 +1021,7 @@ final class Model: ObservableObject {
     }
 
     private func releaseSubmission() {
+        submittedExchange = nil
         submittedFile = nil
         inFlight?.remove()
         inFlight = nil
@@ -912,6 +1031,17 @@ final class Model: ObservableObject {
         let draft = question
         let canRestore = answer.isEmpty && streamBuffer.isEmpty && query.isEmpty && tool == nil
             && pausedDraft.isEmpty && !hasAttachment
+        if canRestore, let exchange = submittedExchange {
+            submittedExchange = nil
+            clearStream()
+            question = ""
+            session = nil
+            transcript = []
+            tool = Tool(key:"messages",title:"Continue from Messages",exchange:exchange)
+            search(draft)
+            warning = reason
+            return
+        }
         interrupted(reason)
         guard canRestore else { releaseSubmission(); return }
         fileTarget = submittedFile
@@ -919,7 +1049,7 @@ final class Model: ObservableObject {
         attachment = inFlight
         inFlight = nil
         replying = true
-        search(draft)
+        search(draft, restoring: sentIntent)
         if hasAttachment || answer != reason { warning = reason }
     }
 
@@ -928,7 +1058,7 @@ final class Model: ObservableObject {
         pendingReply = pending
         replyDelivered = false
         clearStream()
-        answerOffset = 0
+        answerOffset = nil
         answerID = UUID()
         suggestSave = false
         checked.removeAll()
@@ -959,7 +1089,12 @@ final class Model: ObservableObject {
                 self.previous = nil
                 self.pendingReply = nil
                 self.clearStream()
-                let prior = self.pausedDraft.isEmpty ? self.draftText : self.pausedDraft
+                let hiddenDraft = self.followUpDraft.isEmpty ? self.searchDraft : self.followUpDraft
+                self.followUpDraft = ""
+                let suspended = self.pausedDraft.isEmpty ? hiddenDraft : self.pausedDraft
+                let prior = suspended.isEmpty ? self.draftText : suspended
+                let state = suspended.isEmpty ? self.draftIntent : self.pausedIntent
+                self.searchDraft = ""
                 self.pausedDraft = ""
                 self.savedDraft = ""
                 self.tool = nil
@@ -970,10 +1105,11 @@ final class Model: ObservableObject {
                 self.status = prompt.kind == "approval" ? "Approval required" : "Reply to Finn"
                 self.answer = prompt.message
                 self.search("")
-                if !prior.isEmpty { self.desk?.preserveDraft(prior,from:self) }
+                if !prior.isEmpty { self.desk?.preserveDraft(prior, intent:state, from:self) }
                 if self.closed != nil { self.scheduleExpiry(from: Date()) }
             case let .result(message, value, code):
                 if code == 0 || code == 3 || pending != nil || detached != nil { self.clearStream() }
+                if self.warning == Self.waitForReply { self.warning = self.settingsWarning }
                 self.session = value ?? self.session
                 self.turn = nil
                 self.cancel = nil
@@ -1076,6 +1212,7 @@ final class Model: ObservableObject {
 
     private func expireIfNeeded(_ now: Date) {
         guard let closed, now.timeIntervalSince(closed) >= 180, !running else { return }
+        if tool?.key == "messages" { tool = nil; search("") }
         if hasAttachment && pausedDraft.isEmpty {
             removeContext()
             target = nil
@@ -1104,21 +1241,25 @@ final class Model: ObservableObject {
 
     func hide(at now: Date = Date(), switching:Bool = false) {
         if introducing { introducing = false }
+        if !switching && tool?.key == "messages" && LocalState.eligible(query,types:[]) {
+            scheduleExpiry(from:now)
+            return
+        }
         if !switching && hasAttachment && LocalState.eligible(draftText,types:[]) {
             shelf = nil
             scheduleExpiry(from: now)
             return
         }
         if !switching {
-            followUpDraft = replying && !hasAttachment && control == nil && !running && LocalState.eligible(draftText,types:[]) ? draftText : ""
+            followUpDraft = replying && !hasAttachment && control == nil && LocalState.eligible(draftText,types:[]) ? draftText : ""
             attachment?.remove()
             attachment = nil
             target = nil
         }
+        pausedIntent = draftIntent
         tool = nil
         parentTool = nil
         savedDraft = ""
-        draftNeedsTab = blockedReturn && (!searchDraft.isEmpty || !followUpDraft.isEmpty || !pausedDraft.isEmpty)
         replying = control != nil || (switching && replying && !pausedDraft.isEmpty)
         scheduleExpiry(from: now)
         search("")
@@ -1136,16 +1277,16 @@ final class Model: ObservableObject {
         }
         expiry?.cancel()
         closed = nil
-        unread = false
+        if searchDraft.isEmpty && !pausedIntent.independent { unread = false }
         if !followUpDraft.isEmpty {
             let text = followUpDraft
             followUpDraft = ""
-            if control == nil && !running {
+            if control == nil {
                 replying = true
                 restoreDraft(text)
             }
         }
-        if !searchDraft.isEmpty && control == nil && !running {
+        if !searchDraft.isEmpty && control == nil && (!running || pausedIntent.independent) {
             let text = searchDraft
             searchDraft = ""
             restoreDraft(text)

@@ -46,7 +46,7 @@ struct SearchInput: NSViewRepresentable {
         return field
     }
     func updateNSView(_ field: QueryField, context: Context) {
-        let size: CGFloat = model.awaitingAnswer ? 13 : CGFloat(model.preferences.textSize) + (model.inConversation ? 0 : 11)
+        let size: CGFloat = model.awaitingAnswer ? 13 : CGFloat(model.preferences.textSize) + (model.inConversation || model.tool?.exchange != nil ? 0 : 11)
         if field.font?.pointSize != size { field.font = NSFont.systemFont(ofSize:size) }
         if field.placeholderString != placeholder {
             field.placeholderString = placeholder

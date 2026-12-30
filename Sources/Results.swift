@@ -21,18 +21,22 @@ enum Results {
     // Keep only explicit HTTP(S) destinations and local paths. Never fetch previews.
     static let pattern = try! NSRegularExpression(pattern:
         #"https?://[^\s<>\x22\x60]+|[\x60\x22](?:~/|/)[^\x60\x22\n]+[\x60\x22]|\]\((?:~/|/)[^)]+\)|(?<![\w:/])(?:~/|/(?!/))[^\s<>\x22\x60]+"#)
+    static func destinationText(_ token: Substring) -> String {
+        if token.hasPrefix("](") { return String(token.dropFirst(2).dropLast()) }
+        if token.hasPrefix("`") || token.hasPrefix("\"") { return String(token.dropFirst().dropLast()) }
+        var raw = token
+        while let last = raw.last, ".,;!?]>".contains(last) { raw.removeLast() }
+        var balance = raw.reduce(0) { $0 + ($1 == ")" ? 1 : $1 == "(" ? -1 : 0) }
+        while balance > 0 && raw.last == ")" { raw.removeLast(); balance -= 1 }
+        return String(raw)
+    }
+
     static func rows(_ text: String) -> [Hit] {
         var result = [Hit]()
         var seen = Set<URL>()
         for match in pattern.matches(in: text, range: NSRange(text.startIndex...,in:text)) {
             guard let range = Range(match.range,in:text) else { continue }
-            var raw = String(text[range])
-            if raw.hasPrefix("](") { raw = String(raw.dropFirst(2).dropLast()) }
-            else if raw.hasPrefix("`") || raw.hasPrefix("\"") { raw = String(raw.dropFirst().dropLast()) }
-            else {
-                while let last = raw.last, ".,;!?]>".contains(last) { raw.removeLast() }
-                while raw.last == ")", raw.filter({$0 == ")"}).count > raw.filter({$0 == "("}).count { raw.removeLast() }
-            }
+            let raw = destinationText(text[range])
             let url: URL
             if raw.hasPrefix("/") || raw.hasPrefix("~/") {
                 let path = (raw as NSString).expandingTildeInPath

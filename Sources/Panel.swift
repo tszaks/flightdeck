@@ -91,7 +91,8 @@ struct LauncherView: View {
 
     @State private var dragActive = false
     var placeholder: String {
-        if model.inConversation && model.running { return "New search" }
+        if model.inConversation && model.running { return "" }
+        if model.tool?.key == "messages" { return "Follow up in Flightdeck" }
         if model.findMode { return "Search everywhere" }
         if model.tool?.key == "weather" { return "City" }
         if let tool = model.tool {
@@ -106,31 +107,46 @@ struct LauncherView: View {
     }
 
     var body: some View {
-        let chat = model.inConversation
-        let waiting = model.awaitingAnswer
+        let chat = model.inConversation || model.tool?.exchange != nil
+        let waiting = model.awaitingAnswer && !model.composingDuringReply
+        let busy = chat && model.running && !model.composingDuringReply
         VStack(spacing: 0) {
-            if chat { Conversation(model: model) }
+            if let tool = model.tool, let exchange = tool.exchange {
+                MessagesPreview(exchange:exchange,id:tool.id,model:model)
+            } else if chat { Conversation(model: model) }
             HStack(spacing: chat ? 8 : 18) {
                 if waiting {
                     FinnAvatar(image:model.local.chatAvatar)
-                    WorkingLabel(text: model.status, active: !model.hidden)
+                    TypingBubble(active: !model.hidden).help(model.status)
                         .padding(.leading, 3)
                     Spacer(minLength: 12)
                 }
-                if !chat || model.running {
-                    Image(systemName: "magnifyingglass").font(.system(size: chat ? 14 : 25))
-                        .frame(width: chat ? 18 : 28).accessibilityHidden(true).foregroundStyle(.secondary)
+                if !chat {
+                    Image(systemName: "magnifyingglass").font(.system(size: 25))
+                        .frame(width: 28).accessibilityHidden(true).foregroundStyle(.secondary)
                 } else if model.canAttach {
                     ShelfButton(model:model, compact:true)
                 }
                 SearchInput(model:model,placeholder:placeholder)
-                    .frame(maxWidth: waiting ? 86 : .infinity)
-                if model.showsSendHint {
+                    .frame(maxWidth: busy ? 1 : .infinity)
+                    .opacity(busy ? 0 : 1)
+                    .accessibilityHidden(busy)
+                if model.tool?.exchange != nil {
+                    Button { model.ask() } label: {
+                        Image(systemName: "arrow.up.circle.fill").font(.system(size:23))
+                            .foregroundStyle(Color.white, Color.blue).symbolRenderingMode(.palette)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                    .help("Send the preview and your question to Finn (Tab)")
+                    .accessibilityLabel("Send the preview and your question to Finn")
+                } else if model.showsSendHint && !model.composingDuringReply {
                     Button { model.ask() } label: {
                         HStack(spacing:5) {
                             if chat && !model.requiresExplicitAsk {
                                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 23))
-                                    .foregroundStyle(model.preferences.color)
+                                    .foregroundStyle(Color.white, Color.blue)
+                                    .symbolRenderingMode(.palette)
                             } else {
                                 if model.waitingForFiles { DelayedSpinner() }
                                 if let photo = model.local.chatAvatar { FinnAvatar(image:photo,size:23) }
@@ -140,14 +156,7 @@ struct LauncherView: View {
                         }.font(.system(size:13,weight:.medium)).foregroundStyle(.secondary).fixedSize()
                     }.buttonStyle(.plain).accessibilityLabel("Ask Finn").help(model.requiresExplicitAsk ? "Tab to ask Finn" : "Return to ask Finn")
                 }
-                if model.running {
-                    Button(action:model.stop) {
-                        Label("Stop",systemImage:"stop.circle").font(.callout.weight(.medium))
-                    }.buttonStyle(.plain).fixedSize()
-                } else if chat && model.query.isEmpty && model.suggestSave && !model.replying {
-                    Button("Save shortcut") { model.search("save this as "); focusInput() }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                } else if let hit = model.selected, hit.url?.isFileURL == true {
+                if let hit = model.selected, hit.url?.isFileURL == true {
                     Button("Actions  ⌘K") { model.toggleActions() }.buttonStyle(.plain).foregroundStyle(.secondary).fixedSize()
                 }
                 if model.canAttach && !chat {
@@ -156,9 +165,9 @@ struct LauncherView: View {
             }
             .padding(.leading,chat && !waiting ? (model.canAttach ? 6 : 14) : 22)
             .padding(.trailing,chat ? 14 : 22)
-            .frame(height: waiting ? 34 : (chat ? 44 : 68))
+            .frame(height: busy ? (waiting ? 34 : 0) : (chat ? 44 : 68))
             .background {
-                if chat && !waiting { RoundedRectangle(cornerRadius: 16,style:.continuous).fill(.primary.opacity(0.065)) }
+                if chat && !busy { RoundedRectangle(cornerRadius: 16,style:.continuous).fill(.primary.opacity(0.065)) }
             }
             .padding(.horizontal,chat && !waiting ? 12 : 0).padding(.bottom,chat ? 12 : 0)
             .fixedSize(horizontal:false,vertical:true).layoutPriority(3)
@@ -202,7 +211,7 @@ struct LauncherView: View {
                             .launcherSelection(i == model.actionIndex, tint: model.preferences.selectionTint)
                     }
                 }.padding(.horizontal,10)
-            } else if let tool = model.tool {
+            } else if let tool = model.tool, tool.exchange == nil {
                 ToolView(model:model,tool:tool)
             } else if model.hasAttachment {
                 EmptyView()
@@ -544,6 +553,11 @@ final class LauncherPanel: NSPanel {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.contains(.command) {
             if event.isARepeat && ["n","j","o","b","k","f","r","s"].contains(event.charactersIgnoringModifiers?.lowercased() ?? "") { return true }
+            if model.tool?.key == "messages" {
+                let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                if key == "n" { model.back(); return true }
+                if ["s","f","b","j","o"].contains(key) || (key == "v" && event.modifierFlags.contains(.shift)) { return true }
+            }
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c" where model.shelf != nil && !model.shelf!.selection.isEmpty: model.copyTray(); return true
             case "c" where model.tool?.key == "tray" && !event.modifierFlags.contains(.option): model.copyTray(); return true
@@ -561,6 +575,7 @@ final class LauncherPanel: NSPanel {
             case "v" where !event.modifierFlags.contains(.shift):
                 if model.handlePaste(.general) { return true }
             case "b": model.openTool("tasks"); return true
+            case "r" where model.tool?.key == "messages": model.previewMessages(); return true
             case "r" where model.shelf != nil: model.reloadShelf(); return true
             case "r" where model.findMode: model.beginFind(model.query); return true
             case "r" where model.tool != nil: model.openTool(model.tool!.key); return true

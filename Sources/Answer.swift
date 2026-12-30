@@ -184,41 +184,51 @@ struct CardView: View {
     }
 }
 
-// The working label is the only animated object in the conversation.
-struct WorkingLabel: View {
-    let text: String
+// A single quiet pulse moves across the three dots. There is no timer when
+// the panel is hidden or Reduce Motion is enabled.
+struct TypingBubble: View {
     let active: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var started: Date?
+    @Environment(\.colorScheme) private var scheme
+    @State private var start = Date()
+
+    static func intensity(_ index: Int, elapsed: TimeInterval) -> Double {
+        let t = elapsed.truncatingRemainder(dividingBy: 1.35) - Double(index) * 0.17
+        guard (0...0.72).contains(t) else { return 0 }
+        return (1 - cos(t * 2 * .pi / 0.72)) / 2
+    }
+
+    private func dots(_ elapsed: TimeInterval?) -> some View {
+        HStack(spacing: 4) {
+            ForEach(0..<3, id: \.self) { index in
+                let phase = elapsed.map { Self.intensity(index, elapsed: $0) } ?? 0.25
+                Circle().fill(.primary.opacity(0.31 + 0.48 * phase))
+                    .frame(width: 6, height: 6)
+                    .scaleEffect(1 + phase * 0.13)
+                    .offset(y: -phase * 1.3)
+            }
+        }
+    }
 
     var body: some View {
-        Text(text)
-            .font(.callout.weight(.medium))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .overlay {
-                if let started, active, !reduceMotion, contrast != .increased {
-                    TimelineView(.animation(minimumInterval: 1 / 24)) { context in
-                        let elapsed = context.date.timeIntervalSince(started)
-                        let phase = elapsed.truncatingRemainder(dividingBy: 2.4) / 1.8
-                        GeometryReader { area in
-                            LinearGradient(
-                                colors: [.clear, .primary, .clear], startPoint: .leading, endPoint: .trailing
-                            )
-                            .frame(width: area.size.width * 0.7)
-                            .offset(x: area.size.width * (phase * 1.7 - 0.7))
-                        }
-                    }
-                    .mask(Text(text).font(.callout.weight(.medium)).lineLimit(1))
-                    .accessibilityHidden(true)
+        let fill = Color.primary.opacity(scheme == .dark ? 0.14 : 0.10)
+        Group {
+            if active && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
+                    dots(tick.date.timeIntervalSince(start))
                 }
+            } else {
+                dots(nil)
             }
-            .task {
-                try? await Task.sleep(for: .milliseconds(800))
-                if !Task.isCancelled { started = Date() }
-            }
-            .help(text)
+        }
+        .frame(width: 48, height: 28)
+        .background(fill, in: Capsule())
+        .overlay(alignment: .bottomLeading) {
+            Circle().fill(fill).frame(width: 7, height: 7).offset(x: -1, y: 3)
+            Circle().fill(fill).frame(width: 4, height: 4).offset(x: -6, y: 8)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Finn is typing")
     }
 }
 
@@ -328,7 +338,20 @@ private struct BubbleText: View {
         .help("Copy message")
     }
     private var message: some View {
-        Text(verbatim: text)
+        Text(outgoing ? AttributedString(text) : turn.richAnswer)
+            .tint(Color(nsColor: .linkColor))
+            .environment(
+                \.openURL,
+                OpenURLAction { url in
+                    guard !outgoing, let hit = turn.links.first(where: { $0.kind == .link && $0.url == url })
+                    else { return .discarded }
+                    model.choose(hit)
+                    return .handled
+                }
+            )
+            .help(
+                !outgoing && !turn.webLinks.isEmpty ? turn.webLinks.map(\.name).joined(separator: "\n") : ""
+            )
             .textSelection(.enabled)
             .font(.system(size: fontSize))
             .lineSpacing(2)
@@ -357,12 +380,18 @@ private struct BubbleText: View {
             .simultaneousGesture(TapGesture(count: 2).onEnded { if canReact { choosing = true } })
             .contextMenu {
                 Button("Copy", action: copy)
+                if !outgoing, turn.webLinks.count == 1, let url = turn.webLinks.first?.url {
+                    Button("Copy link") { model.copy(url.absoluteString) }
+                }
                 if canReact {
                     Menu("Tapback") {
                         ForEach(Model.tapbacks, id: \.self) { glyph in
                             Button(receipt?.user == glyph ? "Remove " + glyph : glyph) { react(glyph) }
                         }
                     }
+                }
+                if outgoing && model.suggestSave && turn.id == model.answerID && model.query.isEmpty {
+                    Button("Save shortcut") { model.search("save this as ") }
                 }
                 if model.desk != nil { Button("New search") { model.desk?.newTask() } }
             }
@@ -417,6 +446,8 @@ struct Conversation: View {
 
     private func goToEnd() {
         following = true
+        model.scrollToTurn = nil
+        model.answerOffset = nil
         position.scrollTo(edge: .bottom)
     }
 
@@ -437,9 +468,9 @@ struct Conversation: View {
             if let id = model.scrollToTurn {
                 following = false
                 position.scrollTo(id: id, anchor: .top)
-            } else if model.answerOffset > 0 {
+            } else if let offset = model.answerOffset {
                 following = false
-                position.scrollTo(y: model.answerOffset)
+                position.scrollTo(y: offset)
             }
         }
         .onChange(of: model.scrollToTurn) { _, id in
@@ -472,7 +503,7 @@ struct Conversation: View {
             if following && !userScrolling && (geo.content != old.content || geo.height != old.height) {
                 position.scrollTo(edge: .bottom)
             }
-            model.answerOffset = following ? 0 : max(0, geo.top)
+            model.answerOffset = following ? nil : max(0, geo.top)
         }
         .mask {
             VStack(spacing: 0) {
@@ -501,18 +532,18 @@ struct Conversation: View {
         VStack(alignment: .leading, spacing: 10) {
             BubbleText(turn: turn, outgoing: true, model: model)
             if !turn.answer.isEmpty || turn.card != nil || !turn.links.isEmpty
-                || (current && !model.awaitingAnswer)
+                || (current && (!model.awaitingAnswer || model.composingDuringReply))
             {
                 HStack(alignment: .bottom, spacing: 10) {
                     FinnAvatar(image: model.local.chatAvatar)
                     VStack(alignment: .leading, spacing: 6) {
-                        if current && model.running && model.status != "Writing…" {
-                            WorkingLabel(text: model.status, active: !model.hidden)
+                        if current && model.running && (model.awaitingAnswer || model.status != "Writing…") {
+                            TypingBubble(active: !model.hidden).help(model.status)
                         } else if current && !model.running && model.status != "Finn" && !model.status.isEmpty
                         {
                             Text(model.status).font(.callout.weight(.medium)).foregroundStyle(.secondary)
                         }
-                        if !turn.displayText.isEmpty {
+                        if !turn.displayText.isEmpty || !turn.webLinks.isEmpty {
                             BubbleText(turn: turn, outgoing: false, model: model)
                         }
                         if current, let control = model.control, !control.choices.isEmpty {
@@ -539,7 +570,7 @@ struct Conversation: View {
                                 Text(verbatim: card.plain).font(.callout).textSelection(.enabled)
                             }
                         }
-                        ForEach(Array(turn.links.enumerated()), id: \.offset) { i, hit in
+                        ForEach(turn.remainingLinks, id: \.offset) { i, hit in
                             let selected = current && !model.replying && model.linkIndex == i
                             Button {
                                 model.choose(hit)
@@ -559,5 +590,42 @@ struct Conversation: View {
                 }
             }
         }
+    }
+}
+// Only constructed after an explicit Activity selection. This is a preview,
+// not an attached messaging session, and never exposes a reply destination.
+struct MessagesPreview: View {
+    let exchange: MessagesExchange
+    let id: UUID
+    @ObservedObject var model: Model
+
+    var body: some View {
+        let turn = ConversationTurn(
+            id: id, question: exchange.question, answer: exchange.answer,
+            displayText: exchange.answer, card: nil, checked: [], links: [], height: 0)
+        VStack(spacing: 10) {
+            HStack(spacing: 5) {
+                Image(systemName: "message")
+                Text("From Messages")
+                Text("·")
+                Text(
+                    Date(timeIntervalSince1970: exchange.timestamp).formatted(
+                        .relative(presentation: .numeric)))
+                Spacer()
+                Text("Esc to close")
+            }.font(.callout).foregroundStyle(.secondary)
+            ReadingPane {
+                VStack(spacing: 10) {
+                    BubbleText(turn: turn, outgoing: true, model: model)
+                    HStack(alignment: .bottom, spacing: 10) {
+                        FinnAvatar(image: model.local.chatAvatar)
+                        BubbleText(turn: turn, outgoing: false, model: model)
+                    }
+                }.padding(.horizontal, 6).padding(.vertical, 4)
+            }
+            Text("Tab shares these two messages with Finn in a new Flightdeck chat.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 10)
     }
 }

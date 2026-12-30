@@ -96,9 +96,10 @@ final class Desk {
         models.insert(model, at: 0)
         return model
     }
-    func preserveDraft(_ text:String,from source:Model) {
+    func preserveDraft(_ text:String, intent:DraftIntent, from source:Model) {
         let draft = blankTask()
         draft.pausedDraft = text
+        draft.pausedIntent = intent
         if active === source { select(draft) }
 
     }
@@ -164,6 +165,28 @@ struct Attachment {
 }
 
 extension Model {
+    func previewMessages() {
+        guard let desk, let read = local.messagesReader else { return }
+        if tool?.key == "tasks" { desk.newTask() }
+        else if tool?.key != "messages" || tool?.exchange != nil { return }
+        let owner = desk.active
+        owner.warning = owner.settingsWarning
+        let preview = Tool(key:"messages",title:"Continue from Messages",message:"Checking Finn’s local history…")
+        owner.tool = preview
+        owner.toolIndex = 0
+        owner.resize()
+        read { [weak owner] value in
+            guard let owner, owner.tool?.id == preview.id else { return }
+            guard let value else {
+                owner.tool?.message = "No complete exchange available. Check Finn’s home chat and press ⌘R to retry."
+                return
+            }
+            owner.tool?.exchange = value
+            owner.tool?.message = ""
+            owner.resize()
+        }
+    }
+
     func showTasks() {
         guard let desk else { return }
         var items = [ToolItem(title: "New search", detail: "⌘N", symbol: "plus") { $0.desk?.newTask() }]
@@ -177,6 +200,11 @@ extension Model {
                 ) { [weak model] owner in
                     if let model { owner.desk?.select(model) }
                 })
+        }
+        if local.messagesReader != nil {
+            items.append(ToolItem(title:"Continue from Messages", detail:"Preview last exchange",symbol:"message") {
+                $0.previewMessages()
+            })
         }
         if desk.models.count > 1 {
             items.append(

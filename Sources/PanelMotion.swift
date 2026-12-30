@@ -37,8 +37,8 @@ struct PanelMotion {
     }
 }
 
-// A stable layout for SwiftUI. The viewport reveals it from the top while
-// the glass moves, so rows and scroll positions don't reflow on every frame.
+// Lay out once at the target size. Reveal search from the top, but keep
+// the composer against the lower edge when the conversation expands.
 final class PanelViewport: NSView {
     override var isFlipped: Bool { true }
     let child: NSView
@@ -56,7 +56,10 @@ final class PanelViewport: NSView {
 
     override func layout() {
         super.layout()
-        let frame = NSRect(x: 0, y: 0, width: bounds.width, height: destination ?? bounds.height)
+        let height = destination ?? bounds.height
+        let thread = (window as? LauncherPanel)?.model.inConversation == true
+        let origin = thread ? min(0, bounds.height - height) : 0
+        let frame = NSRect(x: 0, y: origin, width: bounds.width, height: height)
         if child.frame != frame { child.frame = frame }
     }
 }

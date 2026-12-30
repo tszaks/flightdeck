@@ -75,6 +75,15 @@ extension Tests {
                 count += 1
             }
         }
+        model.question = "Thread"
+        model.answer = "Reply"
+        model.status = "Finn"
+        panel.contentView?.layoutSubtreeIfNeeded()
+        for height in stride(from: CGFloat(68), through: 420, by: 8) {
+            surface.present(height: height, destination: 420)
+            let viewport = surface.viewport
+            check(abs(viewport.child.frame.maxY - viewport.bounds.maxY) <= 0.5, "keep composer on the glass during expansion")
+        }
         let travel = positions.max()! - positions.min()!
         check(travel <= 0.5 && !panel.isVisible, "field drift \(travel) points")
         report.append(

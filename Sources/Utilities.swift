@@ -62,7 +62,8 @@ extension Model {
         let draft = savedDraft
         savedDraft = ""
         tool = nil
-        search(draft)
+        search(draft, restoring: toolIntent)
+        toolIntent = DraftIntent()
     }
     func openTool(_ key: String) {
         guard let command = Command.find(key) else { return }
@@ -72,7 +73,8 @@ extension Model {
             return
         }
         if tool == nil && key != "attach" {
-            savedDraft = Command.find(query)?.key == key ? "" : query
+            toolIntent = intent
+            savedDraft = control != nil || Command.find(query)?.key == key ? "" : query
         }
         if key != "tasks" && key != "clipboard" && key != "attach" {
             attachment?.remove()

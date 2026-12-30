@@ -149,6 +149,7 @@ struct ToolItem: Identifiable {
 struct Tool {
     let key: String
     var title: String
+    var exchange: MessagesExchange?
     var message = ""
     var items = [ToolItem]()
     var card: Card?
@@ -156,6 +157,7 @@ struct Tool {
 }
 
 final class LocalState {
+    var messagesReader: ((@escaping (MessagesExchange?) -> Void) -> Void)?
     var chatAvatar: NSImage?
     var screenshotFolder = TrayBridge.screenshotFolder
     var trayReader: () -> Data? = { nil }
