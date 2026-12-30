@@ -486,9 +486,19 @@ def apple_send(chat, text=None, photos=()):
 
 def message_exchange(db, request, link, home, send, attempts=180):
     import tempfile
-    with tempfile.TemporaryDirectory(prefix="Flightdeck-") as temporary:
+    assets = request.get("images", [])
+    if not assets:
+        return exchange_selected(db, request, link, home, send, attempts, [])
+    # Messages can accept an alias to /tmp yet fail its subsequent transfer.
+    # Keep a private snapshot in Pictures until the native echo arrives.
+    try:
+        staging = tempfile.TemporaryDirectory(dir=Path.home() / "Pictures", prefix=".Flightdeck-")
+    except OSError:
+        emit(type="result", exit_code=1, text="Can’t prepare the photo in Pictures. Nothing sent.")
+        return
+    with staging as temporary:
         try:
-            photos = prepare_photos(request.get("images", []), Path(temporary))
+            photos = prepare_photos(assets, Path(temporary))
         except (ValueError, OSError, TypeError, KeyError):
             emit(type="result", exit_code=1, text="Select an unchanged image under 50 MB. Nothing sent.")
             return
@@ -515,6 +525,8 @@ def exchange_selected(db, request, link, home, send, attempts, photos):
     if outcome == "accepted":
         emit(type="delivered")
         matched = False
+        echoes = 0
+        caption_seen = False
         try:
             for attempt in range(attempts):
                 if attempt:
@@ -530,8 +542,20 @@ def exchange_selected(db, request, link, home, send, attempts, photos):
                         matched = False
                         if isinstance(body, str) and str(native_id).startswith("spc-"):
                             caption, attached = display_input(body, native_id, meta)
-                            matched = (caption.strip() == text.strip() if text.strip() else
-                                       bool(photos and attached and caption.strip() in ("", "(attachment)")))
+                            if not photos:
+                                matched = caption.strip() == text.strip()
+                                continue
+                            if attached:
+                                echoes += len(attached)
+                            if text.strip() and caption.strip() == text.strip():
+                                caption_seen = True
+                            elif not attached:
+                                echoes = 0
+                                caption_seen = False
+                            matched = echoes >= len(photos) and (caption_seen or not text.strip())
+                    elif photos and caption_seen and echoes < len(photos) and finish in (None,"stop","end_turn"):
+                        emit(type="result", exit_code=4, text="Finn received the caption. Photo delivery unconfirmed. Check Messages.")
+                        return
                     elif matched and finish in (None,"stop","end_turn") and body and body.strip() != "[SILENT]":
                         emit(type="result", exit_code=0, session_id=sid, text=body)
                         return

@@ -398,7 +398,11 @@ class MessagesDelivery(unittest.TestCase):
     def run_send(self, send):
         from controls import message_exchange
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        from pathlib import Path
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory(dir=".build") as root, patch.object(Path,"home",return_value=Path(root).resolve()), contextlib.redirect_stdout(out):
+            (Path.home()/"Pictures").mkdir()
             message_exchange(self.db,self.req,self.link,"+10000000001",send,attempts=1)
         return [json.loads(s) for s in out.getvalue().splitlines()]
 
@@ -506,7 +510,10 @@ class PhotoTests(unittest.TestCase):
         self.req.update(text="",images=[image])
         def accept(chat, caption, photos):
             self.sent.append((chat, caption, photos))
-            self.assertEqual(Path(photos[0]).read_bytes(),photo.read_bytes())
+            staged = Path(photos[0])
+            self.assertEqual(staged.parent.parent, Path.home() / "Pictures")
+            self.assertEqual(staged.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(staged.read_bytes(),photo.read_bytes())
             self.assertNotEqual(Path(photos[0]),photo)
             self.db.execute("INSERT INTO messages VALUES (1,'dm','user',?,NULL,NULL,1,NULL,NULL,'spc-1')",
                             ("(attachment)\n\n[Image attached at: /missing.png]\n[screenshot]",))
@@ -552,3 +559,14 @@ class PhotoTests(unittest.TestCase):
         recent['spc-2'] = "unrelated"
         untouched = thread_history(self.db,'dm',self.link["home"],recent)['turns']
         self.assertEqual(untouched[0]['question'],"one\ntwo")
+
+    def test_caption_alone_does_not_confirm_photo_delivery(self):
+        from controls import exchange_selected
+        def accept(chat, text, files):
+            self.db.execute("INSERT INTO messages VALUES (1,'dm','user',?,NULL,NULL,1,NULL,NULL,'spc-1')",(text,))
+            self.db.execute("INSERT INTO messages VALUES (2,'dm','assistant','only text',NULL,NULL,1,NULL,'stop',NULL)")
+            return "accepted"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            exchange_selected(self.db,self.req,self.link,self.link["home"],accept,1,["photo.png"])
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["exit_code"],4)
