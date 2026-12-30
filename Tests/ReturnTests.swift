@@ -39,6 +39,8 @@ extension Tests {
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try capturePrivacy(root)
+        threadChecks()
         conversationLayout()
         visualChecks()
         try fieldReview(root)
@@ -50,6 +52,177 @@ extension Tests {
         try catalog(root)
         everydayKeys()
         expiryAndClipboard()
+    }
+
+    private static func capturePrivacy(_ root: URL) throws {
+        let folder = root.appendingPathComponent("captures")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("Screenshot 2024-10-12 at 10.30.00 AM.png")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "Assets/AppIcon.png"), to: file)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: file.path)
+        let shot = try asset(file)
+        let history = try JSONEncoder().encode([
+            TrayBatch(phone: false, files: [shot], receivedAt: .distantPast)
+        ])
+        for missing in [Data("[]".utf8), Data("invalid".utf8)] {
+            let k = Keyboard()
+            k.model.local.trayReader = { history }
+            k.model.attachCaptures([shot])
+            k.type("read this")
+            k.model.local.trayReader = { missing }
+            k.submit()
+            check(
+                k.finn.questions.isEmpty && k.model.hasAttachment && !k.model.notice.isEmpty,
+                "dismissed or unverifiable Tray capture cannot be sent")
+        }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let png = try Data(contentsOf: file)
+        board.setData(png, forType: .png)
+        board.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        let pasted = Keyboard()
+        check(
+            !pasted.model.pasteAttachment(board) && !pasted.model.hasAttachment,
+            "concealed image never staged")
+        check(
+            pasted.model.handlePaste(board) && pasted.model.query.isEmpty && !pasted.model.hasAttachment,
+            "keyboard paste consumes private content without filling the query")
+        pasted.model.removeContext()
+        board.clearContents()
+        board.setData(png, forType: .png)
+        check(pasted.model.pasteAttachment(board), "normal image can be staged")
+        guard let temp = pasted.model.attachment?.temporary else {
+            check(false, "temporary image created")
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try Data("different".utf8).write(to: temp, options: .atomic)
+        pasted.type("describe")
+        pasted.submit()
+        check(
+            pasted.finn.questions.isEmpty && !pasted.model.notice.isEmpty,
+            "replaced temporary image cannot reach Finn")
+        pasted.model.removeContext()
+        check(FileManager.default.fileExists(atPath: temp.path), "cleanup never deletes a replacement file")
+        for type in [
+            "com.agilebits.onepassword", "org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
+        ] {
+            check(!LocalState.eligible("example", types: [type]), "ignore private clipboard provider")
+        }
+        let disk = Keyboard()
+        disk.model.local.screenshotFolder = { folder }
+        disk.model.local.trayReader = { Data("[]".utf8) }
+        disk.model.selectionProbe = { _ in false }
+        let other = folder.appendingPathComponent("unrelated.png")
+        try png.write(to: other)
+        let alias = folder.appendingPathComponent("Screenshot 2020-01-01 at noon.png")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: other)
+        let excluded = folder.appendingPathComponent("Screenshot 2020-02-01 at noon.png")
+        try png.write(to: excluded)
+        let prefs = Preferences(include: [folder.path], skip: [excluded.path])
+        disk.model.apply(prefs, warning: "")
+        for i in 0..<205 {
+            let extra = folder.appendingPathComponent("Screenshot 2025-02-01 at noon-\(i).png")
+            try FileManager.default.linkItem(at: other, to: extra)
+        }
+        let local = try TrayBridge.screenshots(in: folder, preferences: prefs)
+        check(
+            local.count == 206 && local.last == shot,
+            "old captures beyond the 200-item limit, no unrelated, skipped or linked aliases")
+        check(
+            (try? TrayBridge.screenshots(in: folder, preferences: Preferences(include: []))) == nil,
+            "no scan outside included folders")
+        disk.model.toggleShelf()
+        disk.model.selectSource(.disk)
+        let limit = Date().addingTimeInterval(3)
+        while disk.model.shelf?.captures.isEmpty == true && Date() < limit {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        check(disk.model.shelf?.visible.count == 206, "disk is an explicit separate source")
+        disk.model.chooseCapture(205)
+        disk.type("read this")
+        disk.submit()
+        check(
+            disk.finn.questions.count == 1 && disk.finn.questions.first?.contains(file.path) == true,
+            "explicit disk choice can be sent")
+        disk.finn.events.last?(.result("Done", "s", 0))
+        disk.model.toggleShelf()
+        check(
+            disk.model.shelf?.source == .all && disk.model.shelf?.captures.isEmpty == true,
+            "disk history is not added to Tray")
+
+    }
+
+    private static func threadChecks() {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        for i in 1...4 {
+            k.type("question \(i)")
+            k.submit()
+            if i > 1 {
+                check(k.model.height > 180, "earlier messages stay visible while waiting")
+                check(desk.models.count == 1, "one Activity item per conversation")
+            }
+            k.finn.events.last?(.result("answer \(i)", "s", 0))
+        }
+        check(k.model.height > 300 && k.model.height <= 460, "conversation expands to fit multiple turns")
+        check(k.finn.questions == (1...4).map { "question \($0)" }, "send only each new turn")
+        check(k.finn.sessions == [nil, "s", "s", "s"], "one resumed session")
+        check(
+            k.model.transcript.map(\.answer) == ["answer 1", "answer 2", "answer 3"],
+            "preserve every earlier answer in order")
+        k.type("another")
+        k.submit()
+        k.model.stop()
+        check(
+            k.model.answer == "answer 4" && k.model.transcript.count == 3, "stop restores the prior turn once"
+        )
+        k.type("retry")
+        k.submit()
+        k.finn.events.last?(.result("next", "s", 0))
+        check(
+            k.model.transcript.map(\.question) == (1...4).map { "question \($0)" },
+            "retry does not duplicate or drop a turn")
+        let target = k.model.transcript[1]
+        let turns = k.finn.questions.count
+        for glyph in Model.tapbacks {
+            k.model.syncMessages(target, reactingTo: false, emoji: glyph)
+            check(
+                k.model.receipts[target.id]?.incoming.user == glyph
+                    && k.model.receipts[k.model.answerID]?.incoming.user == nil,
+                "Tapback sticks to the earlier message")
+        }
+        k.model.syncMessages(target, reactingTo: false, emoji: "❓")
+        check(k.model.receipts[target.id]?.incoming.user == nil, "repeat tap removes reaction")
+        k.model.syncMessages(target, reactingTo: true, emoji: "❤️")
+        k.finn.rejectReaction = true
+        k.model.syncMessages(target, reactingTo: true, emoji: "👍")
+        check(
+            k.model.receipts[target.id]?.outgoing.user == "❤️" && k.model.notice.contains("Tapback"),
+            "refused Tapback never replaces confirmed state")
+        check(
+            k.finn.questions.count == turns && k.finn.replies.isEmpty,
+            "reactions never submit chat or approvals")
+        let old = k.model
+        desk.newTask()
+        check(desk.active.transcript.isEmpty && desk.active.answer.isEmpty, "new conversation is isolated")
+        desk.select(old)
+        check(
+            desk.active.transcript.count == 4 && desk.active.answer == "next",
+            "activity restores all earlier turns")
+        let stress = FakeFinn()
+        let long = Model(index: [], backend: stress, files: FakeFiles())
+        for i in 0..<250 {
+            long.search("prompt \(i)")
+            long.ask()
+            stress.events.last?(.result("reply \(i)", "s", 0))
+            check(long.transcript.count == i && long.height <= 440, "long thread bounded and continuous")
+            check(stress.questions.last == "prompt \(i)", "no transcript concatenation")
+        }
+        long.hide(at: .distantPast)
+        long.reopen()
+        check(long.transcript.isEmpty && long.session == nil, "expired standalone conversation cleared")
     }
 
     private static func conversationLayout() {

@@ -11,11 +11,21 @@ struct TrayAsset: Codable, Hashable {
     let seconds: Int
     let nanos: Int
 
-    var current: Bool {
-        guard url.isFileURL, (url.host ?? "").isEmpty, size > 0 else { return false }
+    static func snapshot(_ url: URL) -> TrayAsset? {
+        guard url.isFileURL, (url.host ?? "").isEmpty, !url.path.contains(where: \.isNewline) else {
+            return nil
+        }
         var info = stat()
-        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && info.st_ino == inode
-            && info.st_size == size && info.st_mtimespec.tv_sec == seconds && info.st_mtimespec.tv_nsec == nanos
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size > 0 else {
+            return nil
+        }
+        return TrayAsset(
+            url: url, inode: info.st_ino, size: info.st_size, seconds: info.st_mtimespec.tv_sec,
+            nanos: info.st_mtimespec.tv_nsec)
+    }
+
+    var current: Bool {
+        Self.snapshot(url) == self
     }
 }
 
@@ -30,6 +40,51 @@ enum TrayBridge {
     static func history() -> Data? {
         UserDefaults.standard.persistentDomain(forName: bundle)?["history.v1"] as? Data
     }
+    // Read originals only when the user explicitly opens On Disk. No archive or recursive scan.
+    static func screenshotFolder() -> URL {
+        let path =
+            UserDefaults.standard.persistentDomain(forName: "com.apple.screencapture")?["location"] as? String
+        if let path, Preferences.absolute(path) { return Preferences.folder(path) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+    }
+
+    static func screenshots(in folder: URL, preferences: Preferences) throws -> [TrayAsset] {
+        let root = folder.resolvingSymlinksInPath()
+        guard preferences.allows(folder), preferences.allows(root), preferences.results.contains("files")
+        else { throw CocoaError(.fileReadNoPermission) }
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [
+                .isRegularFileKey, .isSymbolicLinkKey, .isHiddenKey, .ubiquitousItemDownloadingStatusKey,
+            ],
+            options: .skipsHiddenFiles)
+        var result = [TrayAsset]()
+        for url in urls {
+            guard ["png", "jpg", "jpeg", "heic", "tiff"].contains(url.pathExtension.lowercased()),
+                preferences.allows(url),
+                let values = try? url.resourceValues(forKeys: [
+                    .isRegularFileKey, .isSymbolicLinkKey, .isHiddenKey, .ubiquitousItemDownloadingStatusKey,
+                ]),
+                values.isRegularFile == true, values.isHidden != true, values.isSymbolicLink != true,
+                values.ubiquitousItemDownloadingStatus != .notDownloaded
+            else { continue }
+            let tagged =
+                getxattr(url.path, "com.apple.metadata:kMDItemIsScreenCapture", nil, 0, 0, XATTR_NOFOLLOW) > 0
+            let named =
+                url.lastPathComponent.range(
+                    of: #"(?i)^screen ?shot \d{4}-\d{2}-\d{2}\b"#, options: .regularExpression) != nil
+            guard tagged || named, let asset = TrayAsset.snapshot(url) else { continue }
+            result.append(asset)
+        }
+        return result.sorted { ($0.seconds, $0.nanos, $0.url.path) > ($1.seconds, $1.nanos, $1.url.path) }
+    }
+
+    static func contains(_ assets: Set<TrayAsset>, in data: Data?) -> Bool {
+        guard !assets.isEmpty else { return true }
+        guard let data, let batches = try? decode(data) else { return false }
+        return assets.isSubset(of: Set(batches.lazy.flatMap(\.files).prefix(200)))
+    }
+
     static func decode(_ data: Data) throws -> [TrayBatch] {
         guard data.count < 8_000_000 else { throw CocoaError(.fileReadTooLarge) }
         return try JSONDecoder().decode([TrayBatch].self, from: data)
@@ -102,17 +157,24 @@ extension Model {
         }
         guard !files.isEmpty else { return }
         let selected = files
+        let read = local.trayReader
+        let onDisk = shelf?.source == .disk
         let generation = tool?.id
         let count = NSPasteboard.general.changeCount
         tool?.message = "Preparing \(files.count)…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let items = try? TrayBridge.prepare(selected)
+            let allowed = onDisk || TrayBridge.contains(Set(selected), in: read())
+            let items = allowed ? try? TrayBridge.prepare(selected) : nil
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.tool?.id == generation, self.shelf?.id == shelfID else { return }
+                if let shelf = self.shelf, shelf.selection != selected { return }
                 let board = NSPasteboard.general
                 guard let items, selected.allSatisfy(\.current), board.changeCount == count else {
-                    if shelfID != nil { self.attachmentError("Couldn’t copy. Refresh Tray or try a smaller selection.") }
-                    else { self.tool?.message = "Couldn’t copy. Check the originals or try a smaller selection." }
+                    if shelfID != nil {
+                        self.attachmentError("Couldn’t copy. Refresh Tray or try a smaller selection.")
+                    } else {
+                        self.tool?.message = "Couldn’t copy. Check the originals or try a smaller selection."
+                    }
                     return
                 }
                 board.clearContents()

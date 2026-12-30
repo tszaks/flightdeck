@@ -186,8 +186,16 @@ extension Model {
         let words = q.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         func match(_ text: String) -> Bool { words.allSatisfy { text.localizedCaseInsensitiveContains($0) } }
         var items = [ToolItem]()
-        for other in desk?.models ?? [] where !other.question.isEmpty && match(other.question + " " + other.answer)
-        {
+        for other in desk?.models ?? [] where !other.question.isEmpty {
+            for turn in other.transcript.reversed() where match(turn.question + " " + turn.answer) {
+                let id = turn.id
+                items.append(ToolItem(title:turn.question,detail:"Finn",symbol:"bubble.left") { [weak other] model in
+                    guard let other else { return }
+                    model.desk?.select(other)
+                    other.scrollToTurn = id
+                })
+            }
+            guard match(other.question + " " + other.answer) else { continue }
             items.append(
                 ToolItem(title: other.question, detail: "Finn", symbol: "bubble.left") { [weak other] model in
                     if let other { model.desk?.select(other) }

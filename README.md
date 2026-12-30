@@ -55,7 +55,7 @@ The screenshots use sample data. Actual results depend on the apps, permissions,
 - **Finn** uses a local `hermes` executable and a profile named `finn`. Configure your own provider and tools. The app expects stream JSON, session resume, and a compatible local gateway for inline approvals. See [backend requirements](docs/Guide.md#backend-and-checks).
 - **Browser tabs** use Aside by default. Enable **Include tabs outside Aside** in Settings for Safari, Chrome, Brave and Edge.
 - **Music** uses [spot](https://github.com/tszaks/spotify-cli) for Spotify Connect when installed. Otherwise, it controls Spotify or Apple Music through macOS Automation. Type `spotify` or `apple music` to pick a player.
-- **Tray** opens right in the search bar with ⌘J. Select screenshots and AirDrops to attach to your question. Flightdeck reads [Tray for Mac](https://github.com/zachpogrob/tray-mac) capture history on request. Tray is installed separately.
+- **Tray** opens right in the search bar with ⌘J. Select screenshots and AirDrops to attach to your question. Flightdeck reads [Tray for Mac](https://github.com/zachpogrob/tray-mac) capture history on request. Tray is installed separately. The On Disk filter can also find older originals in your Mac’s screenshot folder without keeping another copy.
 - **Settings** reload from `~/Library/Application Support/Flightdeck/settings.json`. See the [versioned settings reference](Settings.md) for shortcuts, appearance and search scopes.
 
 ## Privacy

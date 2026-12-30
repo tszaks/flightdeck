@@ -6,6 +6,7 @@ struct TrayShelf {
         case all = "All"
         case mac = "Mac"
         case incoming = "AirDrop"
+        case disk = "On Disk"
     }
     struct Capture: Identifiable {
         let asset: TrayAsset
@@ -22,7 +23,8 @@ struct TrayShelf {
     var message = "Loading Tray…"
 
     var visible: [Capture] {
-        captures.filter { source == .all || $0.incoming == (source == .incoming) }
+        if source == .disk || source == .all { return captures }
+        return captures.filter { $0.incoming == (source == .incoming) }
     }
     var selection: [TrayAsset] {
         if multiple { return captures.map(\.asset).filter(marked.contains) }
@@ -84,6 +86,22 @@ extension Model {
         }
         reloadShelf()
     }
+    func selectSource(_ source: TrayShelf.Source) {
+        guard let current = shelf, current.source != source else { return }
+        if (current.source == .disk) == (source == .disk) {
+            shelf?.filter(source)
+            return
+        }
+        guard current.marked.isEmpty else {
+            attachmentError("Attach or clear your picks before switching between Tray and On Disk.")
+            return
+        }
+        var next = TrayShelf()
+        next.source = source
+        shelf = next
+        reloadShelf()
+    }
+
     func reloadShelf() {
         var initial = TrayShelf()
         initial.source = shelf?.source ?? .all
@@ -91,6 +109,7 @@ extension Model {
         initial.marked = shelf?.marked ?? []
         initial.cursor = shelf?.cursor ?? 0
         initial.captures = shelf?.captures ?? []
+        if initial.source == .disk { initial.message = "Looking for screenshots…" }
         if !initial.captures.isEmpty { initial.message = "" }
         initial.offersSelection = shelf?.offersSelection ?? false
         let state = initial
@@ -99,6 +118,8 @@ extension Model {
         shelf = state
         resize()
         let read = local.trayReader
+        let folder = local.screenshotFolder
+        let prefs = preferences
         let pid = desk?.front?.processIdentifier
         let checkSelection = selectionProbe
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -110,11 +131,25 @@ extension Model {
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var result = TrayShelf()
-            let success = result.populate(read())
+            let success: Bool
+            if state.source == .disk {
+                do {
+                    let files = try TrayBridge.screenshots(in: folder(), preferences: prefs)
+                    result.captures = files.map { TrayShelf.Capture(asset: $0, incoming: false) }
+                    result.message = files.isEmpty ? "No screenshots in your Mac’s screenshot folder." : ""
+                    success = true
+                } catch {
+                    result.message =
+                        "Can’t read your screenshot folder. Check folder access and search settings."
+                    success = false
+                }
+            } else {
+                success = result.populate(read())
+            }
             let loaded = result
             DispatchQueue.main.async {
                 guard let self, var current = self.shelf, current.id == state.id else { return }
-                if !success && !current.captures.isEmpty {
+                if !success && state.source != .disk && !current.captures.isEmpty {
                     self.attachmentError("Couldn’t refresh Tray. Showing previous captures. Retry with ⌘R.")
                     return
                 }
@@ -161,11 +196,14 @@ extension Model {
             attachmentError(Self.captureLimit)
             return
         }
+        var refs = attachment?.trayReferences ?? []
+        if shelf?.source != .disk { refs.formUnion(files) }
         shelf = nil
         let label = combined.count == 1 ? combined[0].url.lastPathComponent : "\(combined.count) captures"
         attach(
             Attachment(
-                label: label, content: combined.map { $0.url.path }.joined(separator: "\n"), symbol: "photo.stack",
+                label: label, content: combined.map { $0.url.path }.joined(separator: "\n"),
+                trayReferences: refs, symbol: "photo.stack",
                 captures: combined))
     }
 }
@@ -178,8 +216,8 @@ struct ShelfButton: View {
         Button {
             model.contextMenu()
         } label: {
-            Image(systemName: "rectangle.stack.badge.plus")
-                .font(.system(size: compact ? 16 : 20, weight: .medium))
+            Image(systemName: compact ? "plus.circle.fill" : "rectangle.stack.badge.plus")
+                .font(.system(size: 20, weight: .medium))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(
                     model.shelf != nil ? model.preferences.color : Color.primary.opacity(hovered ? 0.9 : 0.58)
@@ -201,10 +239,15 @@ struct TrayShelfView: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
-                Label("Tray", systemImage: "rectangle.stack").font(.headline)
-                Picker("Source", selection: Binding(get: { shelf.source }, set: { model.shelf?.filter($0) })) {
+                if model.preferences.width >= 600 {
+                    Label("Tray", systemImage: "rectangle.stack").font(.headline)
+                }
+                Picker("Source", selection: Binding(get: { shelf.source }, set: { model.selectSource($0) })) {
                     ForEach(TrayShelf.Source.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 205)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 268)
+                    .help(
+                        "On Disk includes older screenshots still in your screenshot folder, even if dismissed from Tray."
+                    )
                 Spacer()
                 if shelf.multiple {
                     Button("Cancel") {
@@ -224,16 +267,18 @@ struct TrayShelfView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10
+                            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
+                            spacing: 10
                         ) {
                             ForEach(Array(shelf.visible.enumerated()), id: \.element.id) { i, capture in
                                 let selected = shelf.marked.contains(capture.asset)
                                 Button {
                                     model.chooseCapture(i)
                                 } label: {
-                                    CaptureTile(url: capture.asset.url, accent: model.preferences.color,
-                                                highlighted: selected || i == shelf.cursor,
-                                                multiple: shelf.multiple, selected: selected)
+                                    CaptureTile(
+                                        url: capture.asset.url, accent: model.preferences.color,
+                                        highlighted: selected || i == shelf.cursor,
+                                        multiple: shelf.multiple, selected: selected)
                                 }.buttonStyle(.plain).id(i)
                                     .overlay(
                                         TrayDrag(
@@ -241,7 +286,11 @@ struct TrayShelfView: View {
                                                 selected ? shelf.selection : [capture.asset]
                                             },
                                             click: { shift in
-                                                if shift { model.toggleCapture(i) } else { model.chooseCapture(i) }
+                                                if shift {
+                                                    model.toggleCapture(i)
+                                                } else {
+                                                    model.chooseCapture(i)
+                                                }
                                             })
                                     )
                                     .help(capture.asset.url.lastPathComponent)
@@ -266,7 +315,9 @@ struct TrayShelfView: View {
                     Label("Paste", systemImage: "doc.on.clipboard")
                 }
                 if shelf.offersSelection {
-                    Button { model.attachSelection() } label: {
+                    Button {
+                        model.attachSelection()
+                    } label: {
                         Label("Use selection", systemImage: "text.cursor")
                     }.help("Attach selected text (⌘⇧J)")
                 }
@@ -300,8 +351,9 @@ struct CaptureTile: View {
                     .clipShape(shape)
                     .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
                     .overlay {
-                        shape.strokeBorder(highlighted ? accent : .primary.opacity(0.13),
-                                           lineWidth: highlighted ? 2 : 1)
+                        shape.strokeBorder(
+                            highlighted ? accent : .primary.opacity(0.13),
+                            lineWidth: highlighted ? 2 : 1)
                     }
                     .overlay(alignment: .topTrailing) {
                         if multiple {

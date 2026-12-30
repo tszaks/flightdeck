@@ -30,7 +30,12 @@ struct ToolView: View {
                 Text("Esc to return").font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal, 10)
             if model.findMode {
-                Button(Discovery.label(model.query)) { model.askEverywhere() }
+                Button { model.askEverywhere() } label: {
+                    HStack {
+                        if let photo = model.local.chatAvatar { FinnAvatar(image:photo,size:19) }
+                        Text(Discovery.label(model.query))
+                    }
+                }
                     .disabled(!model.canSearchConnected).padding(.horizontal,10)
                 if !tool.message.isEmpty { Text(tool.message).font(.caption).foregroundStyle(.secondary).padding(.horizontal,10) }
                 if model.visibleItems.isEmpty && tool.message.isEmpty {
@@ -81,7 +86,10 @@ struct ToolView: View {
                                         item.perform(model)
                                     } label: {
                                         HStack(spacing: 12) {
-                                            if item.asset != nil {
+                                            if let photo = model.local.chatAvatar,
+                                                item.symbol == "bubble.left" || (tool.key == "tasks" && item.symbol != "plus" && item.symbol != "trash") {
+                                                FinnAvatar(image:photo,size:26)
+                                            } else if item.asset != nil {
                                                 EmptyView()
                                             } else if let url = item.url {
                                                 if tool.key == "screenshots" {

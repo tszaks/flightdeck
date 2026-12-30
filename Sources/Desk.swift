@@ -48,6 +48,7 @@ final class Desk {
         copy.settingsStore = source.settingsStore
         copy.index = source.index
         copy.apply(source.preferences,warning:"")
+        copy.transcript = source.transcript
         copy.question = source.question
         copy.answer = source.answer
         copy.answerOffset = source.answerOffset
@@ -152,11 +153,13 @@ final class Desk {
 struct Attachment {
     let label: String
     let content: String
-    var temporary: URL?
+    var stagedImage: TrayAsset?
+    var temporary: URL? { stagedImage?.url }
+    var trayReferences = Set<TrayAsset>()
     var symbol = "text.quote"
     var captures: [TrayAsset] = []
     func remove() {
-        if let temporary { try? FileManager.default.removeItem(at: temporary) }
+        if let stagedImage, stagedImage.current { try? FileManager.default.removeItem(at: stagedImage.url) }
     }
 }
 
@@ -237,10 +240,14 @@ extension Model {
                     attachmentError("Can’t prepare the image.")
                     return
                 }
+                guard let snapshot = TrayAsset.snapshot(file) else {
+                    attachmentError("Can’t verify the pasted image. Please try again.")
+                    return
+                }
                 attach(
                     Attachment(
                         label: "Screenshot · \(bitmap.pixelsWide) × \(bitmap.pixelsHigh)",
-                        content: "Read this attached image at " + file.path, temporary: file))
+                        content: "Read this attached image at " + file.path, stagedImage: snapshot))
     }
 
     func saveShortcut(_ raw: String) {

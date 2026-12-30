@@ -63,9 +63,18 @@ extension Model {
         NotificationCenter.default.post(name: .focusSearch, object: nil)
     }
 
+    // Consume a protected keyboard paste before AppKit can put it in the query.
+    func handlePaste(_ board: NSPasteboard) -> Bool {
+        if LocalState.privateTypes(board.types?.map(\.rawValue) ?? []) {
+            attachmentError("This clipboard item is marked private and wasn’t pasted.")
+            return true
+        }
+        return canAttach && pasteAttachment(board)
+    }
+
     @discardableResult
     func pasteAttachment(_ board: NSPasteboard) -> Bool {
-        guard canAttach else { return false }
+        guard canAttach, !LocalState.privateTypes(board.types?.map(\.rawValue) ?? []) else { return false }
         if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
             as? [URL], !urls.isEmpty
         {

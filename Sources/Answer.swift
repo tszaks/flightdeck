@@ -3,9 +3,9 @@ import SwiftUI
 
 struct ReadingPane<Content: View>: View {
     @Binding var offset: CGFloat
-    @State private var position = ScrollPosition(edge:.top)
+    @State private var position = ScrollPosition(edge: .top)
     @ViewBuilder var content: () -> Content
-    init(offset:Binding<CGFloat> = .constant(0), @ViewBuilder content:@escaping ()->Content) {
+    init(offset: Binding<CGFloat> = .constant(0), @ViewBuilder content: @escaping () -> Content) {
         _offset = offset
         self.content = content
     }
@@ -15,8 +15,12 @@ struct ReadingPane<Content: View>: View {
             content().padding(.vertical, 4)
         }
         .scrollPosition($position)
-        .onAppear { if offset > 0 { position.scrollTo(y:offset) } }
-        .onScrollGeometryChange(for:CGFloat.self) { geometry in max(0,geometry.visibleRect.minY) } action: { _,y in offset = y }
+        .onAppear { if offset > 0 { position.scrollTo(y: offset) } }
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            max(0, geometry.visibleRect.minY)
+        } action: { _, y in
+            offset = y
+        }
         .onScrollGeometryChange(for: [Bool].self) { geometry in
             [geometry.visibleRect.minY > 1, geometry.visibleRect.maxY < geometry.contentSize.height - 1]
         } action: { _, flags in
@@ -39,19 +43,24 @@ struct ReadingPane<Content: View>: View {
 
 // Render only a small data vocabulary. No executable actions in model output.
 struct Card: Decodable, Equatable {
-    enum Kind: String, Decodable { case list, table, chart, calendar, form, progress, preview, checklist, comparison, dashboard, report }
+    enum Kind: String, Decodable {
+        case list, table, chart, calendar, form, progress, preview, checklist, comparison, dashboard, report
+    }
     let kind: Kind
     let title: String
     let columns: [String]
     let rows: [[String]]
-    static let fences = ["```"+product.lowercased(),"```finnlight"]
+    static let fences = ["```" + product.lowercased(), "```finnlight"]
     static let instruction = """
         When the user needs structured data, optionally finish with one fenced \(product.lowercased()) block containing only JSON:
         {"kind":"table","title":"Title","columns":["Name","Count"],"rows":[["Label","2"]]}.
         Use only actual data. All cells are strings. Choose list, checklist, comparison, report, dashboard (metric, numeric value), sortable table, chart (label and numeric value), calendar (time and item), form (field name and default value), progress (label and percent), or preview. At most 6 columns and 80 rows. Never represent approvals as cards. Plain answers need no block.
         """
     static func parse(_ message: String) -> (String, Card?) {
-        guard let marker = fences.compactMap({ message.range(of:$0+"\n",options:.backwards) }).max(by: { $0.lowerBound < $1.lowerBound }),
+        guard
+            let marker = fences.compactMap({ message.range(of: $0 + "\n", options: .backwards) }).max(by: {
+                $0.lowerBound < $1.lowerBound
+            }),
             let end = message[marker.upperBound...].range(of: "```"),
             message[end.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return (message, nil) }
@@ -60,17 +69,23 @@ struct Card: Decodable, Equatable {
             (1...6).contains(card.columns.count), (1...80).contains(card.rows.count),
             card.rows.allSatisfy({ $0.count == card.columns.count }),
             ![.form, .progress, .chart, .dashboard].contains(card.kind) || card.columns.count == 2,
-            ![.progress,.chart,.dashboard].contains(card.kind) || card.rows.allSatisfy({ Double($0[1])?.isFinite == true })
+            ![.progress, .chart, .dashboard].contains(card.kind)
+                || card.rows.allSatisfy({ Double($0[1])?.isFinite == true })
         else { return (message, nil) }
         let caption = message[..<marker.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
         return (caption.isEmpty ? card.title : caption, card)
     }
-    var links:[Hit] {
+    var links: [Hit] {
         rows.compactMap { row in
-            guard let url = row.compactMap({URL(string:$0)}).first(where:{
-                ["https","http"].contains($0.scheme) && $0.host != nil && $0.user == nil && $0.password == nil
-            }) else { return nil }
-            return Hit(name:row.filter{$0 != url.absoluteString}.prefix(2).joined(separator:" · ")+" — "+(url.host ?? ""),kind:.link,url:url)
+            guard
+                let url = row.compactMap({ URL(string: $0) }).first(where: {
+                    ["https", "http"].contains($0.scheme) && $0.host != nil && $0.user == nil
+                        && $0.password == nil
+                })
+            else { return nil }
+            return Hit(
+                name: row.filter { $0 != url.absoluteString }.prefix(2).joined(separator: " · ") + " — "
+                    + (url.host ?? ""), kind: .link, url: url)
         }
     }
     var plain: String { ([columns] + rows).map { $0.joined(separator: "\t") }.joined(separator: "\n") }
@@ -88,7 +103,7 @@ struct CardView: View {
     let card: Card
     let draft: (String) -> Void
     @Binding var checked: Set<Int>
-    init(card:Card,checked:Binding<Set<Int>> = .constant([]), draft:@escaping (String)->Void) {
+    init(card: Card, checked: Binding<Set<Int>> = .constant([]), draft: @escaping (String) -> Void) {
         self.card = card
         self._checked = checked
         self.draft = draft
@@ -99,12 +114,19 @@ struct CardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if card.kind == .checklist {
-                ProgressView(value:Double(checked.count),total:Double(card.rows.count))
+                ProgressView(value: Double(checked.count), total: Double(card.rows.count))
                 Text("\(checked.count) of \(card.rows.count) complete").foregroundStyle(.secondary)
-                ForEach(card.rows.indices,id:\.self) { i in
-                    Toggle(isOn: Binding(get:{ checked.contains(i) },set:{ on in
-                        if on { checked.insert(i) } else { checked.remove(i) }
-                    })) { Text(verbatim:card.rows[i].joined(separator:" · ")).strikethrough(checked.contains(i)) }
+                ForEach(card.rows.indices, id: \.self) { i in
+                    Toggle(
+                        isOn: Binding(
+                            get: { checked.contains(i) },
+                            set: { on in
+                                if on { checked.insert(i) } else { checked.remove(i) }
+                            })
+                    ) {
+                        Text(verbatim: card.rows[i].joined(separator: " · ")).strikethrough(
+                            checked.contains(i))
+                    }
                     .toggleStyle(.checkbox)
                 }
             }
@@ -121,7 +143,8 @@ struct CardView: View {
                     HStack {
                         Text(verbatim: card.rows[i][0])
                         TextField(
-                            "Value", text: Binding(get: { fields[i] ?? card.rows[i][1] }, set: { fields[i] = $0 }))
+                            "Value",
+                            text: Binding(get: { fields[i] ?? card.rows[i][1] }, set: { fields[i] = $0 }))
                     }
                 }
                 Button("Review reply") {
@@ -199,143 +222,342 @@ struct WorkingLabel: View {
     }
 }
 
-private struct CopyAnswer: View {
-    @ObservedObject var model: Model
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var copied: UUID?
+struct FinnAvatar: View {
+    let image: NSImage?
+    var size: CGFloat = 30
 
     var body: some View {
-        Button {
-            if model.copyAnswer() { copied = UUID() }
-        } label: {
-            Image(systemName: copied == nil ? "doc.on.doc" : "checkmark")
-                .contentTransition(.symbolEffect(.replace))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: copied != nil)
-                .frame(width: 26, height: 26).contentShape(Rectangle())
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().scaledToFill()
+            } else {
+                Image(nsImage: Brand.mark).resizable().scaledToFit()
+                    .padding(size * 0.19).foregroundStyle(.secondary)
+            }
         }
-        .accessibilityLabel(copied == nil ? "Copy answer" : "Copied")
-        .help(copied == nil ? "Copy answer" : "Copied")
-        .task(id: copied) {
-            guard copied != nil else { return }
-            try? await Task.sleep(for: .seconds(1.6))
-            if !Task.isCancelled { copied = nil }
+        .frame(width: size, height: size).clipShape(Circle())
+        .accessibilityLabel("Finn")
+    }
+}
+
+private struct Bubble: Shape {
+    let outgoing: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let r = min(18, min(rect.width, rect.height) / 2)
+        let w = rect.width
+        let h = rect.height
+        var p = Path()
+        p.move(to: CGPoint(x: r, y: 0))
+        p.addLine(to: CGPoint(x: w - r, y: 0))
+        p.addArc(
+            center: CGPoint(x: w - r, y: r), radius: r, startAngle: .degrees(-90), endAngle: .zero,
+            clockwise: false)
+        p.addLine(to: CGPoint(x: w, y: h - r))
+        p.addArc(
+            center: CGPoint(x: w - r, y: h - r), radius: r, startAngle: .zero, endAngle: .degrees(90),
+            clockwise: false)
+        p.addLine(to: CGPoint(x: r, y: h))
+        p.addQuadCurve(to: CGPoint(x: 6, y: h - 3), control: CGPoint(x: 10, y: h))
+        p.addQuadCurve(to: CGPoint(x: -5, y: h), control: CGPoint(x: 2, y: h))
+        p.addQuadCurve(to: CGPoint(x: 0, y: h - r), control: CGPoint(x: 1, y: h - 4))
+        p.addLine(to: CGPoint(x: 0, y: r))
+        p.addArc(
+            center: CGPoint(x: r, y: r), radius: r, startAngle: .degrees(180), endAngle: .degrees(270),
+            clockwise: false)
+        p.closeSubpath()
+        return outgoing ? p.applying(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0)) : p
+    }
+}
+
+private struct BubbleText: View {
+    let turn: ConversationTurn
+    let outgoing: Bool
+    let model: Model
+    let receipt: MessageReceipt?
+    let canReact: Bool
+    let width: CGFloat
+    let fontSize: CGFloat
+
+    init(turn: ConversationTurn, outgoing: Bool, model: Model) {
+        self.turn = turn
+        self.outgoing = outgoing
+        self.model = model
+        let pair = model.receipts[turn.id]
+        receipt = outgoing ? pair?.outgoing : pair?.incoming
+        canReact = pair != nil && model.session != nil && !model.sendingReaction.contains(turn.id)
+        width = model.bubbleWidth
+        fontSize = CGFloat(model.preferences.textSize)
+    }
+
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var hovering = false
+    @State private var choosing = false
+    @State private var copied: UUID?
+
+    private var text: String { outgoing ? turn.question : turn.displayText }
+    private var original: String {
+        outgoing ? turn.question : turn.answer + (turn.card.map { "\n" + $0.plain } ?? "")
+    }
+    private var badges: String { [receipt?.agent, receipt?.user].compactMap { $0 }.joined() }
+
+    private func copy() {
+        guard model.copy(original) else { return }
+        let token = UUID()
+        copied = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) {
+            if copied == token { copied = nil }
         }
     }
+    private func react(_ glyph: String) {
+        choosing = false
+        model.syncMessages(turn, reactingTo: outgoing, emoji: glyph)
+    }
+    private var copyControl: some View {
+        Button(action: copy) {
+            Image(systemName: copied == nil ? "doc.on.doc" : "checkmark")
+                .font(.system(size: 13, weight: .medium)).frame(width: 26, height: 30).contentShape(
+                    Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .opacity(hovering ? 1 : 0).allowsHitTesting(hovering)
+        .animation(reduced ? nil : .easeOut(duration: 0.12), value: hovering)
+        .accessibilityLabel(copied == nil ? "Copy message" : "Copied")
+        .help("Copy message")
+    }
+    private var message: some View {
+        Text(verbatim: text)
+            .textSelection(.enabled)
+            .font(.system(size: fontSize))
+            .lineSpacing(2)
+            .foregroundStyle(outgoing ? Color.white : Color.primary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(
+                outgoing
+                    ? Color(red: 0.02, green: contrast == .increased ? 0.31 : 0.42, blue: 0.87)
+                    : Color.primary.opacity(scheme == .dark ? 0.13 : 0.085), in: Bubble(outgoing: outgoing)
+            )
+            .overlay(alignment: outgoing ? .topLeading : .topTrailing) {
+                if !badges.isEmpty {
+                    Button {
+                        if canReact { choosing = true }
+                    } label: {
+                        Text(verbatim: badges).font(.system(size: 14)).padding(.horizontal, 5).frame(
+                            height: 23
+                        )
+                        .background(.regularMaterial, in: Capsule()).shadow(
+                            color: .black.opacity(0.12), radius: 2, y: 1)
+                    }.buttonStyle(.plain).offset(x: outgoing ? -6 : 6, y: -13)
+                }
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture(count: 2).onEnded { if canReact { choosing = true } })
+            .contextMenu {
+                Button("Copy", action: copy)
+                if canReact {
+                    Menu("Tapback") {
+                        ForEach(Model.tapbacks, id: \.self) { glyph in
+                            Button(receipt?.user == glyph ? "Remove " + glyph : glyph) { react(glyph) }
+                        }
+                    }
+                }
+                if model.desk != nil { Button("New search") { model.desk?.newTask() } }
+            }
+            .accessibilityLabel(Text(verbatim: (outgoing ? "You, " : "Finn, ") + text))
+            .accessibilityAction(named: "Copy", copy)
+            .popover(isPresented: $choosing, arrowEdge: .top) {
+                HStack(spacing: 3) {
+                    ForEach(Model.tapbacks, id: \.self) { glyph in
+                        Button {
+                            react(glyph)
+                        } label: {
+                            Text(glyph).font(.system(size: 20)).frame(width: 36, height: 36)
+                                .background(
+                                    receipt?.user == glyph ? Color.primary.opacity(0.12) : .clear,
+                                    in: Circle())
+                        }.buttonStyle(.plain).help(receipt?.user == glyph ? "Remove Tapback" : "React")
+                    }
+                }.padding(6)
+            }
+    }
+    var body: some View {
+        HStack(spacing: 6) {
+            if outgoing { copyControl }
+            message
+            if !outgoing { copyControl }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .padding(.top, badges.isEmpty ? 0 : 10)
+        .frame(maxWidth: width + 32, alignment: outgoing ? .trailing : .leading)
+        .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
+    }
+}
+
+private struct ThreadViewport: Equatable {
+    let top: CGFloat
+    let height: CGFloat
+    let content: CGFloat
+    var remaining: CGFloat { content - top - height }
 }
 
 struct Conversation: View {
     @ObservedObject var model: Model
-
-    private var heading: some View {
-        HStack(spacing: 10) {
-            Text(verbatim: model.question)
-                .font(.system(size: CGFloat(model.preferences.textSize + 1), weight: .medium))
-                .lineLimit(2).truncationMode(.middle)
-                .help(model.question).accessibilityAddTraits(.isHeader)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 8) {
-                if model.running {
-                    Button(action: model.stop) {
-                        Label("Stop", systemImage: "stop.circle").font(.callout.weight(.medium))
-                    }
-                } else {
-                    if model.suggestSave && !model.replying {
-                        Button("Save shortcut") {
-                            model.search("save this as ")
-                            focus()
-                        }
-                    }
-                    if !model.answer.isEmpty || model.card != nil {
-                        CopyAnswer(model: model).id(model.answerID)
-                    }
-                    if model.desk != nil && model.control == nil {
-                        Button {
-                            model.desk?.newTask()
-                            focus()
-                        } label: {
-                            Image(systemName: "square.and.pencil").frame(width: 26, height: 26)
-                                .contentShape(Rectangle())
-                        }.accessibilityLabel("New search").help("New search (⌘N)")
-                    }
-                }
-            }
-            .font(.system(size: 15))
-            .buttonStyle(.plain).foregroundStyle(.secondary).fixedSize()
-        }.frame(height: model.questionHeight)
-    }
+    @State private var following = true
+    @State private var userScrolling = false
+    @State private var topFade = false
+    @State private var bottomFade = false
+    @State private var position = ScrollPosition(edge: .bottom)
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     private func focus() { NotificationCenter.default.post(name: .focusSearch, object: nil) }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            heading
-            if !model.awaitingAnswer { response }
-        }
-        .padding(.horizontal, 22).padding(.top, 14).padding(.bottom, model.awaitingAnswer ? 4 : 10)
-        .frame(maxHeight: .infinity, alignment: .top)
+    private func goToEnd() {
+        following = true
+        position.scrollTo(edge: .bottom)
     }
 
-    private var response: some View {
-        HStack(alignment: .top, spacing: 11) {
-            Image(nsImage: Brand.mark).foregroundStyle(.secondary)
-                .frame(width: 19, height: 27).accessibilityLabel("Finn")
-            VStack(alignment: .leading, spacing: 6) {
-                if model.running && (model.answer.isEmpty || model.status != "Writing…") {
-                    WorkingLabel(text: model.status, active: !model.hidden).frame(height: 27)
-                } else if !model.running && model.status != "Finn" && !model.status.isEmpty {
-                    Text(model.status).font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                        .frame(height: 23)
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 16) {
+                ForEach(model.transcript) { turn in
+                    exchange(turn, current: false).id(turn.id)
                 }
-                let text = model.readingText
-                if !text.isEmpty || model.card != nil {
-                    ReadingPane(offset: $model.answerOffset) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !text.isEmpty {
-                                Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
-                                    .font(.system(size: CGFloat(model.preferences.textSize))).lineSpacing(4)
-                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            if let control = model.control, !control.choices.isEmpty {
-                                Text(verbatim: "Type " + control.choices.joined(separator: " or "))
-                                    .font(.callout).foregroundStyle(.secondary).fixedSize(
-                                        horizontal: false, vertical: true)
-                            }
-                            if let card = model.card {
+                exchange(model.currentExchange, current: true).id(model.answerID)
+            }
+            .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 10)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollPosition($position)
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .onAppear {
+            if let id = model.scrollToTurn {
+                following = false
+                position.scrollTo(id: id, anchor: .top)
+            } else if model.answerOffset > 0 {
+                following = false
+                position.scrollTo(y: model.answerOffset)
+            }
+        }
+        .onChange(of: model.scrollToTurn) { _, id in
+            if let id {
+                following = false
+                position.scrollTo(id: id, anchor: .top)
+            }
+        }
+        .onChange(of: model.answerID) { _, _ in goToEnd() }
+        .onChange(of: model.linkIndex) { _, i in
+            guard !model.replying, model.links.indices.contains(i) else { return }
+            following = false
+            position.scrollTo(id: i)
+        }
+        .onScrollPhaseChange { _, phase, context in
+            userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
+            if userScrolling {
+                model.scrollToTurn = nil
+                following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 3
+            }
+        }
+        .onScrollGeometryChange(for: ThreadViewport.self) { geo in
+            ThreadViewport(
+                top: geo.visibleRect.minY, height: geo.visibleRect.height, content: geo.contentSize.height)
+        } action: { old, geo in
+            let gap = geo.remaining
+            topFade = geo.top > 1
+            bottomFade = gap > 1
+            if userScrolling { following = gap < 3 }
+            if following && !userScrolling && (geo.content != old.content || geo.height != old.height) {
+                position.scrollTo(edge: .bottom)
+            }
+            model.answerOffset = following ? 0 : max(0, geo.top)
+        }
+        .mask {
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [topFade ? .clear : .black, .black], startPoint: .top, endPoint: .bottom
+                ).frame(height: 12)
+                Color.black
+                LinearGradient(
+                    colors: [.black, bottomFade ? .clear : .black], startPoint: .top, endPoint: .bottom
+                ).frame(height: 10)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if !following && bottomFade {
+                Button {
+                    withAnimation(reduced ? nil : .easeOut(duration: 0.18)) { goToEnd() }
+                } label: {
+                    Image(systemName: "arrow.down").frame(width: 30, height: 30).background(
+                        .regularMaterial, in: Circle())
+                }.buttonStyle(.plain).accessibilityLabel("Jump to latest message").padding(.bottom, 6)
+            }
+        }
+    }
+
+    private func exchange(_ turn: ConversationTurn, current: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            BubbleText(turn: turn, outgoing: true, model: model)
+            if !turn.answer.isEmpty || turn.card != nil || !turn.links.isEmpty
+                || (current && !model.awaitingAnswer)
+            {
+                HStack(alignment: .bottom, spacing: 10) {
+                    FinnAvatar(image: model.local.chatAvatar)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if current && model.running && model.status != "Writing…" {
+                            WorkingLabel(text: model.status, active: !model.hidden)
+                        } else if current && !model.running && model.status != "Finn" && !model.status.isEmpty
+                        {
+                            Text(model.status).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                        }
+                        if !turn.displayText.isEmpty {
+                            BubbleText(turn: turn, outgoing: false, model: model)
+                        }
+                        if current, let control = model.control, !control.choices.isEmpty {
+                            Text(verbatim: "Type " + control.choices.joined(separator: " or "))
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        if let card = turn.card {
+                            if current {
                                 CardView(card: card, checked: $model.checked) { text in
                                     model.replying = true
                                     model.search(text)
                                     focus()
-                                }.id(card.title)
+                                }
+                            } else if card.kind == .checklist {
+                                ForEach(card.rows.indices, id: \.self) { i in
+                                    Label(
+                                        card.rows[i].joined(separator: " · "),
+                                        systemImage: turn.checked.contains(i)
+                                            ? "checkmark.circle.fill" : "circle"
+                                    )
+                                    .strikethrough(turn.checked.contains(i))
+                                }
+                            } else {
+                                Text(verbatim: card.plain).font(.callout).textSelection(.enabled)
                             }
                         }
-                    }.id(model.answerID).frame(minHeight: 30)
-                }
-                if !model.links.isEmpty { destinations }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private var destinations: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 1) {
-                    ForEach(Array(model.links.enumerated()), id: \.offset) { i, hit in
-                        let selected = !model.replying && model.linkIndex == i
-                        Button {
-                            model.choose(hit)
-                        } label: {
-                            HStack {
-                                Image(systemName: hit.kind == .link ? "link" : "doc")
-                                Text(verbatim: hit.name).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                if selected { Image(systemName: "return") }
-                            }.padding(.horizontal, 10).frame(height: 37).contentShape(Rectangle())
-                        }.buttonStyle(.plain).id(i)
+                        ForEach(Array(turn.links.enumerated()), id: \.offset) { i, hit in
+                            let selected = current && !model.replying && model.linkIndex == i
+                            Button {
+                                model.choose(hit)
+                            } label: {
+                                HStack {
+                                    Image(systemName: hit.kind == .link ? "link" : "doc")
+                                    Text(verbatim: hit.name).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    if selected { Image(systemName: "return") }
+                                }.padding(.horizontal, 10).frame(height: 34).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                             .launcherSelection(selected, tint: model.preferences.selectionTint)
-                    }
+                            .id(current ? AnyHashable(i) : AnyHashable(hit.id + turn.id.uuidString))
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }.frame(height: CGFloat(min(3, model.links.count)) * 38)
-                .onChange(of: model.linkIndex) { _, index in proxy.scrollTo(index) }
+            }
         }
     }
 }

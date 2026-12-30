@@ -118,3 +118,78 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.gateway.rpc = different
         with self.assertRaises(ValueError):
             await self.send(control=card(self.gateway.prompt),reply="deny")
+
+class Tapbacks(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.rows = [dict(row_id=10,role="user",text="hi"), dict(row_id=11,role="assistant",text="hello"),
+                     dict(row_id=20,role="user",text="more"), dict(row_id=21,role="assistant",text="later")]
+        self.calls = []
+        self.bad_receipt = False
+        self.wrong_session = False
+
+    async def rpc(self, method, **params):
+        if params["session_id"] != "fixture":
+            raise ValueError()
+        if method == "session.resume":
+            return dict(stored_session_id="wrong" if self.wrong_session else "fixture", prompts=[])
+        if method == "session.history":
+            return dict(messages=self.rows)
+        if method != "message.react" or params.get("author") != "user":
+            raise ValueError()
+        target = next((m for m in self.rows if m["row_id"] == params["row_id"]),None)
+        if not target:
+            raise ValueError()
+        self.calls.append(params)
+        meta = target.setdefault("display_metadata",{})
+        before = meta.get("reactions",[])
+        after = [r for r in before if r["author"] != "user"]
+        if params["emoji"] and not any(r["author"] == "user" and r["emoji"] == params["emoji"] for r in before):
+            after.append(dict(author="user",emoji=params["emoji"]))
+        meta["reactions"] = after
+        return dict(row_id=999 if self.bad_receipt else target["row_id"], reactions=after)
+
+    async def send(self, **edit):
+        request = dict(operation="tapback",session="fixture",question="hi",answer="hello") | edit
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await handle(self,request)
+        return json.loads(json.loads(out.getvalue())["text"])
+
+    async def test_bind_replace_remove(self):
+        self.rows[0]["display_metadata"] = dict(reactions=[dict(author="agent",emoji="❤️")])
+        self.assertEqual((await self.send())["outgoing"]["agent"], "❤️")
+        for emoji in ("👍","👍","😂",None):
+            result = await self.send(row=11,emoji=emoji)
+            self.assertEqual(result["incoming"].get("user"),emoji)
+        self.assertEqual([c["emoji"] for c in self.calls],["👍","😂",None])
+        self.assertTrue(all(c["row_id"] == 11 for c in self.calls))
+
+    async def test_refuse_ambiguous_or_wrong_target(self):
+        for edit in [dict(row=21,emoji="👍"),dict(row=11,emoji="once"),dict(row=True,emoji="👍"),
+                     dict(row=11,emoji="👍",answer="wrong")]:
+            with self.assertRaises(ValueError):
+                await self.send(**edit)
+        self.wrong_session=True
+        with self.assertRaises(ValueError):
+            await self.send(row=11,emoji="👍")
+        self.assertFalse(self.calls)
+
+    async def test_identical_turns_never_guess(self):
+        self.rows += [dict(row_id=30, role="user", text="hi"), dict(row_id=31, role="assistant",text="hello")]
+        with self.assertRaises(ValueError):
+            await self.send()
+        await self.send(row=11,emoji="👍")
+        self.assertEqual(self.calls[0]["row_id"],11)
+
+    async def test_reaction_fuzz(self):
+        for index in range(240):
+            row = 10 if index % 2 else 11
+            glyph = ["❤️","👍","👎","😂","‼️","❓",None][index % 7]
+            response = await self.send(row=row,emoji=glyph)
+            self.assertEqual(response["incoming" if row == 11 else "outgoing"].get("user"),glyph)
+            self.assertEqual(self.calls[-1]["author"],"user")
+
+    async def test_wrong_receipt(self):
+        self.bad_receipt = True
+        with self.assertRaises(ValueError):
+            await self.send(row=11,emoji="👍")

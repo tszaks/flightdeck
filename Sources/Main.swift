@@ -39,6 +39,10 @@ final class Launcher: NSObject, NSApplicationDelegate {
         desk = Desk(panel.model)
         appRefresh = desk.watchApplications()
         desk.local.trayReader = TrayBridge.history
+        let avatar = SettingsStore.location.deletingLastPathComponent().appendingPathComponent("ChatAvatar.png")
+        if let cg = ThumbnailLoader.load(avatar,fit:false) {
+            desk.local.chatAvatar = NSImage(cgImage:cg,size:.zero)
+        }
         warmup = FileWarmup(desk.local.suggestions)
         desk.local.spot = Spot.installed()
         if CommandLine.arguments.contains("--check-spot") {

@@ -7,7 +7,28 @@ final class FakeFiles: Files {
     func find(_ query: String, receive: @escaping ([Hit]) -> Void) { callbacks.append(receive) }
 }
 
-final class FakeFinn: FinnBackend {
+final class FakeFinn: FinnBackend, ReactionBackend {
+    var reactionRows = [String:[String:MessagePair]]()
+    var rejectReaction = false
+    private var nextRow = 1
+    func update(_ request:ReactionRequest, completion:@escaping (MessagePair?)->Void) {
+        guard !rejectReaction, !request.session.isEmpty, !request.answer.isEmpty else { completion(nil);return }
+        let key = request.question + "\n" + request.answer
+        var pair = reactionRows[request.session]?[key]
+        if let row = request.row {
+            guard let old = pair, row == old.incoming.id || row == old.outgoing.id,
+                  request.emoji.map(Model.tapbacks.contains) ?? true else { completion(nil);return }
+            var from = old.outgoing, to = old.incoming
+            if row == from.id { from.user = request.emoji } else { to.user = request.emoji }
+            pair = MessagePair(outgoing:from,incoming:to)
+        } else if pair == nil {
+            pair = MessagePair(outgoing:MessageReceipt(id:nextRow),incoming:MessageReceipt(id:nextRow+1))
+            nextRow += 2
+        }
+        reactionRows[request.session,default:[:]][key] = pair
+        completion(pair)
+    }
+
     var sessions = [String?]()
     var events = [(Event)->Void]()
     var stops = 0

@@ -100,9 +100,9 @@ struct LauncherView: View {
         }
         if model.hasAttachment { return "What would you like to know?" }
         if model.expiredReply { return "Start a new conversation" }
-        if model.replying { return "Reply to Finn" }
+        if model.replying { return "Message Finn" }
         if model.showsFirstLaunchHints { return "Search your Mac" }
-        return model.canFollowUp ? "Ask a follow-up" : "Search"
+        return model.canFollowUp ? "Message Finn" : "Search"
     }
 
     var body: some View {
@@ -112,8 +112,7 @@ struct LauncherView: View {
             if chat { Conversation(model: model) }
             HStack(spacing: chat ? 8 : 18) {
                 if waiting {
-                    Image(nsImage: Brand.mark).foregroundStyle(.secondary)
-                        .frame(width: 19, height: 27).accessibilityLabel("Finn")
+                    FinnAvatar(image:model.local.chatAvatar)
                     WorkingLabel(text: model.status, active: !model.hidden)
                         .padding(.leading, 3)
                     Spacer(minLength: 12)
@@ -134,14 +133,20 @@ struct LauncherView: View {
                                     .foregroundStyle(model.preferences.color)
                             } else {
                                 if model.waitingForFiles { DelayedSpinner() }
-                                Text("Finn")
+                                if let photo = model.local.chatAvatar { FinnAvatar(image:photo,size:23) }
+                                else { Text("Finn") }
                                 Image(systemName:model.requiresExplicitAsk ? "arrow.right.to.line" : "return")
                             }
                         }.font(.system(size:13,weight:.medium)).foregroundStyle(.secondary).fixedSize()
                     }.buttonStyle(.plain).accessibilityLabel("Ask Finn").help(model.requiresExplicitAsk ? "Tab to ask Finn" : "Return to ask Finn")
                 }
-                if model.running && !chat {
-                    Button("Stop") { model.stop() }.controlSize(.large)
+                if model.running {
+                    Button(action:model.stop) {
+                        Label("Stop",systemImage:"stop.circle").font(.callout.weight(.medium))
+                    }.buttonStyle(.plain).fixedSize()
+                } else if chat && model.query.isEmpty && model.suggestSave && !model.replying {
+                    Button("Save shortcut") { model.search("save this as "); focusInput() }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
                 } else if let hit = model.selected, hit.url?.isFileURL == true {
                     Button("Actions  ⌘K") { model.toggleActions() }.buttonStyle(.plain).foregroundStyle(.secondary).fixedSize()
                 }
@@ -188,6 +193,7 @@ struct LauncherView: View {
                     ForEach(Array(LocalAction.allCases.enumerated()), id: \.offset) { i, action in
                         Button { model.perform(action) } label: {
                             HStack {
+                                if action == .ask, let photo = model.local.chatAvatar { FinnAvatar(image:photo,size:23) }
                                 Text(action.rawValue)
                                 Spacer()
                                 Text(["↩","⌘↩","⌥⌘C","⌘Y",""][i]).opacity(0.7)
@@ -252,7 +258,9 @@ struct LauncherView: View {
     }
 
     @ViewBuilder func icon(_ hit: Hit) -> some View {
-        if let command = hit.command {
+        if (hit.shortcut?.kind == .finn || hit.command?.key == "tasks"), let photo = model.local.chatAvatar {
+            FinnAvatar(image:photo,size:26)
+        } else if let command = hit.command {
             Image(systemName:command.symbol).font(.system(size:20))
         } else if hit.kind == .link {
             Image(systemName:"globe").font(.system(size:20))
@@ -508,7 +516,7 @@ final class LauncherPanel: NSPanel {
         }
         if event.type == .keyDown, firstResponder === self, !pickingFile { focusInput() }
         if event.type == .keyDown && event.modifierFlags.intersection([.command,.shift,.option,.control]) == .command,
-           Int(event.keyCode) == kVK_ANSI_V, model.canAttach, model.pasteAttachment(.general) { return }
+           Int(event.keyCode) == kVK_ANSI_V, model.handlePaste(.general) { return }
         if event.type == .keyDown && event.isARepeat &&
             [kVK_Return,kVK_ANSI_KeypadEnter,kVK_Tab,kVK_Escape].contains(Int(event.keyCode)) { return }
         if event.type == .keyDown, model.card?.kind == .form, model.showingAnswer, let editor = firstResponder as? NSTextView, let field = editor.delegate as? NSTextField, field.placeholderString == "Value", Int(event.keyCode) != kVK_Escape {
@@ -550,8 +558,8 @@ final class LauncherPanel: NSPanel {
             case "v" where event.modifierFlags.contains(.shift): model.openTool("clipboard"); return true
             case "j": model.contextMenu(); return true
             case "o" where model.canAttach: chooseFile(); return true
-            case "v" where !event.modifierFlags.contains(.shift) && model.canAttach:
-                if model.pasteAttachment(.general) { return true }
+            case "v" where !event.modifierFlags.contains(.shift):
+                if model.handlePaste(.general) { return true }
             case "b": model.openTool("tasks"); return true
             case "r" where model.shelf != nil: model.reloadShelf(); return true
             case "r" where model.findMode: model.beginFind(model.query); return true

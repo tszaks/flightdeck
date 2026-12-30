@@ -1,5 +1,16 @@
 import SwiftUI
 
+struct ConversationTurn: Identifiable {
+    let id: UUID
+    let question: String
+    let answer: String
+    let displayText: String
+    let card: Card?
+    let checked: Set<Int>
+    let links: [Hit]
+    let height: CGFloat
+}
+
 final class Model: ObservableObject {
     weak var desk: Desk?
     var local = LocalState()
@@ -10,7 +21,69 @@ final class Model: ObservableObject {
     var pausedDraft = ""
     private var followUpDraft = ""
     private var searchDraft = ""
-    private var previous: (question: String, answer: String, card: Card?, checked: Set<Int>, links: [Hit])?
+    // Transcript is for local display only. Hermes owns the actual session.
+    @Published var transcript: [ConversationTurn] = []
+    @Published var scrollToTurn: UUID?
+    private var previous: ConversationTurn?
+    private var completed = false
+    @Published private(set) var receipts: [UUID:MessagePair] = [:]
+    @Published private(set) var sendingReaction: Set<UUID> = []
+    private static let reactionError = "Couldn’t confirm the Tapback. Check your connection and try again."
+    static let tapbacks = ["❤️","👍","👎","😂","‼️","❓"]
+
+    func syncMessages(_ turn: ConversationTurn, reactingTo outgoing: Bool? = nil, emoji: String? = nil) {
+        guard let session, let service = backend as? ReactionBackend,
+              !sendingReaction.contains(turn.id) else { return }
+        var request = ReactionRequest(session:session,question:turn.question,answer:turn.answer)
+        if let outgoing {
+            guard let pair = receipts[turn.id], let emoji, Self.tapbacks.contains(emoji) else { return }
+            let message = outgoing ? pair.outgoing : pair.incoming
+            request.row = message.id
+            request.emoji = message.user == emoji ? nil : emoji
+            sendingReaction.insert(turn.id)
+        }
+        service.update(request) { [weak self] result in
+            guard let self else { return }
+            self.sendingReaction.remove(turn.id)
+            guard self.session == session,
+                  self.answerID == turn.id || self.transcript.contains(where:{$0.id == turn.id}) else { return }
+            guard let result, result.incoming.id > 0, result.outgoing.id > 0,
+                  result.incoming.id != result.outgoing.id,
+                  self.receipts[turn.id].map({$0.incoming.id == result.incoming.id && $0.outgoing.id == result.outgoing.id}) ?? true
+            else {
+                if outgoing != nil {
+                    self.warning = Self.reactionError
+                    self.resize()
+                }
+                return
+            }
+            self.receipts[turn.id] = result
+            if outgoing != nil && self.warning == Self.reactionError { self.warning = self.settingsWarning }
+            self.resize()
+        }
+    }
+
+
+    private func beginQuestion(_ text: String, continuing: Bool) {
+        previous = nil
+        if continuing, session != nil {
+            if completed {
+                let snapshot = ConversationTurn(id:answerID, question:question, answer:answer,displayText:readingText,
+                    card:card, checked:checked, links:links, height:exchangeHeight)
+                transcript.append(snapshot)
+                previous = snapshot
+            }
+        } else {
+            desk?.archive(self)
+            receipts = [:]
+            transcript = []
+            session = nil
+        }
+        completed = false
+        question = text
+        scrollToTurn = nil
+    }
+
     var canFollowUp: Bool { showingAnswer && !running && control == nil && session != nil }
     var draftText:String { tool == nil ? query : savedDraft }
     @Published private(set) var waitingForFiles = false
@@ -52,8 +125,7 @@ final class Model: ObservableObject {
     }
     func askEverywhere() {
         guard findMode,canSearchConnected else { return }
-        desk?.archive(self)
-        question = "Find · "+query
+        beginQuestion("Find · "+query, continuing:false)
         canSave = false
         lastTool = nil
         tool = nil
@@ -185,15 +257,35 @@ final class Model: ObservableObject {
     var running: Bool { turn != nil }
     var showingAnswer: Bool { !question.isEmpty && (query.isEmpty || replying) && target == nil && attachment == nil && tool == nil }
     var inConversation: Bool { showingAnswer && shelf == nil && !actions && preview == nil }
-    var questionHeight: CGFloat {
-        let font = NSFont.systemFont(ofSize: CGFloat(preferences.textSize + 1), weight: .medium)
-        let width = CGFloat(preferences.width - (suggestSave ? 230 : 135))
-        let height = (question as NSString).boundingRect(with: NSSize(width: width, height: 80),
-            options: [.usesLineFragmentOrigin,.usesFontLeading], attributes: [.font:font]).height
-        return max(26, min(ceil(height) + 2, ceil(font.ascender - font.descender + font.leading) * 2 + 2))
+    var awaitingAnswer: Bool { inConversation && running && answer.isEmpty && card == nil }
+    var currentExchange: ConversationTurn {
+        ConversationTurn(id:answerID,question:question,answer:answer,displayText:readingText,card:card,checked:checked,links:links,height:0)
     }
 
-    var awaitingAnswer: Bool { inConversation && running && answer.isEmpty && card == nil }
+    var bubbleWidth: CGFloat { min(560, CGFloat(preferences.width) * 0.78) }
+
+    private func bubbleHeight(_ text: String) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        if text.utf8.count > 1800 { return 440 }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 2
+        let size = (text as NSString).boundingRect(
+            with: NSSize(width:bubbleWidth - 28,height:440),
+            options:[.usesLineFragmentOrigin,.usesFontLeading],
+            attributes:[.font:NSFont.systemFont(ofSize:CGFloat(preferences.textSize)),.paragraphStyle:paragraph])
+        return ceil(size.height) + 17
+    }
+
+    private var exchangeHeight: CGFloat {
+        var result = bubbleHeight(question)
+        if !answer.isEmpty { result += 10 + bubbleHeight(readingText) }
+        if !links.isEmpty { result += CGFloat(links.count) * 40 }
+        if let card { result += card.kind == .checklist ? 84 + CGFloat(card.rows.count) * 32 : 395 }
+        if control?.choices.isEmpty == false { result += 28 }
+        if !running && !status.isEmpty && status != "Finn" { result += 24 }
+        if running && !answer.isEmpty && status != "Writing…" { result += 28 }
+        return result
+    }
 
     // Only remove whole trailing URL lines that already have an identical action row.
     // Copy, Activity and approval text always retain the original response.
@@ -230,29 +322,17 @@ final class Model: ObservableObject {
         }
         if hasAttachment { return 68 }
         if showingAnswer {
-            if let card {
-                if card.kind == .checklist {
-                    return min(460,232 + CGFloat(card.rows.count)*32)
-                }
-                return 460
+            let base: CGFloat = awaitingAnswer ? 66 : 78
+            func reactionHeight(_ id: UUID) -> CGFloat {
+                guard let pair = receipts[id] else { return 0 }
+                return CGFloat([pair.outgoing,pair.incoming].filter { $0.user != nil || $0.agent != nil }.count) * 10
             }
-            let chrome = questionHeight + 86
-            if awaitingAnswer { return questionHeight + 68 }
-            if answer.isEmpty { return chrome + 27 }
-            let text = readingText
-            if text.utf8.count > 1800 { return 440 }
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = 4
-            let measured = (text as NSString).boundingRect(
-                with: NSSize(width: CGFloat(preferences.width - 74), height: 10000),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: NSFont.systemFont(ofSize: CGFloat(preferences.textSize)),
-                             .paragraphStyle: paragraph])
-            let body = text.isEmpty ? 0 : max(32, ceil(measured.height) + 12)
-            let destinations = links.isEmpty ? 0 : 10 + CGFloat(min(3, links.count)) * 38
-            let statusHeight: CGFloat = running ? (status == "Writing…" ? 0 : 33) : (status == "Finn" ? 0 : 29)
-            let instruction: CGFloat = control?.choices.isEmpty == false ? 26 : 0
-            return min(440, chrome + statusHeight + instruction + body + destinations)
+            var height = exchangeHeight + base + reactionHeight(answerID)
+            for turn in transcript.reversed() {
+                if height >= 440 { break }
+                height += turn.height + 16 + reactionHeight(turn.id)
+            }
+            return min(440, height)
         }
         return rows.isEmpty ? 68 : 81 + CGFloat(rows.count)*rowHeight
     }
@@ -562,8 +642,7 @@ final class Model: ObservableObject {
             if shortcut.kind == .tool { openTool(shortcut.value); return }
             if shortcut.kind == .finn {
                 guard !running, control == nil else { return }
-                desk?.archive(self)
-                question = shortcut.value
+                beginQuestion(shortcut.value, continuing:false)
                 lastTool = nil
                 canSave = false
                 start(text:shortcut.value+(Self.wantsCard(shortcut.value) ? "\n\n"+Card.instruction : ""))
@@ -719,12 +798,21 @@ final class Model: ObservableObject {
             attachmentError("The file changed or disappeared. Remove it and choose it again.")
             return
         }
-        if let temporary = attachment?.temporary, !FileManager.default.fileExists(atPath:temporary.path) {
+        if let staged = attachment?.stagedImage, !staged.current {
             attachmentError("The image is no longer available. Remove it and paste it again.")
             return
         }
         if let captures = attachment?.captures, !captures.allSatisfy(\.current) {
             attachmentError("An attached capture changed. Remove it and choose again.")
+            return
+        }
+        if let attachment, !attachment.captures.allSatisfy({ attachment.trayReferences.contains($0) ||
+            (preferences.results.contains("files") && preferences.allows($0.url)) }) {
+            attachmentError("A screenshot is outside your current search folders. Remove it and choose again.")
+            return
+        }
+        if let refs = attachment?.trayReferences, !refs.isEmpty, !TrayBridge.contains(refs,in:local.trayReader()) {
+            attachmentError("A capture is no longer in Tray or its history is unavailable. Remove it and choose again.")
             return
         }
         if findMode { askEverywhere(); return }
@@ -766,11 +854,7 @@ final class Model: ObservableObject {
         let path = target?.path
         submittedFile = fileTarget
         target = nil
-        desk?.archive(self)
-        if !answer.isEmpty || card != nil {
-            previous = (question,answer,card,checked,links)
-        }
-        question = text
+        beginQuestion(text, continuing:true)
         inFlight = attachment
         attachment = nil
         canSave = path == nil && inFlight == nil && !replying && !Preferences.isCustomization(text)
@@ -804,7 +888,14 @@ final class Model: ObservableObject {
         } else if streamingCard { answer += streamBuffer }
         clearStream()
         if answer.isEmpty, let previous {
-            (question,answer,card,checked,links) = previous
+            if transcript.last?.id == previous.id { transcript.removeLast() }
+            question = previous.question
+            answer = previous.answer
+            card = previous.card
+            checked = previous.checked
+            links = previous.links
+            answerID = previous.id
+            completed = true
         }
         previous = nil
         if answer.isEmpty && card == nil { answer = reason }
@@ -906,11 +997,13 @@ final class Model: ObservableObject {
                     detached ?? (message.isEmpty ? "No answer returned." : message)
                 self.releaseSubmission()
                 if code == 0 {
+                    self.completed = true
                     (self.answer,self.card) = Card.parse(self.answer)
                     self.links = Results.rows(self.answer)
                     if let card = self.card {
                         for link in card.links where !self.links.contains(where:{$0.url == link.url}) { self.links.append(link) }
                     }
+                    if !self.answer.isEmpty { self.syncMessages(self.currentExchange) }
                     if self.canSave { self.suggestSave = self.local.habits.repeated(self.question) }
                 }
             }
@@ -1002,6 +1095,9 @@ final class Model: ObservableObject {
         links = []
         session = nil
         question = ""
+        transcript = []
+        receipts = [:]
+        completed = false
         answer = ""
         status = ""
     }

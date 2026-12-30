@@ -84,7 +84,7 @@ extension Tests {
         m.search("Next task")
         m.ask()
         check(
-            desk.models.contains(where: { $0.card?.kind == .checklist && $0.checked == [1] }),
+            m.transcript.last?.card?.kind == .checklist && m.transcript.last?.checked == [1],
             "preserve checklist progress")
         m.stop()
         m.openTool("memory")

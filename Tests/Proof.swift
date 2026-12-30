@@ -65,6 +65,20 @@ enum Proof {
         try render(greeting,"greeting")
         fake.events.last?(.result("Doing well. How’s your day going?", "hello", 0))
         try render(greeting,"greeting-reply")
+        greeting.replying = true
+        greeting.search("Pretty good. Want to plan a run?")
+        greeting.ask()
+        try render(greeting,"thread-working")
+        fake.events.last?(.result("Absolutely. How much time do you have?", "hello", 0))
+        greeting.replying = true
+        greeting.search("Half an hour")
+        greeting.ask()
+        fake.events.last?(.result("Five minutes easy, twenty at a steady pace, then five to cool down.", "hello", 0))
+        greeting.syncMessages(greeting.transcript[1],reactingTo:false,emoji:"❤️")
+        try render(greeting,"thread")
+        greeting.preferences.width = 520
+        greeting.preferences.textSize = 22
+        try render(greeting,"thread-compact")
         let short = Model(index:[],backend:fake,files:FakeFiles())
         short.search("What is the capital of Japan?")
         short.ask()

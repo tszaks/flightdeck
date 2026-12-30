@@ -1,4 +1,4 @@
-"""Only for a detached Hermes turn. No chat submission or shell evaluation."""
+"""Bound Hermes control replies and message reactions. No chat submission or shell evaluation."""
 import asyncio
 import json
 import sys
@@ -32,7 +32,68 @@ def card(prompt):
                 message=text, choices=choices)
 
 
+TAPBACKS = ("❤️", "👍", "👎", "😂", "‼️", "❓")
+
+
+def receipt(row):
+    row_id = row.get("row_id")
+    if type(row_id) is not int or row_id <= 0:
+        raise ValueError()
+    result = {"id": row_id}
+    for entry in (row.get("display_metadata") or {}).get("reactions", []):
+        author, glyph = entry.get("author"), entry.get("emoji")
+        if author in ("user", "agent") and isinstance(glyph, str) and 0 < len(glyph) <= 16:
+            result[author] = glyph
+    return result
+
+
+async def tapback(client, request):
+    sid, question, answer = request["session"], request["question"], request["answer"]
+    if not all(isinstance(s, str) and s.strip() for s in (sid, question, answer)):
+        raise ValueError()
+    resumed = await client.rpc("session.resume", session_id=sid)
+    if resumed.get("stored_session_id") != sid:
+        raise ValueError()
+    rows = (await client.rpc("session.history", session_id=sid))["messages"]
+    # Never guess at the newest reply. Pin both sides of a verified exchange.
+    target = request.get("row")
+    if target is not None and (type(target) is not int or target <= 0):
+        raise ValueError()
+    pairs = []
+    user = None
+    for row in rows:
+        if row.get("role") == "user":
+            user = row
+        elif user and row.get("role") == "assistant" and row.get("text", "").strip() == answer.strip():
+            text, q = user.get("text", "").strip(), question.strip()
+            if text == q or text.startswith(q + "\n") or text.endswith("\n" + q):
+                if target is None or target in (user.get("row_id"), row.get("row_id")):
+                    pairs.append((user, row))
+    if len(pairs) != 1:
+        raise ValueError()
+    outgoing, incoming = map(receipt, pairs[0])
+    if target is not None:
+        desired = request.get("emoji")
+        if desired is not None and desired not in TAPBACKS:
+            raise ValueError()
+        item = incoming if target == incoming["id"] else outgoing
+        if item.get("user") != desired:
+            result = await client.rpc("message.react", session_id=sid, row_id=target,
+                                      emoji=desired, author="user")
+            if result.get("row_id") != target:
+                raise ValueError()
+            updated = receipt(dict(row_id=target,display_metadata=dict(reactions=result["reactions"])))
+            if updated.get("user") != desired:
+                raise ValueError()
+            item.clear()
+            item.update(updated)
+    emit(type="result", exit_code=0, text=json.dumps(dict(outgoing=outgoing,incoming=incoming)))
+
+
 async def handle(client, request):
+    if request.get("operation") == "tapback":
+        await asyncio.wait_for(tapback(client, request), timeout=15)
+        return
     # Bound the handshake independently of the time a resumed task may take.
     pending = await asyncio.wait_for(negotiate(client, request), timeout=15)
     if "control" not in request:

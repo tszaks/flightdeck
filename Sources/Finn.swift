@@ -179,3 +179,43 @@ struct Hermes: FinnBackend {
         return { if child.isRunning { child.terminate() } }
     }
 }
+struct MessageReceipt: Codable, Equatable {
+    let id: Int
+    var user: String?
+    var agent: String?
+}
+
+struct MessagePair: Codable, Equatable {
+    let outgoing: MessageReceipt
+    let incoming: MessageReceipt
+}
+
+struct ReactionRequest: Encodable {
+    let operation = "tapback"
+    let session: String
+    let question: String
+    let answer: String
+    var row: Int?
+    var emoji: String?
+}
+
+// Separate from the approval channel. This cannot submit a prompt or grant permission.
+protocol ReactionBackend {
+    func update(_ request: ReactionRequest, completion: @escaping (MessagePair?) -> Void)
+}
+
+extension Hermes: ReactionBackend {
+    func update(_ request: ReactionRequest, completion: @escaping (MessagePair?) -> Void) {
+        guard let script = Bundle.main.url(forResource:"controls",withExtension:"py"),
+              let input = try? JSONEncoder().encode(request) else { completion(nil); return }
+        let python = URL(fileURLWithPath:NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
+        var finished = false
+        do {
+            _ = try launch(python,["-IB",script.path],input:input) { event in
+                guard !finished, case .result(let text,_,let code) = event else { return }
+                finished = true
+                completion(code == 0 ? try? JSONDecoder().decode(MessagePair.self,from:Data(text.utf8)) : nil)
+            }
+        } catch { completion(nil) }
+    }
+}
