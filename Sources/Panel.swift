@@ -100,7 +100,7 @@ struct LauncherView: View {
             return "Filter " + tool.title.lowercased()
         }
         if model.hasAttachment { return "What would you like to know?" }
-        if model.inConversation || model.replying { return "Message Finn" }
+        if model.inConversation || model.replying { return model.viaMessages ? "iMessage Finn" : "Message Finn" }
         if model.showsFirstLaunchHints { return "Search your Mac" }
         return model.canFollowUp ? "Message Finn" : "Search"
     }
@@ -254,6 +254,7 @@ struct LauncherView: View {
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .task(id: model.watchedSession) { await model.watchReplies() }
             .overlay { if dragActive && model.canAttach { RoundedRectangle(cornerRadius:25).strokeBorder(model.preferences.color,lineWidth:2).allowsHitTesting(false) } }
             .onDrop(of:[UTType.fileURL],isTargeted:$dragActive,perform:model.dropFiles)
     }

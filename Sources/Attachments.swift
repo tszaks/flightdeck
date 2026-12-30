@@ -33,7 +33,7 @@ struct FileTarget {
 }
 
 extension Model {
-    var canAttach: Bool { !running && control == nil && tool == nil && !actions && preview == nil }
+    var canAttach: Bool { !viaMessages && !running && control == nil && tool == nil && !actions && preview == nil }
 
     func attachmentError(_ message: String) {
         warning = message

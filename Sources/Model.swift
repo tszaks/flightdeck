@@ -162,6 +162,9 @@ final class Model: ObservableObject {
 
 
     private(set) var sharedHome = false
+    @Published private(set) var viaMessages = false
+    private var lastObservedRow = 0
+    @Published private(set) var waitingOnPhone = false
     @Published private var restoringHistory = false
     @Published private var historyUnavailable = false
 
@@ -183,7 +186,13 @@ final class Model: ObservableObject {
                 self.historyUnavailable = true
                 return
             }
+            if self.viaMessages && result.imessage != true {
+                self.historyUnavailable = true
+                return
+            }
+            self.lastObservedRow = result.lastRow ?? 0
             self.sharedHome = result.source == "photon"
+            self.viaMessages = self.sharedHome && result.imessage == true
             self.session = result.session
             var pairs: [UUID:MessagePair] = [:]
             var history = result.turns.map { item in
@@ -197,11 +206,13 @@ final class Model: ObservableObject {
                 return ConversationTurn(id:id, question:item.question, answer:answer, displayText:answer,
                     card:card, checked:[], links:links, height:self.bubbleHeight(item.question) + self.bubbleHeight(answer) + 10)
             }
-            let last = history.popLast()
+            let pending = self.viaMessages ? result.pendingText : nil
+            self.waitingOnPhone = pending != nil
+            let last = pending == nil ? history.popLast() : nil
             self.receipts = pairs
             self.transcript = history
             self.answerID = last?.id ?? UUID()
-            self.question = last?.question ?? ""
+            self.question = pending ?? last?.question ?? ""
             self.answer = last?.answer ?? ""
             self.status = last == nil ? "" : "Finn"
             self.card = last?.card
@@ -209,6 +220,7 @@ final class Model: ObservableObject {
             self.linkIndex = 0
             self.checked = []
             self.completed = last != nil
+            if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
     }
 
@@ -450,7 +462,7 @@ final class Model: ObservableObject {
         if let card { result += card.kind == .checklist ? 84 + CGFloat(card.rows.count) * 32 : 395 }
         if control?.choices.isEmpty == false { result += 28 }
         if !running && !status.isEmpty && status != "Finn" { result += 24 }
-        if showsProgressDots { result += 38 }
+        if showsProgressDots || waitingOnPhone { result += 38 }
         return result
     }
 
@@ -1038,7 +1050,7 @@ final class Model: ObservableObject {
             return
         }
         guard tool == nil,!query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
-        if running && replying {
+        if waitingOnPhone || (running && replying) {
             warning = Self.waitForReply
             resize()
             return
@@ -1075,6 +1087,10 @@ final class Model: ObservableObject {
         }
         if target == nil && attachment == nil, let key = Self.saveKey(text) {
             saveShortcut(key)
+            return
+        }
+        if viaMessages && hasAttachment {
+            attachmentError("Send attachments directly in Messages.")
             return
         }
         let path = target?.path
@@ -1233,6 +1249,14 @@ final class Model: ObservableObject {
                 }
                 if self.closed != nil { self.scheduleExpiry(from: Date()) }
                 self.status = detached != nil ? "Input required" : code == 0 ? "Finn" : "Hermes"
+                if code == 4 && self.viaMessages && pending == nil {
+                    self.releaseSubmission()
+                    self.previous = nil
+                    self.status = ""
+                    self.answer = ""
+                    self.warning = message
+                    break
+                }
                 if code != 0 && pending == nil && detached == nil {
                     self.recoverDraft(message.isEmpty ? "Hermes stopped unexpectedly." : message)
                     break
@@ -1266,7 +1290,8 @@ final class Model: ObservableObject {
                 stop = try backend.respond(session:session, control:pending, reply:text, receive:receive)
             } else if sharedHome, let text {
                 guard let service = backend as? HomeSender, let session else { throw CocoaError(.fileReadUnknown) }
-                stop = try service.sendHome(text, session:session, receive:receive)
+                // Never put hidden vocabulary, settings context or private file paths on iMessage.
+                stop = try service.sendHome(viaMessages ? question : text, session:session, viaMessages:viaMessages, receive:receive)
             } else if let text {
                 stop = try backend.run(text,session:session,receive:receive)
             } else { throw CocoaError(.fileNoSuchFile) }
@@ -1401,5 +1426,29 @@ final class Model: ObservableObject {
         if question.isEmpty && tool == nil && query.isEmpty { search("") }
         activity()
         resize()
+    }
+}
+
+extension Model {
+    var watchedSession: String? {
+        guard viaMessages, !hidden, !running, control == nil, !restoringHistory, !historyUnavailable,
+              inConversation || composingFirstMessage else { return nil }
+        return session
+    }
+
+    @MainActor func watchReplies() async {
+        guard backend is Hermes, let id = watchedSession else { return }
+        let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes/profiles/finn/state.db")
+        var latest = max(lastObservedRow, receipts[answerID]?.incoming.id ?? 0)
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard let row = await Hermes.latestReply(in: db, session: id) else { continue }
+            guard !Task.isCancelled, watchedSession == id else { return }
+            if row > latest {
+                latest = row
+                lastObservedRow = row
+                restoreThread(id)
+            }
+        }
     }
 }

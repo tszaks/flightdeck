@@ -475,7 +475,7 @@ extension Tests {
         backend.readHistory = { _, callback in resolve = callback }
         let pair = MessagePair(outgoing:.init(id:1),incoming:.init(id:2))
         func phone(_ answer: String) -> ThreadHistory {
-            ThreadHistory(session:"dm",source:"photon",turns:[.init(question:"from phone",answer:answer,pair:pair)])
+            ThreadHistory(session:"dm",source:"photon",turns:[.init(question:"from phone",answer:answer,pair:pair)], imessage:true)
         }
         desk.messageFinn()
         let thread = desk.active
@@ -483,9 +483,13 @@ extension Tests {
         thread.enter()
         check(backend.questions.isEmpty && backend.homeSends.isEmpty, "cannot send before home verification")
         resolve?(phone("today"))
+        check(thread.watchedSession == "dm" && !thread.canAttach, "watch visible linked text chat")
+        thread.definitions = [Definition(term:"tomorrow",meaning:"private value")]
         check(thread.query == "and tomorrow?" && thread.answer == "today", "home sync preserves draft")
         thread.enter()
-        check(backend.questions.isEmpty && backend.homeSends == ["and tomorrow?"], "same DM receives just the follow-up")
+        check(backend.sentAsMessage && backend.questions.isEmpty && backend.homeSends == ["and tomorrow?"],
+              "linked message never includes hidden context or a second submit")
+        check(thread.watchedSession == nil, "active send owns the incoming response")
         backend.events.last?(.result("yes", "dm", 0))
         desk.newTask()
         desk.messageFinn()

@@ -318,7 +318,91 @@ def thread_history(db, sid, home=None):
             turns.append(dict(question=question, answer=text,
                               pair=dict(outgoing=metadata(user), incoming=metadata(row))))
             user = None
-    return dict(session=sid, source="photon" if home else session[1], turns=turns)
+    data = dict(session=sid, source="photon" if home else session[1], turns=turns)
+    if home:
+        if user and str(user[6]).startswith("spc-"):
+            data["pendingText"] = user[2]
+        data["lastRow"] = db.execute(
+            "SELECT max(id) FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant') "
+            "AND display_kind IS NULL AND tool_calls IS NULL", (sid,)).fetchone()[0]
+    return data
+
+
+def messages_link():
+    import stat
+    path = Path.home() / "Library/Application Support/Flightdeck/FinnMessages.json"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+        raise ValueError()
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def apple_send(chat, text=None):
+    import subprocess
+    # AppleScript is constant. Message and recipient travel only over stdin.
+    script = Path(__file__).with_name("SendMessage.applescript")
+    packet = json.dumps(dict(handle=chat.split(";", 2)[2], mode="check" if text is None else "send",
+                             text=text or "")).encode()
+    try:
+        task = subprocess.run(["/usr/bin/osascript", str(script)], input=packet,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+        return task.stdout.decode("ascii", errors="replace").strip() if not task.returncode else "unknown"
+    except subprocess.TimeoutExpired:
+        return "unknown"
+
+
+def message_exchange(db, request, link, home, send, attempts=180):
+    import time
+    sid, text = request["session"], request["text"]
+    chat = (link or {}).get("chat", "")
+    if (not sid or not home or not text.strip() or not re.fullmatch(r"(?:any|iMessage);-;\+[1-9]\d{6,14}", chat)
+            or link["home"] != home or chat.split(";")[2] == home.split(";")[-1]
+            or home_session(db, home) != sid):
+        emit(type="result", exit_code=1, text="Couldn’t verify Finn’s iMessage conversation. Nothing sent.")
+        return
+    # Only a native echo newer than this point can own the incoming reply.
+    after = db.execute("SELECT coalesce(max(id),0) FROM messages WHERE session_id=?", (sid,)).fetchone()[0]
+    outcome = send(chat, text)
+    if outcome in ("denied", "unavailable", "mismatch"):
+        reason = ("Allow Flightdeck to control Messages in Privacy & Security → Automation."
+                  if outcome == "denied" else "Couldn’t reach Finn’s iMessage address. Check Messages.")
+        emit(type="result", exit_code=1, text=reason)
+        return
+    if outcome == "accepted":
+        emit(type="delivered")
+        matched = False
+        try:
+            for attempt in range(attempts):
+                if attempt:
+                    time.sleep(1)
+                if home_session(db, home) != sid:
+                    break
+                rows = db.execute("""
+                    SELECT id, role, content, platform_message_id, finish_reason
+                    FROM messages WHERE session_id=? AND id>? AND active=1 AND display_kind IS NULL
+                    AND role IN ('user','assistant') AND tool_calls IS NULL ORDER BY id""", (sid, after)).fetchall()
+                for after, role, body, native_id, finish in rows:
+                    if role == 'user':
+                        matched = (isinstance(body, str) and str(native_id).startswith("spc-") and
+                                   visible_prompt(body, native_id).strip() == text.strip())
+                    elif matched and finish in (None,"stop","end_turn") and body and body.strip() != "[SILENT]":
+                        emit(type="result", exit_code=0, session_id=sid, text=body)
+                        return
+        except Exception:
+            pass
+    emit(type="result", exit_code=4, text="Check Messages before retrying. No second copy was sent.")
+
+
+def send_imessage(request):
+    import sqlite3
+    from contextlib import closing
+    path = Path.home() / ".hermes/profiles/finn/state.db"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only=ON")
+        message_exchange(db, request, messages_link(), configured_home(), apple_send)
 
 
 def read_thread(sid):
@@ -327,9 +411,12 @@ def read_thread(sid):
     path = Path.home() / ".hermes/profiles/finn/state.db"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
         home = configured_home()
         if home:
             data = thread_history(db, home_session(db, home), home)
+            if data:
+                data["imessage"] = messages_link() is not None
         elif sid:
             data = thread_history(db, sid)
         else:
@@ -350,6 +437,19 @@ def read_messages():
 
 async def main():
     request = json.load(sys.stdin)
+    if request.get("operation") == "check-link":
+        link = messages_link()
+        if not link or not current_home() or link["home"] != configured_home():
+            raise ValueError()
+        status = apple_send(link["chat"])
+        emit(type="result", exit_code=0 if status == "verified" else 1, text=status)
+        return
+    if request.get("operation") == "send-imessage":
+        try:
+            send_imessage(request)
+        except Exception:
+            emit(type="result", exit_code=4, text="Couldn’t confirm delivery. Check Messages before retrying.")
+        return
     if request.get("operation") == "thread-history":
         read_thread(request["session"])
         return

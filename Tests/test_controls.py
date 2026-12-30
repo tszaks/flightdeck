@@ -379,3 +379,89 @@ class SharedHome(unittest.IsolatedAsyncioTestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             await send_home(Client(),dict(session=home["session"],text="and then?"),lambda:"dm")
         self.assertEqual([t["answer"] for t in thread_history(db, "dm", "home")["turns"]],["Monday","Tuesday"])
+
+class MessagesDelivery(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE sessions(id,source,created_source,chat_type,chat_id,profile_name,hidden,archived,end_reason);
+            INSERT INTO sessions VALUES ('dm','photon','photon','dm','any;-;+10000000001','finn',0,0,NULL);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id,role,content,display_metadata,display_kind,
+                                  active,tool_calls,finish_reason,platform_message_id);
+        """)
+        self.link = dict(home="+10000000001", chat="any;-;+10000000002")
+        self.req = dict(session="dm", text='hi "Finn"\nagain')
+        self.sent = []
+
+    def run_send(self, send):
+        from controls import message_exchange
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            message_exchange(self.db,self.req,self.link,"+10000000001",send,attempts=1)
+        return [json.loads(s) for s in out.getvalue().splitlines()]
+
+    def test_once_and_same_thread_only(self):
+        def accept(chat, text):
+            self.sent.append((chat,text))
+            self.db.execute("INSERT INTO messages VALUES (1,'dm','user',?,NULL,NULL,1,NULL,NULL,'spc-1')",
+                            ('[Wed Dec 30, 2:14 PM · last message just now] '+text,))
+            self.db.execute("INSERT INTO messages VALUES (2,'other','assistant','wrong',NULL,NULL,1,NULL,'stop',NULL)")
+            self.db.execute("INSERT INTO messages VALUES (3,'dm','assistant','right',NULL,NULL,1,NULL,'stop',NULL)")
+            return "accepted"
+        frames = self.run_send(accept)
+        self.assertEqual(self.sent,[(self.link['chat'],self.req['text'])])
+        self.assertEqual(frames[-1]["text"],"right")
+        self.assertEqual(frames[-1]["session_id"],"dm")
+
+    def test_mismatched_home_self_group_and_stale_session(self):
+        for bad in (dict(home="other"),dict(chat="any;-;+10000000001"),dict(chat="any;+;group")):
+            original = self.link
+            self.link = dict(original,**bad)
+            self.assertEqual(self.run_send(lambda *a:self.sent.append(a))[-1]["exit_code"],1)
+            self.link = original
+        self.req["session"] = "unrelated"
+        self.assertEqual(self.run_send(lambda *a:self.sent.append(a))[-1]["exit_code"],1)
+        self.assertEqual(self.sent,[])
+
+    def test_refusal_or_timeout_never_replays(self):
+        for status, code in (("denied",1),("unknown",4),("accepted",4)):
+            def send(*args):
+                self.sent.append(args)
+                return status
+            self.assertEqual(self.run_send(send)[-1]["exit_code"],code)
+        self.assertEqual(len(self.sent),3)
+
+    def test_probe_has_no_body_and_send_data_stays_off_command_line(self):
+        from unittest.mock import patch
+        from controls import apple_send
+        import subprocess
+        with patch("subprocess.run",return_value=subprocess.CompletedProcess([],0,b"verified\n")) as run:
+            self.assertEqual(apple_send(self.link["chat"]),"verified")
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["mode"], "check")
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["text"], "")
+            apple_send(self.link["chat"],self.req["text"])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["text"], self.req["text"])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["mode"], "send")
+            self.assertNotIn(self.req["text"], str(run.call_args.args))
+            self.assertNotIn(self.link["chat"].split(";")[-1], str(run.call_args.args))
+
+    def test_unrelated_message_never_completes_our_send(self):
+        def send(*args):
+            self.db.executescript("""
+                INSERT INTO messages VALUES (1,'dm','user','other',NULL,NULL,1,NULL,NULL,'spc-1'),
+                   (2,'dm','assistant','wrong',NULL,NULL,1,NULL,'stop',NULL);
+            """)
+            return "accepted"
+        self.assertEqual(self.run_send(send)[-1]["exit_code"],4)
+
+    def test_watch_pending_phone_text(self):
+        from controls import thread_history
+        self.db.execute("INSERT INTO messages VALUES (1,'dm','user','hi',NULL,NULL,1,NULL,NULL,'spc-1')")
+        history = thread_history(self.db,"dm",self.link["home"])
+        self.assertEqual((history["pendingText"], history["lastRow"]),("hi",1))
+        self.db.execute("INSERT INTO messages VALUES (2,'dm','assistant','hey',NULL,NULL,1,NULL,'stop',NULL)")
+        history = thread_history(self.db,"dm",self.link["home"])
+        self.assertNotIn("pendingText", history)
+        self.assertEqual(history["lastRow"],2)

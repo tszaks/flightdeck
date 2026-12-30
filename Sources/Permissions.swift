@@ -39,7 +39,7 @@ final class AccessCenter: NSObject, ObservableObject {
     private var bluetooth: CBCentralManager?
     private let spot = Spot.installed()
     @Published var includeOthers = false
-    var targets: [(String,String)] { (TabRecord.sources(includeOthers:includeOthers) + Player.allCases.map { ($0.name,$0.rawValue) })
+    var targets: [(String,String)] { (TabRecord.sources(includeOthers:includeOthers) + [("Messages","com.apple.MobileSMS")] + Player.allCases.map { ($0.name,$0.rawValue) })
         .filter { (spot == nil || $0.1 != Player.spotify.rawValue) && NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.1) != nil }
     }
 
@@ -176,7 +176,7 @@ struct PermissionView: View {
                 }
                 Section("Automation · open each app before requesting") {
                     ForEach(center.targets, id: \.1) { name, id in
-                        row(name, Player(rawValue:id) != nil ? "Playback controls" : "List and switch tabs", "Automation")
+                        row(name, name == "Messages" ? "Text Finn from Flightdeck" : Player(rawValue:id) != nil ? "Playback controls" : "List and switch tabs", "Automation")
                     }
                 }
             }.formStyle(.grouped)

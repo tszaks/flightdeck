@@ -35,6 +35,7 @@ final class FakeFinn: FinnBackend, ReactionBackend {
     var unavailable = false
     var questions = [String]()
     var homeSends = [String]()
+    var sentAsMessage = false
     var readHistory: ((String, @escaping (ThreadHistory?) -> Void) -> Void)?
     var pending: Control?
     var replies = [String]()
@@ -291,8 +292,9 @@ extension FakeFinn: ThreadReader, HomeSender {
         }.sorted { $0.pair.incoming.id < $1.pair.incoming.id }
         completion(ThreadHistory(session:session, source:"cli", turns:turns))
     }
-    func sendHome(_ text: String, session: String, receive: @escaping (Event) -> Void) throws -> () -> Void {
+    func sendHome(_ text: String, session: String, viaMessages: Bool, receive: @escaping (Event) -> Void) throws -> () -> Void {
         guard !unavailable, session == "dm", pending == nil else { throw CocoaError(.fileReadUnknown) }
+        sentAsMessage = viaMessages
         homeSends.append(text)
         events.append(receive)
         return { self.stops += 1 }

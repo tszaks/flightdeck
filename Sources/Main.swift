@@ -107,6 +107,14 @@ final class Launcher: NSObject, NSApplicationDelegate {
             panel.model.showFirstLaunchHints()
             panel.showPanel()
         }
+        if CommandLine.arguments.contains("--check-messages-link") {
+            let service = Hermes()
+            service.history("") { result in
+                print("Linked history available: \(result?.imessage == true)")
+                fflush(stdout)
+                if result?.imessage == true { service.checkMessagesLink() }
+            }
+        }
         if CommandLine.arguments.contains("--check-aside") {
             TabRecord.read(includeOthers:false) { rows in
                 print("Aside tabs returned: \(rows.filter{$0.detail == "Aside"}.count)")

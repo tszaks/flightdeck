@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 struct Control: Codable, Equatable {
     let kind: String
@@ -256,18 +257,34 @@ struct ThreadHistory: Decodable {
     let session: String
     let source: String
     let turns: [Turn]
+    var imessage: Bool? = nil
+    var pendingText: String? = nil
+    var lastRow: Int? = nil
 }
 
 protocol HomeSender {
-    func sendHome(_ text: String, session: String, receive: @escaping (Event) -> Void) throws -> () -> Void
+    func sendHome(_ text: String, session: String, viaMessages: Bool, receive: @escaping (Event) -> Void) throws -> () -> Void
 }
 
 extension Hermes: HomeSender {
-    func sendHome(_ text: String, session: String, receive: @escaping (Event) -> Void) throws -> () -> Void {
+    func checkMessagesLink() {
+        guard let script = Bundle.main.url(forResource:"controls", withExtension:"py") else { return }
+        let python = URL(fileURLWithPath:NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
+        var done = false
+        _ = try? launch(python, ["-IB",script.path],input:Data(#"{"operation":"check-link"}"#.utf8)) { event in
+            guard !done, case .result(let value,_,_) = event else { return }
+            done = true
+            let status = ["verified","denied","mismatch","unavailable","unknown"].contains(value) ? value : "failed"
+            print("Messages recipient check: " + status)
+            fflush(stdout)
+        }
+    }
+
+    func sendHome(_ text: String, session: String, viaMessages: Bool, receive: @escaping (Event) -> Void) throws -> () -> Void {
         guard let script = Bundle.main.url(forResource:"controls", withExtension:"py") else {
             throw CocoaError(.fileNoSuchFile)
         }
-        let input = try JSONEncoder().encode(["operation":"send-home", "session":session, "text":text])
+        let input = try JSONEncoder().encode(["operation":viaMessages ? "send-imessage" : "send-home", "session":session, "text":text])
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         return try launch(python, ["-IB",script.path], input:input, receive:receive)
     }
@@ -300,5 +317,28 @@ extension Hermes: ThreadReader {
                 }
             }
         } catch { completion(nil) }
+    }
+}
+
+// Only watch the active DM while it is visible. The full transcript reader
+// rechecks the home binding before returning any message content.
+extension Hermes {
+    static func latestReply(in database: URL, session: String) async -> Int? {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = """
+            SELECT max(id) FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant')
+            AND display_kind IS NULL AND tool_calls IS NULL
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK else { return nil }
+        return session.withCString { value in
+            guard sqlite3_bind_text(statement,1,value,-1,nil) == SQLITE_OK,
+                  sqlite3_step(statement) == SQLITE_ROW else { return nil }
+            defer { sqlite3_clear_bindings(statement) }
+            return Int(sqlite3_column_int64(statement,0))
+        }
     }
 }

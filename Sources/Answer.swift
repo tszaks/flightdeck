@@ -542,7 +542,7 @@ struct Conversation: View {
                 HStack(alignment: .bottom, spacing: 10) {
                     FinnAvatar(image: model.local.chatAvatar)
                     VStack(alignment: .leading, spacing: 6) {
-                        if current && model.awaitingAnswer {
+                        if current && (model.awaitingAnswer || model.waitingOnPhone) {
                             TypingBubble(active: !model.hidden).help(model.status)
                         } else if current && !model.running && model.status != "Finn" && !model.status.isEmpty
                         {
