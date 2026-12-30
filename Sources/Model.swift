@@ -162,11 +162,121 @@ final class Model: ObservableObject {
     }
 
 
+    // A linked chat has one native handoff at a time, independent of Finn's
+    // response. Only explicit sends enter this in-memory queue.
+    struct Outgoing: Identifiable {
+        let id: UUID
+        let session: String
+        let text: String
+        let photos: [TrayAsset]
+        let context: Attachment?
+        let bubble: ConversationTurn
+        var submitted = false
+        var issue: String?
+    }
+    @Published private(set) var outbox: [Outgoing] = []
+    private var handingOff: UUID?
+    var waitingBelowMessages: Bool { waitingOnPhone || outbox.contains { $0.issue == nil } }
+
+    private func sendMessage() {
+        guard let session, control == nil, pendingReply == nil, !running else { return }
+        let photos = outgoingImages
+        if hasAttachment && (photos.isEmpty || !photos.allSatisfy({ $0.current && Self.photoExtensions.contains($0.url.pathExtension.lowercased()) })) {
+            attachmentError("Choose an available image for iMessage.")
+            return
+        }
+        let id = UUID()
+        let bubble = ConversationTurn(id:id, question:query, answer:"", displayText:"", card:nil,
+            checked:[], links:[], height:bubbleHeight(query) + CGFloat(photos.count)*190, images:photos.map { $0.url })
+        outbox.append(Outgoing(id:id, session:session, text:query, photos:photos, context:attachment, bubble:bubble))
+        attachment = nil
+        replying = true
+        search("")
+        handOffNext()
+    }
+
+    private func handOffNext() {
+        guard handingOff == nil, let next = outbox.first(where: { !$0.submitted && $0.issue == nil }) else { return }
+        let id = next.id
+        handingOff = id
+        let tray = next.context?.trayReferences ?? []
+        guard viaMessages, next.session == session, control == nil, pendingReply == nil,
+              let sender = backend as? HomeSender, next.photos.allSatisfy(\.current),
+              tray.isEmpty || TrayBridge.contains(tray,in:local.trayReader()) else {
+            finishMessage(id, failure:"Couldn’t verify the conversation or attachment. Nothing sent.")
+            return
+        }
+        do {
+            _ = try sender.sendHome(next.text, session:next.session, viaMessages:true, images:next.photos) { [weak self] event in
+                guard let self else { return }
+                switch event {
+                case .delivered:
+                    self.finishMessage(id)
+                case .result(let reason, _, let code):
+                    if code == 0 { self.finishMessage(id) }
+                    else { self.finishMessage(id, failure: reason, uncertain: code != 1) }
+                default: break
+                }
+            }
+        } catch {
+            finishMessage(id, failure:"Couldn’t start Messages. Nothing sent.")
+        }
+    }
+
+    private func finishMessage(_ id: UUID, failure: String? = nil, uncertain: Bool = false) {
+        if handingOff == id { handingOff = nil }
+        defer { handOffNext() }
+        guard let i = outbox.firstIndex(where: { $0.id == id }) else { return }
+        if let failure {
+            guard outbox[i].issue == nil else { return }
+            if !uncertain && !outbox[i].submitted && query.isEmpty && !hasAttachment && tool == nil && !hidden {
+                editUnsentMessage(id)
+            } else {
+                outbox[i].issue = uncertain ? "Check Messages" : "Not sent"
+                outbox[i].submitted = uncertain
+            }
+            warning = failure
+            resize()
+        } else if !outbox[i].submitted && outbox[i].issue == nil {
+            outbox[i].submitted = true
+            DispatchQueue.main.asyncAfter(deadline:.now()+180) { [weak self] in
+                guard let self, let index = self.outbox.firstIndex(where: { $0.id == id }) else { return }
+                self.outbox[index].issue = "Check Messages"
+                self.resize()
+            }
+        }
+    }
+
+    func editUnsentMessage(_ id: UUID) {
+        guard let index = outbox.firstIndex(where: { $0.id == id && !$0.submitted }),
+              query.isEmpty, !hasAttachment, control == nil, tool == nil else { return }
+        let failed = outbox.remove(at:index)
+        attachment = failed.context
+        replying = true
+        search(failed.text)
+        NotificationCenter.default.post(name:.focusSearch,object:nil)
+    }
+
+    private func reconcile(_ result: ThreadHistory) {
+        guard !outbox.isEmpty else { return }
+        func echo(_ row: Int?, _ text: String, _ count: Int) {
+            guard let row, row > lastObservedRow,
+                  let i = outbox.firstIndex(where: { entry in
+                      guard entry.submitted || entry.id == handingOff else { return false }
+                      let caption = entry.text.trimmingCharacters(in:.whitespacesAndNewlines)
+                      if caption.isEmpty { return count > 0 && (text.isEmpty || text == "(attachment)") }
+                      return caption == text.trimmingCharacters(in:.whitespacesAndNewlines)
+                  }) else { return }
+            outbox.remove(at:i).context?.remove()
+        }
+        for turn in result.turns { echo(turn.userRow ?? turn.pair?.outgoing.id, turn.question, turn.images?.count ?? 0) }
+        if let pending = result.pendingText { echo(result.pendingRow, pending, result.pendingImages?.count ?? 0) }
+    }
+
     private(set) var sharedHome = false
     @Published private(set) var viaMessages = false
     private var lastObservedRow = 0
     @Published private(set) var currentImages: [URL?] = []
-    private var sendingImages = [TrayAsset]()
     @Published private(set) var waitingOnPhone = false
     @Published private var restoringHistory = false
     @Published private var historyUnavailable = false
@@ -185,7 +295,7 @@ final class Model: ObservableObject {
             }
             guard !result.session.isEmpty else { return }
             // Drafts and attachments belong to the conversation they were composed in.
-            if let old = self.session, old != result.session, !self.query.isEmpty || self.hasAttachment {
+            if let old = self.session, old != result.session, !self.query.isEmpty || self.hasAttachment || !self.outbox.isEmpty {
                 self.historyUnavailable = true
                 return
             }
@@ -193,6 +303,7 @@ final class Model: ObservableObject {
                 self.historyUnavailable = true
                 return
             }
+            self.reconcile(result)
             self.lastObservedRow = result.lastRow ?? 0
             self.sharedHome = result.source == "photon"
             self.viaMessages = self.sharedHome && result.imessage == true
@@ -433,7 +544,7 @@ final class Model: ObservableObject {
         return rows.indices.contains(selection) ? rows[selection] : nil
     }
     var running: Bool { turn != nil }
-    var showingAnswer: Bool { (!question.isEmpty || (sharedHome && !answer.isEmpty)) && (query.isEmpty || replying) && (viaMessages || (target == nil && attachment == nil)) && tool == nil }
+    var showingAnswer: Bool { (!question.isEmpty || !outbox.isEmpty || (sharedHome && !answer.isEmpty)) && (query.isEmpty || replying) && (viaMessages || (target == nil && attachment == nil)) && tool == nil }
     var composingFirstMessage: Bool {
         replying && question.isEmpty && !showingAnswer && tool == nil && (!hasAttachment || viaMessages) && shelf == nil
     }
@@ -471,7 +582,7 @@ final class Model: ObservableObject {
         if let card { result += card.kind == .checklist ? 84 + CGFloat(card.rows.count) * 32 : 395 }
         if control?.choices.isEmpty == false { result += 28 }
         if !running && !status.isEmpty && status != "Finn" { result += 24 }
-        if showsProgressDots || waitingOnPhone { result += 38 }
+        if showsProgressDots || waitingBelowMessages { result += 38 }
         return result
     }
 
@@ -520,6 +631,10 @@ final class Model: ObservableObject {
                 return CGFloat([pair.outgoing,pair.incoming].filter { $0.user != nil || $0.agent != nil }.count) * 10
             }
             var height = exchangeHeight + base + reactionHeight(answerID)
+            for item in outbox.reversed() {
+                if height >= 440 { break }
+                height += item.bubble.height + 16 + (item.issue == nil ? 0 : 20)
+            }
             for turn in transcript.reversed() {
                 if height >= 440 { break }
                 height += turn.height + 16 + reactionHeight(turn.id)
@@ -1022,7 +1137,7 @@ final class Model: ObservableObject {
     }
 
     func ask() {
-        guard !restoringHistory && !historyUnavailable else { return }
+        guard (!restoringHistory || (viaMessages && session != nil)) && !historyUnavailable else { return }
         if replying && session == nil && !running && status == "Saved result" {
             warning = "This saved result has no active session. Double-press to message Finn."
             resize()
@@ -1059,7 +1174,11 @@ final class Model: ObservableObject {
             return
         }
         guard tool == nil, !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !outgoingImages.isEmpty else { return }
-        if waitingOnPhone || (running && replying) {
+        if viaMessages && control == nil && pendingReply == nil && !running {
+            sendMessage()
+            return
+        }
+        if running && replying {
             warning = Self.waitForReply
             resize()
             return
@@ -1098,18 +1217,11 @@ final class Model: ObservableObject {
             saveShortcut(key)
             return
         }
-        let photos = outgoingImages
-        if viaMessages && hasAttachment && (photos.isEmpty || !photos.allSatisfy({ $0.current && Self.photoExtensions.contains($0.url.pathExtension.lowercased()) })) {
-            attachmentError("Choose an available image for iMessage.")
-            return
-        }
         let path = target?.path
         submittedFile = fileTarget
         target = nil
         sentIntent = intent
-        beginQuestion(!photos.isEmpty && text.isEmpty ? "(attachment)" : text, continuing: !intent.independent)
-        sendingImages = photos
-        currentImages = photos.map { $0.url }
+        beginQuestion(text, continuing: !intent.independent)
         inFlight = attachment
         attachment = nil
         canSave = path == nil && inFlight == nil && !replying && !Preferences.isCustomization(text)
@@ -1167,7 +1279,7 @@ final class Model: ObservableObject {
     }
 
     private func recoverDraft(_ reason: String) {
-        let draft = !sendingImages.isEmpty && question == "(attachment)" ? "" : question
+        let draft = question
         let canRestore = answer.isEmpty && streamBuffer.isEmpty && query.isEmpty && tool == nil
             && pausedDraft.isEmpty && !hasAttachment
         if canRestore, let exchange = submittedExchange {
@@ -1262,14 +1374,6 @@ final class Model: ObservableObject {
                 }
                 if self.closed != nil { self.scheduleExpiry(from: Date()) }
                 self.status = detached != nil ? "Input required" : code == 0 ? "Finn" : "Hermes"
-                if code == 4 && self.viaMessages && pending == nil {
-                    self.releaseSubmission()
-                    self.previous = nil
-                    self.status = ""
-                    self.answer = ""
-                    self.warning = message
-                    break
-                }
                 if code != 0 && pending == nil && detached == nil {
                     self.recoverDraft(message.isEmpty ? "Hermes stopped unexpectedly." : message)
                     break
@@ -1303,10 +1407,8 @@ final class Model: ObservableObject {
                 stop = try backend.respond(session:session, control:pending, reply:text, receive:receive)
             } else if sharedHome, let text {
                 guard let service = backend as? HomeSender, let session else { throw CocoaError(.fileReadUnknown) }
-                // Never put hidden vocabulary, settings context or private file paths on iMessage.
-                let caption = !sendingImages.isEmpty && question == "(attachment)" ? "" : question
-                stop = try service.sendHome(viaMessages ? caption : text, session:session, viaMessages:viaMessages,
-                                            images:sendingImages, receive:receive)
+                guard !viaMessages else { throw CocoaError(.fileReadUnknown) }
+                stop = try service.sendHome(text, session:session, viaMessages:false, images:[], receive:receive)
             } else if let text {
                 stop = try backend.run(text,session:session,receive:receive)
             } else { throw CocoaError(.fileNoSuchFile) }
@@ -1331,6 +1433,8 @@ final class Model: ObservableObject {
     }
 
     func removeContext() {
+        for item in outbox { item.context?.remove() }
+        outbox.removeAll()
         releaseSubmission()
         attachment?.remove()
         attachment = nil
@@ -1367,7 +1471,8 @@ final class Model: ObservableObject {
         guard let closed, now.timeIntervalSince(closed) >= 180, !running else { return }
         if tool?.key == "messages" { tool = nil; search("") }
         if hasAttachment && pausedDraft.isEmpty {
-            removeContext()
+            attachment?.remove()
+            attachment = nil
             target = nil
             search("")
         }
@@ -1456,9 +1561,8 @@ extension Model {
         let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes/profiles/finn/state.db")
         let latest = max(lastObservedRow, receipts[answerID]?.incoming.id ?? 0)
         while !Task.isCancelled {
-            if let row = await Hermes.nextReply(in: db, session: id, after: latest) {
+            if await Hermes.nextReply(in: db, session: id, after: latest) != nil {
                 guard !Task.isCancelled, watchedSession == id else { return }
-                lastObservedRow = row
                 restoreThread(id)
                 return
             }

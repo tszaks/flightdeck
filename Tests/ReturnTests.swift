@@ -84,6 +84,7 @@ extension Tests {
         draftTransitions()
         try capturePrivacy(root)
         try photoMessages(root)
+        try rapidMessages()
         sharedMessages()
         relaunchChat()
         try continuousChat()
@@ -529,6 +530,77 @@ extension Tests {
         check(k.finn.homeSends.count == 2 && !thread.notice.isEmpty, "replaced photo not sent")
     }
 
+    private static func rapidMessages() throws {
+        let k = Keyboard([Hit(name:"Calculator",kind:.app)])
+        let desk = Desk(k.model)
+        desk.display = { k.panel.bind($0) }
+        desk.local.messagesReader = { _ in }
+        var history = ThreadHistory(session:"dm",source:"photon",turns:[],imessage:true,
+                                    pendingText:"awesome",lastRow:5)
+        k.finn.readHistory = { _, done in done(history) }
+        desk.messageFinn()
+        let model = desk.active
+        func type(_ value:String) {
+            for char in value { k.keyWithoutSyncForChat(String(char),kVK_ANSI_A) }
+        }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.05))
+        type("ca")
+        k.keyWithoutSyncForChat("\r",kVK_Return)
+        check(k.finn.homeSends == ["ca"] && model.query.isEmpty && model.notice.isEmpty,
+              "Return sends while a phone message awaits a reply")
+        guard let first = k.finn.events.first else { return }
+        type("ca")
+        k.keyWithoutSyncForChat("\r",kVK_Return)
+        check(model.query.isEmpty && k.finn.homeSends.count == 1, "second text accepted while Messages handles first")
+        first(.delivered)
+        check(k.finn.homeSends == ["ca","ca"], "second text goes out before Finn replies")
+        type("third")
+        first(.result("late response","dm",0))
+        check(model.query == "third" && k.finn.homeSends.count == 2, "late response preserves draft and never retries")
+        k.keyWithoutSyncForChat("\r",kVK_Return)
+        guard k.finn.events.count > 1 else { check(false,"second handoff missing"); return }
+        k.finn.events[1](.delivered)
+        check(k.finn.homeSends == ["ca","ca","third"] && k.finn.questions.isEmpty && k.finn.replies.isEmpty,
+              "rapid sends retain order and stay on iMessage")
+        check(model.outbox.map(\.text) == ["ca","ca","third"], "each committed text appears once")
+        try Proof.render(model,"quick-replies")
+        k.finn.events.last?(.delivered)
+        history = ThreadHistory(session:"dm",source:"photon",turns:[
+            .init(question:"ca",answer:"",pair:nil,userRow:6),
+            .init(question:"ca",answer:"",pair:nil,userRow:6)
+        ],imessage:true,pendingText:"third",pendingRow:8,lastRow:8)
+        model.restoreThread("dm")
+        check(model.outbox.isEmpty && model.transcript.map(\.question) == ["ca","ca"] && model.question == "third",
+              "matching native bubbles replace optimistic entries without duplicates")
+        model.editField("retry me")
+        model.enter()
+        model.editField("new draft")
+        k.finn.events.last?(.result("Refused", nil, 1))
+        check(model.query == "new draft" && model.outbox.last?.issue == "Not sent" && k.finn.homeSends.count == 4,
+              "refusal never overwrites a later draft or retries")
+        model.editField("")
+        if let failed = model.outbox.last { model.editUnsentMessage(failed.id) }
+        check(model.query == "retry me" && model.outbox.isEmpty && k.finn.homeSends.count == 4,
+              "edit restores a failed text without sending")
+        model.enter()
+        k.finn.events.last?(.result("Outcome unknown",nil,4))
+        check(model.query.isEmpty && model.outbox.last?.submitted == true && model.outbox.last?.issue != nil,
+              "uncertain delivery does not prepare a duplicate")
+        let start = k.finn.homeSends.count
+        for n in 0..<100 {
+            model.editField("message \(n)")
+            model.enter()
+        }
+        check(k.finn.homeSends.count == start+1,"only one native handoff in progress")
+        for n in 0..<100 {
+            guard k.finn.events.indices.contains(start+n) else { check(false,"stalled native sends"); return }
+            k.finn.events[start+n](.delivered)
+            k.finn.events[start+n](.result("","dm",0))
+        }
+        check(Array(k.finn.homeSends.dropFirst(start)) == (0..<100).map { "message \($0)" },
+              "one hundred messages sent in order, no reply required")
+    }
+
     private static func sharedMessages() {
         let k = Keyboard([Hit(name:"Calculator",kind:.app)])
         let launcher = Desk(k.model)
@@ -571,7 +643,7 @@ extension Tests {
         thread.enter()
         check(backend.sentAsMessage && backend.questions.isEmpty && backend.homeSends == ["and tomorrow?"],
               "linked message never includes hidden context or a second submit")
-        check(thread.watchedSession == nil, "active send owns the incoming response")
+        check(thread.watchedSession == "dm", "watch stays active independently of handoff")
         backend.events.last?(.result("yes", "dm", 0))
         desk.newTask()
         desk.messageFinn()

@@ -557,6 +557,7 @@ final class LauncherPanel: NSPanel {
             case kVK_DownArrow: model.move(1)
             case kVK_Return, kVK_ANSI_KeypadEnter:
                 model.enter(reveal: event.modifierFlags.contains(.command))
+                if model.viaMessages { queryField?.sync(model) }
             default: super.sendEvent(event)
             }
         } else { super.sendEvent(event) }

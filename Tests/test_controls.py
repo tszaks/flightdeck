@@ -602,3 +602,13 @@ class PhotoTests(unittest.TestCase):
         with patch("time.sleep",side_effect=incoming), contextlib.redirect_stdout(out):
             message_exchange(self.db,self.req,self.link,self.link["home"],send,attempts=2)
         self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["text"],"hi")
+
+    def test_native_post_finishes_before_reply(self):
+        self.req["operation"] = "post-imessage"
+        def accept(chat, text):
+            self.sent.append(text)
+            return "accepted"
+        result = self.run_send(accept)
+        self.assertEqual(self.sent,[self.req["text"]])
+        self.assertEqual(result[0]["type"],"delivered")
+        self.assertEqual(result[-1]["exit_code"],0)

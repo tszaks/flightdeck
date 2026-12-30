@@ -459,7 +459,29 @@ struct Conversation: View {
                         }
                     }
                 }
-                exchange(model.currentExchange, current: true).id(model.answerID)
+                if !model.question.isEmpty || !model.answer.isEmpty || model.card != nil {
+                    exchange(model.currentExchange, current: true).id(model.answerID)
+                }
+                ForEach(model.outbox) { message in
+                    VStack(alignment:.trailing,spacing:4) {
+                        exchange(message.bubble, current:false)
+                        if let issue = message.issue {
+                            HStack {
+                                Text(issue).foregroundStyle(.red)
+                                if !message.submitted && model.query.isEmpty && !model.hasAttachment {
+                                    Button("Edit") { model.editUnsentMessage(message.id) }.buttonStyle(.link)
+                                }
+                            }.font(.caption)
+                        }
+                    }
+                }
+                if model.viaMessages && model.waitingBelowMessages {
+                    HStack(spacing:10) {
+                        FinnAvatar(image:model.local.chatAvatar)
+                        TypingBubble(active:!model.hidden)
+                        Spacer()
+                    }
+                }
             }
             .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 10)
         }
@@ -482,6 +504,7 @@ struct Conversation: View {
                 position.scrollTo(id: id, anchor: .top)
             }
         }
+        .onChange(of: model.outbox.last?.id) { _, id in if id != nil { goToEnd() } }
         .onChange(of: model.answerID) { _, _ in goToEnd() }
         .onChange(of: model.linkIndex) { _, i in
             guard !model.replying, model.links.indices.contains(i) else { return }
@@ -551,12 +574,12 @@ struct Conversation: View {
                 BubbleText(turn: turn, outgoing: true, model: model)
             }
             if !turn.answer.isEmpty || turn.card != nil || !turn.links.isEmpty
-                || (current && (model.waitingOnPhone || model.composingDuringReply || (!model.viaMessages && !model.awaitingAnswer)))
+                || (current && (model.composingDuringReply || (!model.viaMessages && !model.awaitingAnswer)))
             {
                 HStack(alignment: .bottom, spacing: 10) {
                     FinnAvatar(image: model.local.chatAvatar)
                     VStack(alignment: .leading, spacing: 6) {
-                        if current && (model.awaitingAnswer || model.waitingOnPhone) {
+                        if current && model.awaitingAnswer {
                             TypingBubble(active: !model.hidden).help(model.status)
                         } else if current && !model.running && model.status != "Finn" && !model.status.isEmpty
                         {

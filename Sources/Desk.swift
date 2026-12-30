@@ -198,7 +198,7 @@ final class Desk {
     func clearFinished() {
         let previousThread = thread
         archived.removeAll()
-        models.removeAll { $0 !== active && !$0.running && $0.control == nil && $0.pausedDraft.isEmpty && $0.attachment == nil && $0.target == nil }
+        models.removeAll { $0 !== active && !$0.running && $0.outbox.isEmpty && $0.control == nil && $0.pausedDraft.isEmpty && $0.attachment == nil && $0.target == nil }
         if let previousThread, !models.contains(where: { $0 === previousThread }) {
             active.defaults?.removeObject(forKey: bookmark)
             thread = nil

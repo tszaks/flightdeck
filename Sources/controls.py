@@ -396,7 +396,7 @@ def thread_history(db, sid, home=None, recent=None, native_only=False):
             parts = native_parts(text, native_id, recent) if home else [text]
             for index, part in enumerate(parts):
                 if user and home:
-                    turns.append(dict(question=user[2], answer="", images=user[7]))
+                    turns.append(dict(question=user[2], answer="", images=user[7], userRow=user[0]))
                 user = (row[0], role, part, *row[3:7], images if index == len(parts)-1 else [], len(parts)==1)
             continue
         # Tool-call text is internal unless Photon also recorded that exact
@@ -417,6 +417,8 @@ def thread_history(db, sid, home=None, recent=None, native_only=False):
                                "This is a Flightdeck customization.", "When the user needs structured data,"):
                     question = question.partition("\n\n" + marker)[0]
             turn = dict(question=question, answer=piece, images=user[7] if user else [])
+            if user:
+                turn["userRow"] = user[0]
             if user and user[8] and len(pieces)==1 and plain:
                 turn["pair"] = dict(outgoing=metadata(user), incoming=metadata(row))
                 if glyph:
@@ -427,6 +429,7 @@ def thread_history(db, sid, home=None, recent=None, native_only=False):
     if home:
         if user and str(user[6]).startswith("spc-"):
             data["pendingText"] = user[2]
+            data["pendingRow"] = user[0]
             data["pendingImages"] = user[7]
         data["lastRow"] = db.execute(
             "SELECT max(id) FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant') "
@@ -546,6 +549,10 @@ def exchange_selected(db, request, link, home, send, attempts, photos):
         return
     if outcome == "accepted":
         emit(type="delivered")
+        if request.get("operation") == "post-imessage" and not photos:
+            # The panel's single conversation observer owns all incoming messages.
+            emit(type="result", exit_code=0, session_id=sid, text="")
+            return
         matched = False
         echoes = 0
         caption_seen = False
@@ -575,6 +582,9 @@ def exchange_selected(db, request, link, home, send, attempts, photos):
                                 echoes = 0
                                 caption_seen = False
                             matched = echoes >= len(photos) and (caption_seen or not text.strip())
+                        if matched and request.get("operation") == "post-imessage":
+                            emit(type="result", exit_code=0, session_id=sid, text="")
+                            return
                     elif photos and caption_seen and echoes < len(photos) and finish in (None,"stop","end_turn"):
                         emit(type="result", exit_code=4, text="Finn received the caption. Photo delivery unconfirmed. Check Messages.")
                         return
@@ -635,7 +645,7 @@ async def main():
         status = apple_send(link["chat"])
         emit(type="result", exit_code=0 if status == "verified" else 1, text=status)
         return
-    if request.get("operation") == "send-imessage":
+    if request.get("operation") in ("send-imessage", "post-imessage"):
         try:
             send_imessage(request)
         except Exception:

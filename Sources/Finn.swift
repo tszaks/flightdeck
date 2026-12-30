@@ -254,6 +254,7 @@ struct ThreadHistory: Decodable {
         let answer: String
         let pair: MessagePair?
         var images: [String?]? = nil
+        var userRow: Int? = nil
     }
     let session: String
     let source: String
@@ -261,6 +262,7 @@ struct ThreadHistory: Decodable {
     var imessage: Bool? = nil
     var pendingText: String? = nil
     var pendingImages: [String?]? = nil
+    var pendingRow: Int? = nil
     var lastRow: Int? = nil
 }
 
@@ -292,7 +294,7 @@ extension Hermes: HomeSender {
             let text: String
             let images: [TrayAsset]
         }
-        let input = try JSONEncoder().encode(Request(operation: viaMessages ? "send-imessage" : "send-home",
+        let input = try JSONEncoder().encode(Request(operation: viaMessages ? "post-imessage" : "send-home",
                                                      session: session, text: text, images: images))
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         return try launch(python, ["-IB",script.path], input:input, receive:receive)
