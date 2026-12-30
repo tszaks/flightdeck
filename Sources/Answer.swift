@@ -211,7 +211,7 @@ struct TypingBubble: View {
     }
 
     var body: some View {
-        let fill = Color.primary.opacity(scheme == .dark ? 0.14 : 0.10)
+        let fill = Color.primary.opacity(scheme == .dark ? 0.13 : 0.085)
         Group {
             if active && !reduceMotion {
                 TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
@@ -222,11 +222,7 @@ struct TypingBubble: View {
             }
         }
         .frame(width: 48, height: 28)
-        .background(fill, in: Capsule())
-        .overlay(alignment: .bottomLeading) {
-            Circle().fill(fill).frame(width: 7, height: 7).offset(x: -1, y: 3)
-            Circle().fill(fill).frame(width: 4, height: 4).offset(x: -6, y: 8)
-        }
+        .background(fill, in: Bubble(outgoing: false))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Finn is typing")
     }
@@ -555,7 +551,7 @@ struct Conversation: View {
                 BubbleText(turn: turn, outgoing: true, model: model)
             }
             if !turn.answer.isEmpty || turn.card != nil || !turn.links.isEmpty
-                || (current && (!model.awaitingAnswer || model.composingDuringReply))
+                || (current && (model.waitingOnPhone || model.composingDuringReply || (!model.viaMessages && !model.awaitingAnswer)))
             {
                 HStack(alignment: .bottom, spacing: 10) {
                     FinnAvatar(image: model.local.chatAvatar)

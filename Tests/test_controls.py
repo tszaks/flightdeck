@@ -570,3 +570,35 @@ class PhotoTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             exchange_selected(self.db,self.req,self.link,self.link["home"],accept,1,["photo.png"])
         self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["exit_code"],4)
+
+    def test_reaction_prefix_does_not_hide_answer_or_leave_typing(self):
+        from controls import thread_history
+        self.db.executescript("""
+            INSERT INTO messages VALUES
+              (1,'dm','user','hey',NULL,NULL,1,NULL,NULL,'spc-1'),
+              (2,'dm','assistant','hello',NULL,NULL,1,NULL,'stop',NULL),
+              (3,'dm','user','hey',NULL,NULL,1,NULL,NULL,'spc-2'),
+              (4,'dm','assistant','[react: 👍] [tapback: 👋] Hi again',NULL,NULL,1,NULL,'stop',NULL);
+        """)
+        history = thread_history(self.db,'dm',self.link['home'])
+        self.assertNotIn("pendingText",history)
+        self.assertEqual([t["answer"] for t in history["turns"]],["hello","Hi again"])
+        self.assertEqual(history["turns"][-1]["pair"]["outgoing"]["agent"],"👋")
+        self.db.execute("UPDATE messages SET content='[tapback: 👋]' WHERE id=4")
+        history = thread_history(self.db,'dm',self.link["home"])
+        self.assertNotIn("pendingText",history)
+        self.assertEqual(history["turns"][-1]["answer"],"")
+
+    def test_live_reaction_text_and_poll_delay(self):
+        from unittest.mock import patch
+        def send(chat,text):
+            self.db.execute("INSERT INTO messages VALUES (1,'dm','user',?,NULL,NULL,1,NULL,NULL,'spc-1')",(text,))
+            return "accepted"
+        def incoming(seconds):
+            self.assertLessEqual(seconds,0.25)
+            self.db.execute("INSERT INTO messages VALUES (2,'dm','assistant','[tapback: 👋] hi',NULL,NULL,1,NULL,'stop',NULL)")
+        from controls import message_exchange
+        out = io.StringIO()
+        with patch("time.sleep",side_effect=incoming), contextlib.redirect_stdout(out):
+            message_exchange(self.db,self.req,self.link,self.link["home"],send,attempts=2)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["text"],"hi")

@@ -332,22 +332,27 @@ extension Hermes: ThreadReader {
 // Only watch the active DM while it is visible. The full transcript reader
 // rechecks the home binding before returning any message content.
 extension Hermes {
-    static func latestReply(in database: URL, session: String) async -> Int? {
+    static func nextReply(in database: URL, session: String, after: Int) async -> Int? {
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         let sql = """
-            SELECT max(id) FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant')
-            AND display_kind IS NULL AND tool_calls IS NULL
+            SELECT id FROM messages WHERE session_id=? AND id>? AND active=1 AND role IN ('user','assistant')
+            AND display_kind IS NULL AND tool_calls IS NULL ORDER BY id DESC LIMIT 1
             """
-        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK else { return nil }
-        return session.withCString { value in
-            guard sqlite3_bind_text(statement,1,value,-1,nil) == SQLITE_OK,
-                  sqlite3_step(statement) == SQLITE_ROW else { return nil }
-            defer { sqlite3_clear_bindings(statement) }
-            return Int(sqlite3_column_int64(statement,0))
+        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
+              sqlite3_bind_text(statement,1,session,-1,unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK,
+              sqlite3_bind_int64(statement,2,Int64(after)) == SQLITE_OK else { return nil }
+        // Reset before sleeping so even a long-open panel holds no read transaction.
+        while !Task.isCancelled {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_ROW { return Int(sqlite3_column_int64(statement,0)) }
+            sqlite3_reset(statement)
+            guard result == SQLITE_DONE || result == SQLITE_BUSY || result == SQLITE_LOCKED else { return nil }
+            do { try await Task.sleep(for:.milliseconds(150)) } catch { return nil }
         }
+        return nil
     }
 }

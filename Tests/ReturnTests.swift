@@ -1,3 +1,4 @@
+import SQLite3
 import Carbon.HIToolbox
 import SwiftUI
 
@@ -34,7 +35,39 @@ private final class Keyboard {
 }
 
 extension Tests {
+    static func watchLatency() throws {
+        let path = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at:path) }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open(path.path,&db) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+        let setup = """
+            CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id, active, role, display_kind, tool_calls);
+            INSERT INTO messages VALUES(1,'dm',1,'user',NULL,NULL),(2,'other',1,'assistant',NULL,NULL),
+            (3,'dm',0,'assistant',NULL,NULL),(4,'dm',1,'tool',NULL,NULL);
+            """
+        check(sqlite3_exec(db,setup,nil,nil,nil) == SQLITE_OK,"create observer fixture")
+        var received: Int?
+        let task = Task { @MainActor in
+            received = await Hermes.nextReply(in:path,session:"dm",after:1)
+        }
+        defer { task.cancel() }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.06))
+        check(received == nil,"ignore unrelated, hidden and tool rows")
+        let start = Date()
+        check(sqlite3_exec(db,"INSERT INTO messages VALUES(5,'dm',1,'assistant',NULL,NULL)",nil,nil,nil) == SQLITE_OK,
+              "reader releases database between checks")
+        while received == nil && Date().timeIntervalSince(start) < 1 {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.005))
+        }
+        let ms = Date().timeIntervalSince(start)*1000
+        check(received == 5 && ms < 1000,"message watcher detects new reply within one second")
+        print("Committed reply to observer: \(Int(ms)) ms")
+    }
+
     static func returnTests() throws {
+        try watchLatency()
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

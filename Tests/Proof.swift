@@ -25,6 +25,9 @@ enum Proof {
             }
             let dots = bottom(85), message = bottom(185)
             let avatar = (26...44).map(bottom).max() ?? -1
+            let lowerLeft = (54...66).map(bottom).max() ?? -1
+            Tests.check(bottom(59) >= dots - 2*scale, "typing bubble has an incoming tail in " + theme)
+            Tests.check(lowerLeft <= dots + scale, "no dots below typing bubble in " + theme)
             Tests.check(abs(avatar - dots) < 12*scale, "avatar follows typing dots in " + theme)
             Tests.check(message > 0 && dots > message + 20*scale, "typing dots below the latest progress message in " + theme)
         }

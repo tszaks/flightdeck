@@ -63,6 +63,17 @@ def receipt(row):
     return result
 
 
+_REACTION_PREFIX = re.compile(r"^\s*\[(?:tapback|react)\s*:\s*([^\]\s]{1,16})\s*\]\s*", re.I)
+
+
+def visible_answer(text):
+    """Photon applies leading Tapbacks to the user's message and sends the rest."""
+    glyph = None
+    while match := _REACTION_PREFIX.match(text):
+        glyph, text = match[1], text[match.end():]
+    return text, glyph
+
+
 async def tapback(client, request):
     sid, question, answer = request["session"], request["question"], request["answer"]
     if not all(isinstance(s, str) and s.strip() for s in (sid, question, answer)):
@@ -80,7 +91,7 @@ async def tapback(client, request):
     for row in rows:
         if row.get("role") == "user":
             user = row
-        elif user and row.get("role") == "assistant" and row.get("text", "").strip() == answer.strip():
+        elif user and row.get("role") == "assistant" and visible_answer(row.get("text") or "")[0].strip() == answer.strip():
             text = visible_prompt(user.get("text", ""), user.get("platform_message_id")).strip()
             q = question.strip()
             if text == q or text.startswith(q + "\n") or text.endswith("\n" + q):
@@ -216,11 +227,12 @@ def message_preview(db, home):
     prompt = next((r for r in rows if r[0] == 'user'), None)
     if not prompt or not prompt[2] or prompt[3]:
         return None
-    for text in (prompt[1], reply[1]):
+    answer, _ = visible_answer(reply[1]) if isinstance(reply[1], str) else ("", None)
+    for text in (prompt[1], answer):
         if (not isinstance(text, str) or not text.strip() or len(text) > 4096 or '\0' in text
                 or text.lstrip().lower().startswith(('reaction:', '[silent]', '[tapback:', '[react:'))):
             return None
-    return dict(question=display_input(prompt[1], prompt[2], None)[0], answer=reply[1], timestamp=reply[5])
+    return dict(question=display_input(prompt[1], prompt[2], None)[0], answer=answer, timestamp=reply[5])
 
 
 def configured_home():
@@ -369,7 +381,10 @@ def thread_history(db, sid, home=None, recent=None, native_only=False):
         SELECT id,role,content,display_metadata,display_kind,finish_reason,{platform_id},tool_calls IS NULL
         FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant') ORDER BY id""", (sid,)):
         _, role, text, _, kind, finish, native_id, plain = row
-        if (kind or not isinstance(text, str) or not text.strip()
+        glyph = None
+        if home and role == "assistant" and isinstance(text, str):
+            text, glyph = visible_answer(text)
+        if (kind or not isinstance(text, str) or (not text.strip() and not glyph)
                 or text.lstrip().lower().startswith(("[silent]", "[tapback:", "[react:", "reaction:"))):
             if role == "user":
                 user = None
@@ -392,6 +407,8 @@ def thread_history(db, sid, home=None, recent=None, native_only=False):
         if not user and (not home or not turns):
             continue
         pieces = [t.strip() for t in text.split("[split]") if t.strip()] if home else [text]
+        if glyph and not pieces and user:
+            pieces = [""]
         for piece in pieces:
             question = user[2] if user else ""
             if not home:
@@ -402,6 +419,8 @@ def thread_history(db, sid, home=None, recent=None, native_only=False):
             turn = dict(question=question, answer=piece, images=user[7] if user else [])
             if user and user[8] and len(pieces)==1 and plain:
                 turn["pair"] = dict(outgoing=metadata(user), incoming=metadata(row))
+                if glyph:
+                    turn["pair"]["outgoing"].setdefault("agent", glyph)
             turns.append(turn)
             user = None
     data = dict(session=sid, source="photon" if home else session[1], turns=turns)
@@ -484,7 +503,10 @@ def apple_send(chat, text=None, photos=()):
         return "unknown"
 
 
-def message_exchange(db, request, link, home, send, attempts=180):
+POLL_SECONDS = 0.15
+
+
+def message_exchange(db, request, link, home, send, attempts=int(180 / POLL_SECONDS)):
     import tempfile
     assets = request.get("images", [])
     if not assets:
@@ -530,13 +552,13 @@ def exchange_selected(db, request, link, home, send, attempts, photos):
         try:
             for attempt in range(attempts):
                 if attempt:
-                    time.sleep(1)
-                if home_session(db, home) != sid:
-                    break
+                    time.sleep(POLL_SECONDS)
                 rows = db.execute("""
                     SELECT id, role, content, platform_message_id, finish_reason, display_metadata
                     FROM messages WHERE session_id=? AND id>? AND active=1 AND display_kind IS NULL
                     AND role IN ('user','assistant') AND tool_calls IS NULL ORDER BY id""", (sid, after)).fetchall()
+                if rows and home_session(db, home) != sid:
+                    break
                 for after, role, body, native_id, finish, meta in rows:
                     if role == 'user':
                         matched = False
@@ -557,7 +579,7 @@ def exchange_selected(db, request, link, home, send, attempts, photos):
                         emit(type="result", exit_code=4, text="Finn received the caption. Photo delivery unconfirmed. Check Messages.")
                         return
                     elif matched and finish in (None,"stop","end_turn") and body and body.strip() != "[SILENT]":
-                        emit(type="result", exit_code=0, session_id=sid, text=body)
+                        emit(type="result", exit_code=0, session_id=sid, text=visible_answer(body)[0])
                         return
         except Exception:
             pass

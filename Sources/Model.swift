@@ -342,7 +342,7 @@ final class Model: ObservableObject {
     var settingsWarning = ""
     @Published var warning = ""
     var notice: String {
-        if restoringHistory { return "Opening conversation…" }
+        if restoringHistory && session == nil { return "Opening conversation…" }
         if historyUnavailable { return "Couldn’t open Finn’s conversation. Double-press to retry." }
         if selectionLost { return "That file is no longer available. Use ↑ or ↓ to choose another result." }
         if intent.blockedReturn && requiresExplicitAsk { return "Press Tab to send this to Finn" }
@@ -1276,7 +1276,7 @@ final class Model: ObservableObject {
                 }
                 self.previous = nil
                 self.answer = self.replyDelivered && code != 0 && value == nil ? self.uncertainOutcome :
-                    detached ?? (message.isEmpty ? "No answer returned." : message)
+                    detached ?? (message.isEmpty && !self.viaMessages ? "No answer returned." : message)
                 self.releaseSubmission()
                 if code == 0 {
                     self.completed = true
@@ -1454,16 +1454,15 @@ extension Model {
     @MainActor func watchReplies() async {
         guard backend is Hermes, let id = watchedSession else { return }
         let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes/profiles/finn/state.db")
-        var latest = max(lastObservedRow, receipts[answerID]?.incoming.id ?? 0)
+        let latest = max(lastObservedRow, receipts[answerID]?.incoming.id ?? 0)
         while !Task.isCancelled {
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let row = await Hermes.latestReply(in: db, session: id) else { continue }
-            guard !Task.isCancelled, watchedSession == id else { return }
-            if row > latest {
-                latest = row
+            if let row = await Hermes.nextReply(in: db, session: id, after: latest) {
+                guard !Task.isCancelled, watchedSession == id else { return }
                 lastObservedRow = row
                 restoreThread(id)
+                return
             }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         }
     }
 }
