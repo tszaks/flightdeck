@@ -1,6 +1,47 @@
 import SwiftUI
 
 enum Proof {
+    static func progressOrder() throws {
+        let fake = FakeFinn()
+        let model = Model(index:[],backend:fake,files:FakeFiles())
+        model.search("How many tickets today?")
+        model.ask()
+        fake.events[0](.delta("Checking today’s tickets now."))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        fake.events[0](.status("Using search…"))
+        try render(model, "progress")
+        for theme in ["light","dark"] {
+            let data = try Data(contentsOf: URL(fileURLWithPath:"dist/proof/progress-\(theme).png"))
+            let image = NSBitmapImageRep(data:data)!
+            let scale = image.pixelsWide / model.preferences.width
+            // The short typing bubble crosses only the first column. The
+            // longer progress message spans both. Compare their lower edges.
+            func bottom(_ x: Int) -> Int {
+                let baseline = image.colorAt(x:x*scale,y:10*scale)!.usingColorSpace(.sRGB)!.greenComponent
+                return (0..<image.pixelsHigh).last { y in
+                    let pixel = image.colorAt(x:x*scale,y:y)!.usingColorSpace(.sRGB)!
+                    return abs(pixel.greenComponent-baseline) > 0.04
+                } ?? -1
+            }
+            let dots = bottom(85), message = bottom(185)
+            Tests.check(message > 0 && dots > message + 20*scale, "typing dots below the latest progress message in " + theme)
+        }
+        let report = "Here’s the breakdown.\n\n  12 scheduled check-ins\n  3 follow-ups with people who asked for another time to talk later this week\n  1 change of plan\n\nThat makes 16."
+        fake.events[0](.result(report, "s", 0))
+        let expected = report.replacingOccurrences(of:"\n  ",with:"\n")
+        Tests.check(String(model.currentExchange.richAnswer.characters) == expected, "prose aligns with its wrapped lines")
+        Tests.check(model.answer == report, "original answer unchanged")
+        try render(model, "breakdown")
+        model.control = Control(kind:"approval",id:"p",generation:1,message:report,choices:["once","deny"])
+        Tests.check(String(model.currentExchange.richAnswer.characters) == report, "approval whitespace is verbatim")
+        model.control = nil
+        model.answer = "  - First\n    - Nested\n  - Second"
+        Tests.check(String(model.currentExchange.richAnswer.characters) == "- First\n  - Nested\n- Second", "preserve nested list depth")
+        model.answer = "Example\n\n```swift\n  print(1)\n  print(2)\n```\n\n    indented code\n    remains unchanged"
+        Tests.check(String(model.currentExchange.richAnswer.characters) == model.answer,"keep code indentation")
+        Tests.check(!model.running && !model.showsProgressDots, "progress ends with the final answer")
+    }
+
     static func run() throws {
         let apps = Search.applications()
         let fake = FakeFinn()

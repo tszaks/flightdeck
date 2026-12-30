@@ -45,10 +45,12 @@ extension Tests {
             check(TypingBubble.intensity(i, elapsed: t) > 0.99, "typing indicator sequential peak")
             check(TypingBubble.intensity(i, elapsed: 1.3) == 0, "typing indicator rests between pulses")
         }
+        try Proof.progressOrder()
         bridgeChecks()
         try interruptionChecks(root)
         draftTransitions()
         try capturePrivacy(root)
+        try continuousChat()
         threadChecks()
         conversationLayout()
         visualChecks()
@@ -441,6 +443,54 @@ extension Tests {
             disk.model.shelf?.source == .all && disk.model.shelf?.captures.isEmpty == true,
             "disk history is not added to Tray")
 
+    }
+
+    private static func continuousChat() throws {
+        var gesture = LauncherGesture()
+        check(gesture.event(pressed: true, at: 0) == .toggle, "first Space opens immediately")
+        check(gesture.event(pressed: true, at: 0.1) == nil, "held Space cannot enter chat")
+        _ = gesture.event(pressed: false, at: 0.11)
+        check(gesture.event(pressed: true, at: 0.25) == .message, "second Space opens chat")
+        _ = gesture.event(pressed: false, at: 0.3)
+        check(gesture.event(pressed: true, at: 0.4) == .toggle, "double press consumed")
+        _ = gesture.event(pressed: false, at: 0.5)
+        check(gesture.event(pressed: true, at: 1) == .toggle, "slow second press toggles")
+        let k = Keyboard([Hit(name: "Notes", kind: .app)])
+        let desk = Desk(k.model)
+        desk.display = { k.panel.bind($0) }
+        desk.messageFinn()
+        check(desk.active.replying && k.finn.questions.isEmpty, "empty chat opens without sending")
+        let thread = desk.active
+        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        k.panel.contentView?.layoutSubtreeIfNeeded()
+        check(k.panel.queryField?.font?.pointSize == CGFloat(thread.preferences.textSize), "chat opens at message text size")
+        try Proof.render(thread, "direct-chat")
+        for i in 0..<32 {
+            thread.editField(i == 0 ? "notes" : "follow up")
+            k.submit()
+            guard thread.running else { check(false, "Return in chat sends even an app name"); return }
+            let reply = String(repeating: "A line in a longer reply. ", count: i % 3 == 0 ? 80 : 1)
+            k.finn.events.last?(.result(reply, "s", 0))
+            k.panel.setContentSize(NSSize(width: i % 2 == 0 ? 540 : 680, height: thread.height))
+            k.panel.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.014))
+            if i % 4 == 0 {
+                thread.hide(at: .distantPast)
+                thread.reopen()
+                check(desk.active !== thread && !desk.active.replying, "single press remains search")
+                desk.messageFinn()
+                check(desk.active === thread && thread.session == "s", "double press resumes after timeout")
+            }
+        }
+        check(thread.transcript.count == 31 && k.finn.sessions.dropFirst().allSatisfy { $0 == "s" }, "continuous transcript")
+        desk.newTask()
+        desk.active.editField("private search")
+        desk.messageFinn()
+        check(desk.active === thread && thread.query.isEmpty && k.finn.questions.count == 32, "search stays separate")
+        desk.newTask()
+        desk.clearFinished()
+        desk.messageFinn()
+        check(desk.active.session == nil && desk.active.replying, "clearing history forgets thread")
     }
 
     private static func threadChecks() {

@@ -107,13 +107,15 @@ struct LauncherView: View {
     }
 
     var body: some View {
-        let chat = model.inConversation || model.tool?.exchange != nil
+        let composing = model.composingFirstMessage
+        let chat = model.inConversation || model.tool?.exchange != nil || composing
         let waiting = model.awaitingAnswer && !model.composingDuringReply
         let busy = chat && model.running && !model.composingDuringReply
         VStack(spacing: 0) {
             if let tool = model.tool, let exchange = tool.exchange {
                 MessagesPreview(exchange:exchange,id:tool.id,model:model)
-            } else if chat { Conversation(model: model) }
+            } else if model.inConversation { Conversation(model: model) }
+            else if composing { Spacer(minLength: 0) }
             HStack(spacing: chat ? 8 : 18) {
                 if waiting {
                     FinnAvatar(image:model.local.chatAvatar)
@@ -124,6 +126,8 @@ struct LauncherView: View {
                 if !chat {
                     Image(systemName: "magnifyingglass").font(.system(size: 25))
                         .frame(width: 28).accessibilityHidden(true).foregroundStyle(.secondary)
+                } else if composing {
+                    FinnAvatar(image: model.local.chatAvatar, size: 28).padding(.leading, 4)
                 } else if model.canAttach {
                     ShelfButton(model:model, compact:true)
                 }
@@ -159,6 +163,7 @@ struct LauncherView: View {
                 if let hit = model.selected, hit.url?.isFileURL == true {
                     Button("Actions  ⌘K") { model.toggleActions() }.buttonStyle(.plain).foregroundStyle(.secondary).fixedSize()
                 }
+                if model.canAttach && composing { ShelfButton(model:model, compact:true) }
                 if model.canAttach && !chat {
                     ShelfButton(model:model)
                 }
@@ -488,6 +493,13 @@ final class LauncherPanel: NSPanel {
     let filePicker = FilePicker()
     var pickingFile: Bool { filePicker.busy }
     private var monitor: Any?
+    func messageFinn() {
+        guard !pickingFile else { return }
+        if !isVisible { showPanel() }
+        model.desk?.messageFinn()
+        focusInput()
+    }
+
     func showPanel() {
         guard !isVisible else { return }
         model.desk?.front = NSWorkspace.shared.frontmostApplication

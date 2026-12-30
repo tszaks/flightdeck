@@ -10,6 +10,45 @@ struct ConversationTurn: Identifiable {
     let links: [Hit]
     let height: CGFloat
 
+    var verbatim = false
+
+    // Strip a shallow common margin, not the relative indentation of nested items.
+    // Code blocks, tabs and protocol text are intentionally left alone.
+    static func alignedProse(_ source: String) -> String {
+        guard source.contains("\n ") || source.hasPrefix(" ") else { return source }
+        var lines = source.components(separatedBy: "\n")
+        var fence: String?
+        var start = 0
+        while start < lines.count {
+            let trimmed = lines[start].trimmingCharacters(in: .whitespaces)
+            if let active = fence {
+                if trimmed.hasPrefix(active) { fence = nil }
+                start += 1
+                continue
+            }
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                fence = String(trimmed.prefix(3))
+                start += 1
+                continue
+            }
+            if trimmed.isEmpty { start += 1; continue }
+            var end = start
+            var margin = 4
+            while end < lines.count {
+                let line = lines[end]
+                let content = line.drop(while: { $0 == " " })
+                if content.isEmpty || content.hasPrefix("```") || content.hasPrefix("~~~") { break }
+                margin = min(margin, line.prefix(4).prefix(while: { $0 == " " }).count)
+                end += 1
+            }
+            if (1...3).contains(margin) {
+                for i in start..<end { lines[i].removeFirst(margin) }
+            }
+            start = end
+        }
+        return lines.joined(separator: "\n")
+    }
+
     // Turn only destinations already validated by Results into clickable text.
     // Keep the original response intact for Copy and Tapback identity.
     var webLinks: [Hit] {
@@ -20,7 +59,9 @@ struct ConversationTurn: Identifiable {
     }
     var richAnswer: AttributedString {
         let destinations = webLinks
-        guard !destinations.isEmpty else { return AttributedString(displayText) }
+        if verbatim { return AttributedString(answer) }
+        guard !destinations.isEmpty else { return AttributedString(Self.alignedProse(displayText)) }
+        let answer = Self.alignedProse(self.answer)
         var result = AttributedString()
         var cursor = answer.startIndex
         for match in Results.pattern.matches(in: answer, range:NSRange(answer.startIndex...,in:answer)) {
@@ -314,11 +355,16 @@ final class Model: ObservableObject {
     }
     var running: Bool { turn != nil }
     var showingAnswer: Bool { !question.isEmpty && (query.isEmpty || replying) && target == nil && attachment == nil && tool == nil }
+    var composingFirstMessage: Bool {
+        replying && question.isEmpty && tool == nil && !hasAttachment && shelf == nil
+    }
     var inConversation: Bool { showingAnswer && shelf == nil && !actions && preview == nil }
     var composingDuringReply: Bool { running && replying && !query.isEmpty && inConversation }
     var awaitingAnswer: Bool { inConversation && running && answer.isEmpty && card == nil }
+    var showsProgressDots: Bool { running && !answer.isEmpty && status != "Writing…" }
     var currentExchange: ConversationTurn {
-        ConversationTurn(id:answerID,question:question,answer:answer,displayText:readingText,card:card,checked:checked,links:links,height:0)
+        ConversationTurn(id:answerID,question:question,answer:answer,displayText:readingText,card:card,checked:checked,links:links,height:0,
+                         verbatim:control != nil || pendingReply != nil || status == "Input required")
     }
 
     var bubbleWidth: CGFloat { min(560, CGFloat(preferences.width) * 0.78) }
@@ -339,14 +385,14 @@ final class Model: ObservableObject {
         var result = bubbleHeight(question)
         if !answer.isEmpty {
             let turn = currentExchange
-            let body = turn.webLinks.isEmpty ? turn.displayText : String(turn.richAnswer.characters)
+            let body = turn.webLinks.isEmpty && !turn.verbatim ? ConversationTurn.alignedProse(turn.displayText) : String(turn.richAnswer.characters)
             result += 10 + bubbleHeight(body)
         }
         if !links.isEmpty { result += CGFloat(currentExchange.remainingLinks.count) * 40 }
         if let card { result += card.kind == .checklist ? 84 + CGFloat(card.rows.count) * 32 : 395 }
         if control?.choices.isEmpty == false { result += 28 }
         if !running && !status.isEmpty && status != "Finn" { result += 24 }
-        if running && !answer.isEmpty && status != "Writing…" { result += 28 }
+        if showsProgressDots { result += 38 }
         return result
     }
 
@@ -474,7 +520,7 @@ final class Model: ObservableObject {
     }
 
     func editField(_ text: String) {
-        if control == nil && text.isEmpty { replying = false }
+        if control == nil && text.isEmpty { replying = desk?.thread === self && !running }
         else if canFollowUp || (running && inConversation && pendingReply == nil) { replying = true }
         if shelf != nil {
             // Editing a draft must not close the picker or submit without its marked items.
@@ -1220,6 +1266,7 @@ final class Model: ObservableObject {
         }
         followUpDraft = ""
         searchDraft = ""
+        if desk?.thread === self { return }
         if desk != nil && !question.isEmpty {
             if control == nil {
                 expiredSession = true
@@ -1269,7 +1316,7 @@ final class Model: ObservableObject {
         expireIfNeeded(now)
         // Reopening a read answer is a new search. The previous task keeps
         // its original three-minute deadline, including while search is open.
-        if fromLauncher, closed != nil, !running, !unread, control == nil, !question.isEmpty,
+        if fromLauncher, closed != nil, !running, !unread, control == nil, (!question.isEmpty || desk?.thread === self),
            followUpDraft.isEmpty, searchDraft.isEmpty, pausedDraft.isEmpty, !hasAttachment,
            query.isEmpty, let desk, desk.active === self {
             desk.reopenSearch()

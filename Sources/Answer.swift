@@ -453,9 +453,15 @@ struct Conversation: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(spacing: 16) {
-                ForEach(model.transcript) { turn in
-                    exchange(turn, current: false).id(turn.id)
+            // The live exchange changes height while streaming. Keep it out of
+            // lazy layout estimation and virtualize only completed history.
+            VStack(spacing: 16) {
+                if !model.transcript.isEmpty {
+                    LazyVStack(spacing: 16) {
+                        ForEach(model.transcript) { turn in
+                            exchange(turn, current: false).id(turn.id)
+                        }
+                    }
                 }
                 exchange(model.currentExchange, current: true).id(model.answerID)
             }
@@ -464,6 +470,7 @@ struct Conversation: View {
         .scrollBounceBehavior(.basedOnSize)
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(following && !userScrolling ? .bottom : nil, for: .sizeChanges)
         .onAppear {
             if let id = model.scrollToTurn {
                 following = false
@@ -488,21 +495,19 @@ struct Conversation: View {
         .onScrollPhaseChange { _, phase, context in
             userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
             if userScrolling {
-                model.scrollToTurn = nil
+                if model.scrollToTurn != nil { model.scrollToTurn = nil }
                 following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 3
             }
         }
         .onScrollGeometryChange(for: ThreadViewport.self) { geo in
             ThreadViewport(
                 top: geo.visibleRect.minY, height: geo.visibleRect.height, content: geo.contentSize.height)
-        } action: { old, geo in
+        } action: { _, geo in
+            // Observing layout must never issue a new scroll command.
             let gap = geo.remaining
-            topFade = geo.top > 1
-            bottomFade = gap > 1
-            if userScrolling { following = gap < 3 }
-            if following && !userScrolling && (geo.content != old.content || geo.height != old.height) {
-                position.scrollTo(edge: .bottom)
-            }
+            if topFade != (geo.top > 1) { topFade = geo.top > 1 }
+            if bottomFade != (gap > 1) { bottomFade = gap > 1 }
+            if userScrolling && following != (gap < 3) { following = gap < 3 }
             model.answerOffset = following ? nil : max(0, geo.top)
         }
         .mask {
@@ -537,7 +542,7 @@ struct Conversation: View {
                 HStack(alignment: .bottom, spacing: 10) {
                     FinnAvatar(image: model.local.chatAvatar)
                     VStack(alignment: .leading, spacing: 6) {
-                        if current && model.running && (model.awaitingAnswer || model.status != "Writing…") {
+                        if current && model.awaitingAnswer {
                             TypingBubble(active: !model.hidden).help(model.status)
                         } else if current && !model.running && model.status != "Finn" && !model.status.isEmpty
                         {
@@ -587,6 +592,11 @@ struct Conversation: View {
                             .id(current ? AnyHashable(i) : AnyHashable(hit.id + turn.id.uuidString))
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if current && model.showsProgressDots {
+                    TypingBubble(active: !model.hidden)
+                        .padding(.leading, 40)
+                        .help(model.status)
                 }
             }
         }

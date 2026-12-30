@@ -25,6 +25,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
     private var desk: Desk!
     private var appRefresh: Timer?
     private var warmup: FileWarmup!
+    private var gesture = LauncherGesture()
     private var hotKey: EventHotKeyRef?
     private let settings = SettingsStore(url:SettingsStore.location)
     private var window: NSWindow?
@@ -74,12 +75,19 @@ final class Launcher: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit "+product, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _,_,context in
-            guard let context else { return OSStatus(eventNotHandledErr) }
-            Unmanaged<Launcher>.fromOpaque(context).takeUnretainedValue().toggle()
+        var specs = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
+        InstallEventHandler(GetApplicationEventTarget(), { _,event,context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            let app = Unmanaged<Launcher>.fromOpaque(context).takeUnretainedValue()
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            if let action = app.gesture.event(pressed: pressed, at: GetEventTime(event)) {
+                if action == .message { app.panel.messageFinn() }
+                else { app.toggle() }
+            }
             return noErr
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
+        }, 2, &specs, Unmanaged.passUnretained(self).toOpaque(), nil)
         panel.model.settingsStore = settings
         settings.changed = { [weak self] preferences,warning in
             guard let self else { return }
@@ -193,6 +201,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
             return
         }
         if let hotKey { UnregisterEventHotKey(hotKey) }
+        gesture = LauncherGesture()
         hotKey = next
         activeKey = key
     }

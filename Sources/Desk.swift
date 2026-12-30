@@ -1,5 +1,23 @@
 import AppKit
 
+struct LauncherGesture {
+    enum Action { case toggle, message }
+    private var first: TimeInterval?
+    private var down = false
+
+    mutating func event(pressed: Bool, at time: TimeInterval) -> Action? {
+        guard pressed else { down = false; return nil }
+        guard !down else { return nil }
+        down = true
+        if let first, (0...0.45).contains(time - first) {
+            self.first = nil
+            return .message
+        }
+        first = time
+        return .toggle
+    }
+}
+
 // A separate model per conversation keeps a late answer from replacing another task.
 final class Desk {
     let local = LocalState()
@@ -71,6 +89,31 @@ final class Desk {
         newTask()
     }
 
+    private(set) weak var thread: Model?
+
+    // Only an explicit double press pins a conversation. Search drafts and
+    // pending decisions never become outgoing messages.
+    func messageFinn() {
+        let destination: Model
+        if let thread, models.contains(where: { $0 === thread }) {
+            destination = thread
+        } else if active.inConversation && (active.running || active.session != nil) {
+            destination = active
+        } else if let lastConversation, lastConversation.canFollowUp,
+                  models.contains(where: { $0 === lastConversation }) {
+            destination = lastConversation
+        } else {
+            destination = blankTask()
+        }
+        thread = destination
+        if active !== destination || active.tool != nil { select(destination) }
+        if destination.query.isEmpty && !destination.running && destination.control == nil {
+            destination.replying = true
+            destination.search("")
+        }
+        destination.resize()
+    }
+
     func resumeConversation() {
         guard active.fieldOnly, active.query.isEmpty, let lastConversation,
               models.contains(where: { $0 === lastConversation }), lastConversation.canFollowUp else { return }
@@ -79,7 +122,7 @@ final class Desk {
     }
 
     func newTask() {
-        if let blank = models.first(where: { $0.question.isEmpty && !$0.running && $0.draftText.isEmpty && $0.pausedDraft.isEmpty && $0.attachment == nil && $0.target == nil }) {
+        if let blank = models.first(where: { $0 !== thread && $0.question.isEmpty && !$0.running && $0.draftText.isEmpty && $0.pausedDraft.isEmpty && $0.attachment == nil && $0.target == nil }) {
             select(blank)
             return
         }
