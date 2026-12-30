@@ -74,10 +74,17 @@ struct Preferences: Codable, Equatable {
         guard accent.hasPrefix("#"), let hex = UInt32(accent.dropFirst(),radix:16) else { return .accentColor }
         return Color(red: Double(hex >> 16)/255, green:Double(hex >> 8 & 255)/255, blue:Double(hex & 255)/255)
     }
-    var selectionText: Color {
-        guard accent.hasPrefix("#"), let hex = UInt32(accent.dropFirst(),radix:16) else { return .white }
-        let brightness = 0.299*Double(hex >> 16) + 0.587*Double(hex >> 8 & 255) + 0.114*Double(hex & 255)
-        return brightness > 155 ? .black : .white
+    var selectionTint: Color { accent == "system" ? .clear : color }
+    var hotkeyLabel: String {
+        hotkey.split(separator: "+").map { part in
+            switch part {
+            case "control": return "⌃"
+            case "option": return "⌥"
+            case "command": return "⌘"
+            case "space": return " Space"
+            default: return String(part)
+            }
+        }.joined()
     }
     static func absolute(_ path: String) -> Bool {
         (path == "~" || path.hasPrefix("~/") || path.hasPrefix("/")) && !path.hasPrefix("//") && !path.contains("\0")
@@ -141,6 +148,7 @@ final class SettingsStore: ObservableObject {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/\(product)/settings.json")
     }
     let url: URL
+    private(set) var createdDefaults = false
     @Published private(set) var value = Preferences()
     @Published private(set) var warning = ""
     var changed: (Preferences,String) -> Void = { _,_ in }
@@ -152,6 +160,7 @@ final class SettingsStore: ObservableObject {
     deinit { directorySource?.cancel(); fileSource?.cancel(); pending?.cancel() }
 
     func start(legacy: URL? = nil) {
+        createdDefaults = false
         do {
             try FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
             if !FileManager.default.fileExists(atPath:url.path) {
@@ -159,6 +168,7 @@ final class SettingsStore: ObservableObject {
                     try FileManager.default.copyItem(at:legacy,to:url)
                 } else {
                     try write(Preferences())
+                    createdDefaults = true
                 }
             }
             directorySource = watch(url.deletingLastPathComponent())

@@ -143,6 +143,12 @@ final class Model: ObservableObject {
         selection == rows.count && !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
     }
     var hasAttachment: Bool { tool == nil && (attachment != nil || target != nil) }
+    @Published private var introducing = false
+    var showsFirstLaunchHints: Bool { introducing && query.isEmpty && fieldOnly }
+    func showFirstLaunchHints() {
+        introducing = true
+        resize()
+    }
     var fieldOnly: Bool {
         shelf == nil && rows.isEmpty && tool == nil && !showingAnswer && target == nil && attachment == nil && !actions && preview == nil && notice.isEmpty && definitions.isEmpty
     }
@@ -178,7 +184,37 @@ final class Model: ObservableObject {
     }
     var running: Bool { turn != nil }
     var showingAnswer: Bool { !question.isEmpty && (query.isEmpty || replying) && target == nil && attachment == nil && tool == nil }
+    var inConversation: Bool { showingAnswer && shelf == nil && !actions && preview == nil }
+    var questionHeight: CGFloat {
+        let font = NSFont.systemFont(ofSize: CGFloat(preferences.textSize + 1), weight: .medium)
+        let width = CGFloat(preferences.width - (suggestSave ? 230 : 135))
+        let height = (question as NSString).boundingRect(with: NSSize(width: width, height: 80),
+            options: [.usesLineFragmentOrigin,.usesFontLeading], attributes: [.font:font]).height
+        return max(26, min(ceil(height) + 2, ceil(font.ascender - font.descender + font.leading) * 2 + 2))
+    }
+
+    var awaitingAnswer: Bool { inConversation && running && answer.isEmpty && card == nil }
+
+    // Only remove whole trailing URL lines that already have an identical action row.
+    // Copy, Activity and approval text always retain the original response.
+    var readingText: String {
+        guard !running, control == nil, !links.isEmpty else { return answer }
+        let urls = Set(links.filter { $0.kind == .link }.map(\.name))
+        guard !urls.isEmpty else { return answer }
+        var text = answer.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+        var removed = false
+        while !text.isEmpty {
+            let start = text.lastIndex(where: { $0.isNewline }).map { text.index(after: $0) } ?? text.startIndex
+            guard urls.contains(String(text[start...])) else { break }
+            text = text[..<start]
+            while text.last?.isWhitespace == true { text.removeLast() }
+            removed = true
+        }
+        return removed ? String(text) : answer
+    }
+
     private var contentHeight: CGFloat {
+        if showsFirstLaunchHints { return 111 }
         if let shelf {
             return shelf.captures.isEmpty ? 242 : min(466,196 + ceil(CGFloat(shelf.captures.count)/3) * (CGFloat(preferences.width)-56)/5.16)
         }
@@ -200,14 +236,23 @@ final class Model: ObservableObject {
                 }
                 return 460
             }
-            if answer.isEmpty { return 162 }
-            if running { return 360 }
-            if answer.utf8.count > 1800 { return 440 }
-            let lines = answer.components(separatedBy: .newlines).reduce(0) { $0 + max(1,($1.count+64)/65) }
-            let textWidth = CGFloat(preferences.width-44)
-            let measured = (answer as NSString).boundingRect(with:NSSize(width:textWidth,height:10000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:NSFont.systemFont(ofSize:CGFloat(preferences.textSize))]).height
-            let body = max(CGFloat(lines)*25,ceil(measured*1.25)+10)
-            return min(440, (control == nil ? 156 : 188) + body + CGFloat(min(4,links.count))*39)
+            let chrome = questionHeight + 86
+            if awaitingAnswer { return questionHeight + 68 }
+            if answer.isEmpty { return chrome + 27 }
+            let text = readingText
+            if text.utf8.count > 1800 { return 440 }
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 4
+            let measured = (text as NSString).boundingRect(
+                with: NSSize(width: CGFloat(preferences.width - 74), height: 10000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: NSFont.systemFont(ofSize: CGFloat(preferences.textSize)),
+                             .paragraphStyle: paragraph])
+            let body = text.isEmpty ? 0 : max(32, ceil(measured.height) + 12)
+            let destinations = links.isEmpty ? 0 : 10 + CGFloat(min(3, links.count)) * 38
+            let statusHeight: CGFloat = running ? (status == "Writing…" ? 0 : 33) : (status == "Finn" ? 0 : 29)
+            let instruction: CGFloat = control?.choices.isEmpty == false ? 26 : 0
+            return min(440, chrome + statusHeight + instruction + body + destinations)
         }
         return rows.isEmpty ? 68 : 81 + CGFloat(rows.count)*rowHeight
     }
@@ -217,7 +262,7 @@ final class Model: ObservableObject {
     var resize: () -> Void = {}
     var dismiss: () -> Void = {}
     private(set) var generation = 0
-    func cancelShelfSearch() { generation += 1; files.cancel(); waitingForFiles = false }
+    func cancelShelfSearch() { introducing = false; generation += 1; files.cancel(); waitingForFiles = false }
     private var turn: UUID?
     private var streamingCard = false
     private var streamBuffer = ""
@@ -267,7 +312,7 @@ final class Model: ObservableObject {
     }
     private var cancel: (() -> Void)?
     private(set) var session: String?
-    private var closed: Date?
+    @Published private var closed: Date?
     var hidden: Bool { closed != nil }
     private var expiry: DispatchWorkItem?
     private var navigated = false
@@ -303,6 +348,7 @@ final class Model: ObservableObject {
     }
 
     func search(_ text: String) {
+        if introducing && (!text.isEmpty || tool != nil || hasAttachment) { introducing = false }
         shelf = nil
         if tool == nil { parentTool = nil }
         if text != query { blockedReturn = false }
@@ -588,9 +634,14 @@ final class Model: ObservableObject {
         resize()
     }
 
-    func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType:.string)
+    @discardableResult
+    func copy(_ text: String, to board: NSPasteboard = .general) -> Bool {
+        board.clearContents()
+        return board.setString(text, forType:.string)
+    }
+
+    func copyAnswer(to board: NSPasteboard = .general) -> Bool {
+        copy(answer + (card.map { "\n" + $0.plain } ?? ""), to: board)
     }
 
     func back() {
@@ -956,6 +1007,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        if introducing { introducing = false }
         if !switching && hasAttachment && LocalState.eligible(draftText,types:[]) {
             shelf = nil
             scheduleExpiry(from: now)

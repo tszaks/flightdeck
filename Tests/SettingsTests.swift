@@ -13,6 +13,10 @@ extension Tests {
         model.settingsStore = store
         store.changed = { [weak model] prefs, message in model?.apply(prefs,warning:message) }
         store.start()
+        check(store.createdDefaults, "first run identified when defaults are created")
+        let repeatLaunch = SettingsStore(url:path)
+        repeatLaunch.start()
+        check(!repeatLaunch.createdDefaults, "existing installations skip the introduction")
         check(store.value == Preferences() && FileManager.default.fileExists(atPath:path.path),"create defaults")
         func waitFor(_ label: String, _ condition: () -> Bool) {
             let deadline = Date().addingTimeInterval(2)
@@ -114,6 +118,7 @@ extension Tests {
         check(store.value.width == 900 && store.value.textSize == 21,"do not lose simultaneous edits")
         let migrated = SettingsStore(url:root.appendingPathComponent("upgraded/settings.json"))
         migrated.start(legacy:path)
+        check(!migrated.createdDefaults, "migration skips the introduction")
         check(migrated.value == store.value && migrated.value.width == 900,"preserve settings on rename")
         migrated.reset()
         migrated.start(legacy:path)

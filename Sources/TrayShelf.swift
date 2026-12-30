@@ -172,13 +172,14 @@ extension Model {
 
 struct ShelfButton: View {
     @ObservedObject var model: Model
+    var compact = false
     @State private var hovered = false
     var body: some View {
         Button {
             model.contextMenu()
         } label: {
             Image(systemName: "rectangle.stack.badge.plus")
-                .font(.system(size: 20, weight: .medium))
+                .font(.system(size: compact ? 16 : 20, weight: .medium))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(
                     model.shelf != nil ? model.preferences.color : Color.primary.opacity(hovered ? 0.9 : 0.58)

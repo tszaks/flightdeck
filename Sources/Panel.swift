@@ -25,12 +25,73 @@ struct DelayedSpinner: View {
     }
 }
 
+// Keep a neutral base under the accent so very light or dark custom colors
+// still identify the selected row. The Return glyph is a second, noncolor cue.
+private struct SelectionSurface: ViewModifier {
+    let selected: Bool
+    let tint: Color
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        content.foregroundStyle(.primary)
+            .background {
+                if selected {
+                    shape.fill(.primary.opacity(scheme == .dark ? 0.13 : 0.085))
+                        .overlay { shape.fill(tint.opacity(scheme == .dark ? 0.15 : 0.12)) }
+                        .overlay {
+                            if contrast == .increased || differentiate {
+                                shape.strokeBorder(.primary.opacity(0.7), lineWidth: 1.5)
+                            }
+                        }
+                }
+            }
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+extension View {
+    func launcherSelection(_ selected: Bool, tint: Color) -> some View {
+        modifier(SelectionSurface(selected: selected, tint: tint))
+    }
+}
+
+private struct FirstLaunchHints: View {
+    let shortcut: String
+    let finnAvailable: Bool
+
+    var body: some View {
+        HStack(spacing: 20) {
+            HStack(spacing: 7) {
+                Image(nsImage: Brand.mark).accessibilityHidden(true)
+                Text(product).fontWeight(.medium)
+                Text(shortcut)
+            }
+            Spacer(minLength: 4)
+            Text("Tray  ⌘J")
+            if finnAvailable {
+                Text("Send to Finn  ⇥").accessibilityLabel("Tab sends to Finn")
+            } else {
+                Text("Type “tools” to explore")
+            }
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.horizontal, 24)
+        .frame(height: 42)
+    }
+}
+
 struct LauncherView: View {
     @ObservedObject var model: Model
     private func focusInput() { NotificationCenter.default.post(name:.focusSearch,object:nil) }
 
     @State private var dragActive = false
     var placeholder: String {
+        if model.inConversation && model.running { return "New search" }
         if model.findMode { return "Search everywhere" }
         if model.tool?.key == "weather" { return "City" }
         if let tool = model.tool {
@@ -40,35 +101,69 @@ struct LauncherView: View {
         if model.hasAttachment { return "What would you like to know?" }
         if model.expiredReply { return "Start a new conversation" }
         if model.replying { return "Reply to Finn" }
+        if model.showsFirstLaunchHints { return "Search your Mac" }
         return model.canFollowUp ? "Ask a follow-up" : "Search"
     }
 
     var body: some View {
+        let chat = model.inConversation
+        let waiting = model.awaitingAnswer
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Image(systemName: "magnifyingglass").font(.system(size: 27, weight: .medium))
-                    .foregroundStyle(.secondary)
+            if chat { Conversation(model: model) }
+            HStack(spacing: chat ? 8 : 18) {
+                if waiting {
+                    Image(nsImage: Brand.mark).foregroundStyle(.secondary)
+                        .frame(width: 19, height: 27).accessibilityLabel("Finn")
+                    WorkingLabel(text: model.status, active: !model.hidden)
+                        .padding(.leading, 3)
+                    Spacer(minLength: 12)
+                }
+                if !chat || model.running {
+                    Image(systemName: "magnifyingglass").font(.system(size: chat ? 14 : 25))
+                        .frame(width: chat ? 18 : 28).accessibilityHidden(true).foregroundStyle(.secondary)
+                } else if model.canAttach {
+                    ShelfButton(model:model, compact:true)
+                }
                 SearchInput(model:model,placeholder:placeholder)
-                    .frame(maxWidth:.infinity)
+                    .frame(maxWidth: waiting ? 86 : .infinity)
                 if model.showsSendHint {
                     Button { model.ask() } label: {
                         HStack(spacing:5) {
-                            DelayedSpinner().opacity(model.waitingForFiles ? 1 : 0)
-                            Text("Finn")
-                            Image(systemName:model.requiresExplicitAsk ? "arrow.right.to.line" : "return")
+                            if chat && !model.requiresExplicitAsk {
+                                Image(systemName: "arrow.up.circle.fill").font(.system(size: 23))
+                                    .foregroundStyle(model.preferences.color)
+                            } else {
+                                if model.waitingForFiles { DelayedSpinner() }
+                                Text("Finn")
+                                Image(systemName:model.requiresExplicitAsk ? "arrow.right.to.line" : "return")
+                            }
                         }.font(.system(size:13,weight:.medium)).foregroundStyle(.secondary).fixedSize()
                     }.buttonStyle(.plain).accessibilityLabel("Ask Finn").help(model.requiresExplicitAsk ? "Tab to ask Finn" : "Return to ask Finn")
                 }
-                if model.running {
+                if model.running && !chat {
                     Button("Stop") { model.stop() }.controlSize(.large)
                 } else if let hit = model.selected, hit.url?.isFileURL == true {
                     Button("Actions  ⌘K") { model.toggleActions() }.buttonStyle(.plain).foregroundStyle(.secondary).fixedSize()
                 }
-                if model.canAttach {
+                if model.canAttach && !chat {
                     ShelfButton(model:model)
                 }
-            }.padding(.horizontal, 22).frame(height: 68).fixedSize(horizontal:false,vertical:true).layoutPriority(3)
-            if !model.fieldOnly && !model.hasAttachment { Divider().padding(.horizontal, 16) }
+            }
+            .padding(.leading,chat && !waiting ? (model.canAttach ? 6 : 14) : 22)
+            .padding(.trailing,chat ? 14 : 22)
+            .frame(height: waiting ? 34 : (chat ? 44 : 68))
+            .background {
+                if chat && !waiting { RoundedRectangle(cornerRadius: 16,style:.continuous).fill(.primary.opacity(0.065)) }
+            }
+            .padding(.horizontal,chat && !waiting ? 12 : 0).padding(.bottom,chat ? 12 : 0)
+            .fixedSize(horizontal:false,vertical:true).layoutPriority(3)
+            if !chat && (!model.fieldOnly || model.showsFirstLaunchHints) && !model.hasAttachment {
+                Divider().padding(.horizontal, 20)
+            }
+            if model.showsFirstLaunchHints {
+                FirstLaunchHints(shortcut: model.preferences.hotkeyLabel,
+                                 finnAvailable: model.backend.canLaunch)
+            }
             if !model.definitions.isEmpty {
                 HStack {
                     ForEach(model.definitions,id:\.term) { note in
@@ -98,78 +193,13 @@ struct LauncherView: View {
                                 Text(["↩","⌘↩","⌥⌘C","⌘Y",""][i]).opacity(0.7)
                             }.padding(.horizontal,14).frame(height:42).contentShape(Rectangle())
                         }.buttonStyle(.plain).font(.system(size:CGFloat(model.preferences.textSize)))
-                            .foregroundStyle(i == model.actionIndex ? model.preferences.selectionText : Color.primary)
-                            .background(i == model.actionIndex ? model.preferences.color : .clear, in:RoundedRectangle(cornerRadius:11))
+                            .launcherSelection(i == model.actionIndex, tint: model.preferences.selectionTint)
                     }
                 }.padding(.horizontal,10)
             } else if let tool = model.tool {
                 ToolView(model:model,tool:tool)
             } else if model.hasAttachment {
                 EmptyView()
-            } else if model.showingAnswer {
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack {
-                        Image(nsImage:Brand.mark).foregroundStyle(.secondary)
-                        Text(model.status).fontWeight(.medium).lineLimit(1).help(model.status)
-                        if model.running { DelayedSpinner() }
-                        Spacer()
-                        Text(verbatim:model.question).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(model.question)
-                        if model.suggestSave && !model.replying {
-                            Button("Save shortcut") { model.search("save this as "); focusInput() }
-                        }
-                        if model.canFollowUp && model.desk != nil {
-                            Button("New search  ⌘N") {
-                                model.desk?.newTask()
-                                focusInput()
-                            }
-                        }
-                        if !model.running && !model.answer.isEmpty {
-                            Button("Copy") { model.copy(model.answer + (model.card.map { "\n"+$0.plain } ?? "")) }
-                        }
-                    }
-
-                    if !model.answer.isEmpty {
-                        ReadingPane(offset: $model.answerOffset) {
-                            VStack(alignment:.leading,spacing:6) {
-                                if let control = model.control, !control.choices.isEmpty {
-                                    Text(verbatim:"Type " + control.choices.joined(separator:" or ")).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                                }
-                                Text(verbatim: model.answer).fixedSize(horizontal:false,vertical:true).font(.system(size: CGFloat(model.preferences.textSize))).lineSpacing(4)
-                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                                if let card = model.card {
-                                    CardView(card:card,checked:$model.checked) { text in
-                                        model.replying = true
-                                        model.search(text)
-                                        focusInput()
-                                    }.id(card.title)
-                                }
-                            }
-                        }.id(model.answerID).frame(minHeight:68)
-                    }
-                    if !model.links.isEmpty {
-                        ScrollViewReader { proxy in
-                            ScrollView {
-                                VStack(spacing: 1) {
-                                    ForEach(Array(model.links.enumerated()), id: \.offset) { i, hit in
-                                        let selected = !model.replying && model.linkIndex == i
-                                        Button { model.choose(hit) } label: {
-                                            HStack {
-                                                Image(systemName:hit.kind == .link ? "link" : "doc")
-                                                Text(verbatim:hit.name).lineLimit(1).truncationMode(.middle)
-                                                Spacer()
-                                                if selected { Image(systemName:"return") }
-                                            }.padding(.horizontal,10).frame(height:37).contentShape(Rectangle())
-                                        }.buttonStyle(.plain).id(i)
-                                            .foregroundStyle(selected ? model.preferences.selectionText : Color.primary)
-                                            .background(selected ? model.preferences.color : .clear, in:RoundedRectangle(cornerRadius:10))
-                                    }
-                                }
-                            }.frame(minHeight:38,idealHeight:CGFloat(min(3,model.links.count))*38,maxHeight:CGFloat(min(3,model.links.count))*38)
-                             .onChange(of:model.linkIndex) { _, index in proxy.scrollTo(index) }
-                        }
-                    }
-                }.padding(.horizontal, 22).padding(.vertical, 14)
-                Spacer(minLength: 0)
             } else if !model.rows.isEmpty {
                 ScrollViewReader { reader in
                     ScrollView {
@@ -177,7 +207,7 @@ struct LauncherView: View {
                             ForEach(Array(model.rows.enumerated()), id: \.offset) { i, hit in
                                 let selected = !model.selectionLost && model.selection == i
                                 Button { model.choose(hit) } label: {
-                                    HStack(spacing: 12) {
+                                    HStack(spacing: 18) {
                                         icon(hit).frame(width: 28, height: 28)
                                         VStack(alignment:.leading,spacing:2) {
                                             Text(verbatim:hit.kind == .link ? (hit.url?.host ?? hit.name) : hit.name).font(.system(size:CGFloat(model.preferences.textSize))).lineLimit(1).truncationMode(.middle)
@@ -185,14 +215,13 @@ struct LauncherView: View {
                                                 Text(verbatim:url.deletingLastPathComponent().path).font(.caption).lineLimit(1).truncationMode(.head).opacity(0.78)
                                             }
                                         }.frame(maxWidth:.infinity,alignment:.leading)
-                                        if !detail(hit).isEmpty { Text(detail(hit)).fixedSize().opacity(0.72) }
+                                        if !detail(hit).isEmpty { Text(detail(hit)).font(.callout).lineLimit(1).foregroundStyle(.secondary) }
                                         Image(systemName: "return").opacity(selected ? 1 : 0).accessibilityHidden(true)
                                     }.padding(.horizontal, 13).frame(height: model.rowHeight)
-                                        .foregroundStyle(selected ? model.preferences.selectionText : Color.primary)
-                                        .background(selected ? model.preferences.color : .clear, in: RoundedRectangle(cornerRadius: 12))
+                                        .launcherSelection(selected, tint: model.preferences.selectionTint)
                                         .contentShape(Rectangle())
                                 }.buttonStyle(.plain).id(i)
-                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                    .accessibilityValue(hit.kind == .app ? "Application" : detail(hit))
                                     .help(hit.url?.isFileURL == true ? hit.url!.path : hit.name)
                             }
                         }.padding(.horizontal,9)
@@ -214,7 +243,7 @@ struct LauncherView: View {
         switch hit.kind {
         case .tool: return hit.command?.detail ?? "Open"
         case .shortcut: return "Shortcut"
-        case .app: return "Application"
+        case .app: return model.rows.allSatisfy { $0.kind == .app } ? "" : "App"
         case .link: return "Open in browser"
         case .file: return hit.url?.hasDirectoryPath == true ? "Folder" : ""
         case .setting: return "System Settings"

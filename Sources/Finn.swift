@@ -32,12 +32,18 @@ enum Event: Equatable {
 }
 
 protocol FinnBackend {
+    var canLaunch: Bool { get }
     func respond(session: String, control: Control?, reply: String?, receive: @escaping (Event) -> Void) throws -> () -> Void
     // Deliver events serially on the main queue. Return a cancellation action.
     func run(_ question: String, session: String?, receive: @escaping (Event) -> Void) throws -> () -> Void
 }
 
+extension FinnBackend {
+    var canLaunch: Bool { true }
+}
+
 struct Hermes: FinnBackend {
+    var canLaunch: Bool { executable != nil }
     var executable: URL? = [NSHomeDirectory()+"/.local/bin/hermes",
         NSHomeDirectory()+"/.hermes/hermes-agent/.hermes/bin/hermes",
         "/opt/homebrew/bin/hermes", "/usr/local/bin/hermes"]

@@ -87,6 +87,10 @@ final class Launcher: NSObject, NSApplicationDelegate {
             self.warmup.configure(preferences)
         }
         settings.start(legacy:SettingsStore.location.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Finnlight/settings.json"))
+        if settings.createdDefaults && CommandLine.arguments.count == 1 {
+            panel.model.showFirstLaunchHints()
+            panel.showPanel()
+        }
         if CommandLine.arguments.contains("--check-aside") {
             TabRecord.read(includeOthers:false) { rows in
                 print("Aside tabs returned: \(rows.filter{$0.detail == "Aside"}.count)")

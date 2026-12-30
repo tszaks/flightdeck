@@ -49,6 +49,27 @@ enum Proof {
         let desk = Desk(preview)
         defer { withExtendedLifetime(desk) {} }
         try render(preview,"empty")
+        preview.showFirstLaunchHints()
+        try render(preview,"first-launch")
+        let localOnly = Model(index: [],backend:Hermes(executable:nil),files:FakeFiles())
+        localOnly.preferences.width = 520
+        localOnly.preferences.textSize = 22
+        localOnly.preferences.hotkey = "control+option+space"
+        localOnly.showFirstLaunchHints()
+        try render(localOnly,"first-local")
+        let greeting = Model(index: [], backend: fake, files: FakeFiles())
+        let greetingDesk = Desk(greeting)
+        defer { withExtendedLifetime(greetingDesk) {} }
+        greeting.search("hey how are you")
+        greeting.ask()
+        try render(greeting,"greeting")
+        fake.events.last?(.result("Doing well. How’s your day going?", "hello", 0))
+        try render(greeting,"greeting-reply")
+        let short = Model(index:[],backend:fake,files:FakeFiles())
+        short.search("What is the capital of Japan?")
+        short.ask()
+        fake.events.last?(.result("Tokyo.", "sample", 0))
+        try render(short,"short-answer")
         preview.search("Summarize the changes")
         preview.attachFiles([URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("README.md")])
         try render(preview,"attachment")
@@ -57,6 +78,9 @@ enum Proof {
         try render(preview,"fallback")
         preview.search("exc")
         try render(preview,"results")
+        preview.toggleActions()
+        try render(preview,"actions")
+        preview.back()
         preview.search("how do I install node.js")
         preview.enter()
         try render(preview,"guarded")
@@ -64,6 +88,9 @@ enum Proof {
         preview.search("How do I capture part of the screen?")
         preview.ask()
         try render(preview,"working")
+        fake.events.last?(.delta("Press Shift–Command–4, then drag over the area you want to capture."))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+        try render(preview,"streaming")
         fake.events.last?(.result("Press Shift–Command–4, then drag over the area you want to capture. Release to save the screenshot to your desktop.\n\nHold Control as you release to copy it to the clipboard instead.\nhttps://support.apple.com/en-us/102646", "sample",0))
         try render(preview,"answer")
         preview.replying = true

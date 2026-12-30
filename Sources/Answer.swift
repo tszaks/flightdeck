@@ -160,3 +160,182 @@ struct CardView: View {
         }.padding(.vertical, 8)
     }
 }
+
+// The working label is the only animated object in the conversation.
+struct WorkingLabel: View {
+    let text: String
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var started: Date?
+
+    var body: some View {
+        Text(text)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .overlay {
+                if let started, active, !reduceMotion, contrast != .increased {
+                    TimelineView(.animation(minimumInterval: 1 / 24)) { context in
+                        let elapsed = context.date.timeIntervalSince(started)
+                        let phase = elapsed.truncatingRemainder(dividingBy: 2.4) / 1.8
+                        GeometryReader { area in
+                            LinearGradient(
+                                colors: [.clear, .primary, .clear], startPoint: .leading, endPoint: .trailing
+                            )
+                            .frame(width: area.size.width * 0.7)
+                            .offset(x: area.size.width * (phase * 1.7 - 0.7))
+                        }
+                    }
+                    .mask(Text(text).font(.callout.weight(.medium)).lineLimit(1))
+                    .accessibilityHidden(true)
+                }
+            }
+            .task {
+                try? await Task.sleep(for: .milliseconds(800))
+                if !Task.isCancelled { started = Date() }
+            }
+            .help(text)
+    }
+}
+
+private struct CopyAnswer: View {
+    @ObservedObject var model: Model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var copied: UUID?
+
+    var body: some View {
+        Button {
+            if model.copyAnswer() { copied = UUID() }
+        } label: {
+            Image(systemName: copied == nil ? "doc.on.doc" : "checkmark")
+                .contentTransition(.symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: copied != nil)
+                .frame(width: 26, height: 26).contentShape(Rectangle())
+        }
+        .accessibilityLabel(copied == nil ? "Copy answer" : "Copied")
+        .help(copied == nil ? "Copy answer" : "Copied")
+        .task(id: copied) {
+            guard copied != nil else { return }
+            try? await Task.sleep(for: .seconds(1.6))
+            if !Task.isCancelled { copied = nil }
+        }
+    }
+}
+
+struct Conversation: View {
+    @ObservedObject var model: Model
+
+    private var heading: some View {
+        HStack(spacing: 10) {
+            Text(verbatim: model.question)
+                .font(.system(size: CGFloat(model.preferences.textSize + 1), weight: .medium))
+                .lineLimit(2).truncationMode(.middle)
+                .help(model.question).accessibilityAddTraits(.isHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                if model.running {
+                    Button(action: model.stop) {
+                        Label("Stop", systemImage: "stop.circle").font(.callout.weight(.medium))
+                    }
+                } else {
+                    if model.suggestSave && !model.replying {
+                        Button("Save shortcut") {
+                            model.search("save this as ")
+                            focus()
+                        }
+                    }
+                    if !model.answer.isEmpty || model.card != nil {
+                        CopyAnswer(model: model).id(model.answerID)
+                    }
+                    if model.desk != nil && model.control == nil {
+                        Button {
+                            model.desk?.newTask()
+                            focus()
+                        } label: {
+                            Image(systemName: "square.and.pencil").frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }.accessibilityLabel("New search").help("New search (⌘N)")
+                    }
+                }
+            }
+            .font(.system(size: 15))
+            .buttonStyle(.plain).foregroundStyle(.secondary).fixedSize()
+        }.frame(height: model.questionHeight)
+    }
+
+    private func focus() { NotificationCenter.default.post(name: .focusSearch, object: nil) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            heading
+            if !model.awaitingAnswer { response }
+        }
+        .padding(.horizontal, 22).padding(.top, 14).padding(.bottom, model.awaitingAnswer ? 4 : 10)
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private var response: some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(nsImage: Brand.mark).foregroundStyle(.secondary)
+                .frame(width: 19, height: 27).accessibilityLabel("Finn")
+            VStack(alignment: .leading, spacing: 6) {
+                if model.running && (model.answer.isEmpty || model.status != "Writing…") {
+                    WorkingLabel(text: model.status, active: !model.hidden).frame(height: 27)
+                } else if !model.running && model.status != "Finn" && !model.status.isEmpty {
+                    Text(model.status).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                        .frame(height: 23)
+                }
+                let text = model.readingText
+                if !text.isEmpty || model.card != nil {
+                    ReadingPane(offset: $model.answerOffset) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !text.isEmpty {
+                                Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+                                    .font(.system(size: CGFloat(model.preferences.textSize))).lineSpacing(4)
+                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if let control = model.control, !control.choices.isEmpty {
+                                Text(verbatim: "Type " + control.choices.joined(separator: " or "))
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(
+                                        horizontal: false, vertical: true)
+                            }
+                            if let card = model.card {
+                                CardView(card: card, checked: $model.checked) { text in
+                                    model.replying = true
+                                    model.search(text)
+                                    focus()
+                                }.id(card.title)
+                            }
+                        }
+                    }.id(model.answerID).frame(minHeight: 30)
+                }
+                if !model.links.isEmpty { destinations }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var destinations: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 1) {
+                    ForEach(Array(model.links.enumerated()), id: \.offset) { i, hit in
+                        let selected = !model.replying && model.linkIndex == i
+                        Button {
+                            model.choose(hit)
+                        } label: {
+                            HStack {
+                                Image(systemName: hit.kind == .link ? "link" : "doc")
+                                Text(verbatim: hit.name).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                if selected { Image(systemName: "return") }
+                            }.padding(.horizontal, 10).frame(height: 37).contentShape(Rectangle())
+                        }.buttonStyle(.plain).id(i)
+                            .launcherSelection(selected, tint: model.preferences.selectionTint)
+                    }
+                }
+            }.frame(height: CGFloat(min(3, model.links.count)) * 38)
+                .onChange(of: model.linkIndex) { _, index in proxy.scrollTo(index) }
+        }
+    }
+}

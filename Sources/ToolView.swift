@@ -105,12 +105,8 @@ struct ToolView: View {
                                         )
                                         .contentShape(Rectangle())
                                     }.buttonStyle(.plain).id(index).help([item.title,item.detail].filter { !$0.isEmpty }.joined(separator:" · "))
-                                        .foregroundStyle(
-                                            index == model.toolIndex && !model.selectionLost ? model.preferences.selectionText : .primary
-                                        )
-                                        .background(
-                                            index == model.toolIndex && !model.selectionLost ? model.preferences.color : .clear,
-                                            in: RoundedRectangle(cornerRadius: 12))
+                                        .launcherSelection(index == model.toolIndex && !model.selectionLost,
+                                                           tint: model.preferences.selectionTint)
                                 }
                             }
                         }

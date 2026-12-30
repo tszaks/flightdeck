@@ -1,5 +1,5 @@
-import AppKit
 import Carbon.HIToolbox
+import SwiftUI
 
 private final class Keyboard {
     let model: Model
@@ -16,6 +16,9 @@ private final class Keyboard {
     }
     func key(_ text: String, _ code: Int) {
         panel.queryField?.sync(model)
+        keyWithoutSyncForChat(text, code)
+    }
+    func keyWithoutSyncForChat(_ text: String, _ code: Int) {
         panel.sendEvent(
             NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: [],
@@ -36,6 +39,8 @@ extension Tests {
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        conversationLayout()
+        visualChecks()
         try fieldReview(root)
         try dailyUse(root)
         privateInput(root)
@@ -45,6 +50,149 @@ extension Tests {
         try catalog(root)
         everydayKeys()
         expiryAndClipboard()
+    }
+
+    private static func conversationLayout() {
+        let k = Keyboard()
+        let field = k.panel.queryField
+        k.type("hey how are you")
+        k.submit()
+        func settle() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+            k.panel.contentView?.layoutSubtreeIfNeeded()
+        }
+        settle()
+        check(k.model.running && field?.placeholderString != "Search", "conversation owns the waiting state")
+        let pending = Keyboard([Hit(name: "Calculator", kind: .app)])
+        pending.type("plan the day")
+        pending.submit()
+        settle()
+        pending.keyWithoutSyncForChat("c", kVK_ANSI_C)
+        pending.keyWithoutSyncForChat("a", kVK_ANSI_A)
+        pending.keyWithoutSyncForChat("l", kVK_ANSI_L)
+        check(
+            pending.model.running && pending.model.selected?.name == "Calculator"
+                && pending.model.query == "cal",
+            "typing in the compact waiting field starts a local search")
+        pending.finn.events.last?(.result("Done", "background", 0))
+        check(
+            pending.model.query == "cal" && pending.finn.questions.count == 1,
+            "background answer leaves new search intact")
+        k.finn.events.last?(.delta("Doing well."))
+        settle()
+        check(k.model.height < 195, "one streamed line does not open an empty reading pane")
+        k.finn.events.last?(.result("Doing well.", "s", 0))
+        settle()
+        guard let editor = field, let content = k.panel.contentView else {
+            check(false, "conversation editor present")
+            return
+        }
+        let frame = editor.convert(editor.bounds, to: content)
+        let bottom = content.isFlipped ? content.bounds.height - frame.midY : frame.midY
+        check(bottom < PanelSurface.padding + 55, "composer stays at bottom of answer")
+        check(
+            editor === k.panel.queryField && editor.currentEditor() != nil,
+            "focus survives search to reply transition")
+        check(
+            (editor.font?.pointSize ?? 100) <= CGFloat(k.model.preferences.textSize + 1),
+            "composer uses body type")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        check(
+            k.model.copyAnswer(to: board) && board.string(forType: .string) == "Doing well.",
+            "copy the answer, excluding the question")
+        k.keyWithoutSyncForChat("n", kVK_ANSI_N)
+        k.keyWithoutSyncForChat("o", kVK_ANSI_O)
+        check(k.model.query == "no" && k.model.replying, "first characters survive transition")
+        k.submit()
+        check(k.finn.questions.last == "no" && k.finn.sessions.last == "s", "reply stays in session")
+        k.model.stop()
+        let narrow = Keyboard()
+        narrow.model.preferences.width = 520
+        narrow.model.preferences.textSize = 22
+        narrow.type(
+            "Which of these three project notes should I review before the design meeting tomorrow morning?")
+        narrow.submit()
+        let initial = narrow.model.height
+        narrow.finn.events.last?(.delta(String(repeating: "Example response. ", count: 150)))
+        settle()
+        check(
+            initial < narrow.model.height && narrow.model.height <= 440, "long streams stay within the panel")
+        narrow.model.stop()
+    }
+
+    private static func visualChecks() {
+        let app = Hit(name: "Excalidraw", kind: .app)
+        let k = Keyboard([app, Hit(name: "Microsoft Excel", kind: .app)])
+        k.model.showFirstLaunchHints()
+        k.model.reopen()
+        check(
+            k.model.showsFirstLaunchHints && k.model.height == 111 && k.model.rows.isEmpty,
+            "first run has one quiet hint line")
+        k.submit()
+        check(k.finn.questions.isEmpty, "blank first-run Return is inert")
+        k.type("exc")
+        check(
+            !k.model.showsFirstLaunchHints && k.model.selected == app, "first input goes straight to search")
+        let dismiss = Keyboard()
+        dismiss.model.showFirstLaunchHints()
+        dismiss.key("\u{1b}", kVK_Escape)
+        dismiss.model.reopen()
+        check(
+            !dismiss.model.showsFirstLaunchHints && dismiss.model.height == 68,
+            "first-launch hint stays dismissed")
+        let shortcuts = ["⌥ Space", "⌃ Space", "⌃⌥ Space", "⌘ Space"]
+        check(
+            Preferences.hotkeys.map { Preferences(hotkey: $0).hotkeyLabel } == shortcuts,
+            "shortcut label matches configuration")
+        let view = LauncherView(model: k.model)
+        check(view.detail(app).isEmpty, "avoid repeating the same app label in homogeneous results")
+        let working = Keyboard()
+        working.type("plan a trip")
+        working.submit()
+        check(working.model.height <= 106, "waiting status fits without a second empty row")
+        working.finn.events.last?(.result("Done", "s", 0))
+        check(working.model.height <= 162, "short answer uses compact reading height")
+
+        let url = "https://example.org/reference"
+        working.model.links = Results.rows(url)
+        working.model.answer = "Read this.\n\n" + url
+        check(
+            working.model.readingText == "Read this." && working.model.answer.hasSuffix(url),
+            "deduplicate standalone URLs only in the reading pane")
+        working.model.answer = "Read " + url
+        check(working.model.readingText == working.model.answer, "retain inline URLs")
+        working.model.answer = url
+        working.model.control = Control(
+            kind: "approval", id: "test", generation: 1, message: url, choices: ["once", "deny"])
+        check(working.model.readingText == url, "never trim an approval")
+        for dark in [false, true] {
+            let root = view.environment(\.colorScheme, dark ? .dark : .light)
+                .frame(width: 680, height: k.model.height).background(Color(white: dark ? 0.17 : 0.96))
+            let host = NSHostingView(rootView: root)
+            host.frame = NSRect(x: 0, y: 0, width: 680, height: k.model.height)
+            let window = NSWindow(
+                contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            func color(_ y: Int) -> NSColor {
+                bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y * bitmap.pixelsHigh / Int(k.model.height))!
+                    .usingColorSpace(.sRGB)!
+            }
+            let selected = color(95)
+            let plain = color(139)
+            let gap = max(
+                abs(selected.redComponent - plain.redComponent),
+                abs(selected.greenComponent - plain.greenComponent),
+                abs(selected.blueComponent - plain.blueComponent))
+            check(
+                gap > 0.04 && gap < 0.35,
+                "selection visible without solid accent fill in \(dark ? "dark" : "light")")
+        }
     }
 
     private static func fieldReview(_ root: URL) throws {
@@ -329,7 +477,8 @@ extension Tests {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
         check(
-            tray.model.shelf?.source == .incoming && tray.model.shelf?.selection.count == 2 && tray.model.shelf?.cursor == 1,
+            tray.model.shelf?.source == .incoming && tray.model.shelf?.selection.count == 2
+                && tray.model.shelf?.cursor == 1,
             "Tray refresh keeps filter and picks")
         tray.model.local.trayReader = { Data([0]) }
         tray.model.reloadShelf()
