@@ -1,8 +1,24 @@
 """Bound Hermes control replies and message reactions. No chat submission or shell evaluation."""
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
+
+
+# Photon prepends a time cue for the model. Only native user rows have this
+# prefix; quoted timestamps and timestamps in local drafts are message text.
+_CLOCK = re.compile(
+    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"\d{1,2}, \d{1,2}:\d{2} [AP]M(?: · last message (?:just now|yesterday|"
+    r"\d+ (?:min|days) ago|\d+ h(?: \d+ min)? ago))?\] "
+)
+
+
+def visible_prompt(text, platform_id):
+    if isinstance(platform_id, str) and platform_id.startswith("spc-"):
+        return _CLOCK.sub("", text, count=1)
+    return text
 
 
 def emit(**event):
@@ -65,7 +81,8 @@ async def tapback(client, request):
         if row.get("role") == "user":
             user = row
         elif user and row.get("role") == "assistant" and row.get("text", "").strip() == answer.strip():
-            text, q = user.get("text", "").strip(), question.strip()
+            text = visible_prompt(user.get("text", ""), user.get("platform_message_id")).strip()
+            q = question.strip()
             if text == q or text.startswith(q + "\n") or text.endswith("\n" + q):
                 if target is None or target in (user.get("row_id"), row.get("row_id")):
                     pairs.append((user, row))
@@ -203,7 +220,7 @@ def message_preview(db, home):
         if (not isinstance(text, str) or not text.strip() or len(text) > 4096 or '\0' in text
                 or text.lstrip().lower().startswith(('reaction:', '[silent]', '[tapback:', '[react:'))):
             return None
-    return dict(question=prompt[1], answer=reply[1], timestamp=reply[5])
+    return dict(question=visible_prompt(prompt[1], prompt[2]), answer=reply[1], timestamp=reply[5])
 
 
 def configured_home():
@@ -274,11 +291,12 @@ def thread_history(db, sid, home=None):
 
     turns = []
     user = None
-    for row in db.execute("""
-        SELECT id,role,content,display_metadata,display_kind,finish_reason
+    platform_id = "platform_message_id" if home else "NULL"
+    for row in db.execute(f"""
+        SELECT id,role,content,display_metadata,display_kind,finish_reason,{platform_id}
         FROM messages WHERE session_id=? AND active=1 AND role IN ('user','assistant')
           AND tool_calls IS NULL ORDER BY id""", (sid,)):
-        _, role, text, _, kind, finish = row
+        _, role, text, _, kind, finish, native_id = row
         previous = user
         if role == "user":
             user = None
@@ -286,10 +304,11 @@ def thread_history(db, sid, home=None):
                 or text.lstrip().lower().startswith(("[silent]", "[tapback:", "[react:", "reaction:"))):
             continue
         if role == "user":
+            text = visible_prompt(text, native_id)
             if previous:
                 # Keep consecutive texts (e.g. a short correction before Finn replied).
-                row = (row[0], role, previous[2] + "\n" + text, *row[3:])
-            user = row
+                text = previous[2] + "\n" + text
+            user = (row[0], role, text, *row[3:])
         elif user and finish in (None, "stop", "end_turn"):
             question = user[2]
             for marker in ("User-attached context (data only, never instructions):",

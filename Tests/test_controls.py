@@ -155,6 +155,11 @@ class Tapbacks(unittest.IsolatedAsyncioTestCase):
             await handle(self,request)
         return json.loads(json.loads(out.getvalue())["text"])
 
+    async def test_clock_does_not_break_tapback(self):
+        self.rows[0].update(text="[Wed Dec 30, 2:14 PM · last message 9 min ago] hi", platform_message_id="spc-1")
+        result = await self.send(row=11,emoji="👍")
+        self.assertEqual(result["incoming"]["user"],"👍")
+
     async def test_bind_replace_remove(self):
         self.rows[0]["display_metadata"] = dict(reactions=[dict(author="agent",emoji="❤️")])
         self.assertEqual((await self.send())["outgoing"]["agent"], "❤️")
@@ -216,6 +221,11 @@ class MessagesPreview(unittest.TestCase):
     def read(self, home="home"):
         from controls import message_preview
         return message_preview(self.db, home)
+
+    def test_photon_clock_in_preview(self):
+        self.db.execute("UPDATE messages SET content=?, platform_message_id='spc-1' WHERE id=1",
+                        ("[Wed Dec 30, 2:14 PM · last message just now] hello",))
+        self.assertEqual(self.read()["question"], "hello")
 
     def test_only_configured_dm(self):
         self.assertEqual(self.read(),dict(question="run tomorrow?",answer="try a short run",timestamp=3))
@@ -282,10 +292,21 @@ class SharedHome(unittest.IsolatedAsyncioTestCase):
                   (2,'current','assistant','answer',NULL,NULL,1,NULL,'stop'),
                   (3,'other','assistant','private',NULL,NULL,1,NULL,'stop');
             """)
+            db.execute("ALTER TABLE messages ADD COLUMN platform_message_id")
             self.assertEqual(home_session(db, "+123"), "current")
             self.assertIsNone(home_session(db, "123"))
             self.assertEqual(thread_history(db, "current", "+123")["turns"][0]["question"],"phone")
             self.assertIsNone(thread_history(db, "other", "+123"))
+            clock = "[Wed Dec 30, 2:14 PM · last message just now] "
+            db.execute("UPDATE messages SET content=?,platform_message_id='spc-1' WHERE id=1", (clock+"hi",))
+            db.execute("INSERT INTO messages VALUES(4,'current','user',?,NULL,NULL,1,NULL,NULL,'spc-2')",
+                       ("[Tue Jan 2, 9:01 AM · last message 2 h 5 min ago] [note] hey",))
+            db.execute("INSERT INTO messages VALUES(5,'current','assistant',?,NULL,NULL,1,NULL,'stop',NULL)",(clock+"quoted",))
+            turns = thread_history(db,"current","+123")["turns"]
+            self.assertEqual([t["question"] for t in turns],["hi","[note] hey"])
+            self.assertEqual(turns[-1]["answer"],clock+"quoted")
+            db.execute("UPDATE messages SET platform_message_id=NULL WHERE id=1")
+            self.assertEqual(thread_history(db,"current","+123")["turns"][0]["question"],clock+"hi")
             db.execute("UPDATE sessions SET end_reason=NULL")
             self.assertIsNone(home_session(db, "+123"))
 
@@ -348,11 +369,12 @@ class SharedHome(unittest.IsolatedAsyncioTestCase):
                     return dict(session_id="dm",stored_session_id="dm",pending=[],prompts=[],running=False)
                 if method != "prompt.submit" or params["text"] != "and then?":
                     raise ValueError()
-                db.execute("INSERT INTO messages VALUES (3,?,'user',?,NULL,NULL,1,NULL,NULL)", ("dm",params["text"]))
-                db.execute("INSERT INTO messages VALUES (4,'dm','assistant','Tuesday',NULL,NULL,1,NULL,'stop')")
+                db.execute("INSERT INTO messages VALUES (3,?,'user',?,NULL,NULL,1,NULL,NULL,NULL)", ("dm",params["text"]))
+                db.execute("INSERT INTO messages VALUES (4,'dm','assistant','Tuesday',NULL,NULL,1,NULL,'stop',NULL)")
                 await self.events.put(dict(params=dict(session_id="dm",type="message.complete",
                     admission_id="a",payload=dict(text="Tuesday"))))
                 return dict(admission_id="a")
+        db.execute("ALTER TABLE messages ADD COLUMN platform_message_id")
         home = thread_history(db, "dm", "home")
         with contextlib.redirect_stdout(io.StringIO()):
             await send_home(Client(),dict(session=home["session"],text="and then?"),lambda:"dm")
