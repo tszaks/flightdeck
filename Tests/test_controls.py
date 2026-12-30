@@ -465,3 +465,90 @@ class MessagesDelivery(unittest.TestCase):
         history = thread_history(self.db,"dm",self.link["home"])
         self.assertNotIn("pendingText", history)
         self.assertEqual(history["lastRow"],2)
+
+class PhotoTests(unittest.TestCase):
+    setUp = MessagesDelivery.setUp
+    run_send = MessagesDelivery.run_send
+    def test_caption_and_photo_without_internal_prompt(self):
+        import hashlib
+        from controls import thread_history
+        caption = "[Wed Dec 30, 2:14 PM · last message just now] Check this"
+        path = "/private/cache/documents/native-inputs/" + "a"*64 + "/photo.png"
+        typed = caption + "\n\n[Image attached at: " + path + "]"
+        meta = dict(gateway_input_owner=True, typed_ask=typed, photon_caption=[
+            len(caption), hashlib.sha256(caption.encode()).hexdigest()])
+        self.db.execute("INSERT INTO messages VALUES (1,'dm','user',?,?,NULL,1,NULL,NULL,'spc-1')",
+                        (typed+"\n[screenshot]\nprivate instructions",json.dumps(meta)))
+        def read():
+            return thread_history(self.db,"dm",self.link["home"])
+        self.assertEqual(read()["pendingText"],"Check this")
+        self.db.execute("INSERT INTO messages VALUES (2,'dm','assistant','ok',NULL,NULL,1,NULL,'stop',NULL)")
+        turn = read()["turns"][0]
+        self.assertEqual(turn["question"],"Check this")
+        self.assertEqual(turn["images"],[None])
+        self.assertNotIn("private instructions",json.dumps(turn))
+        self.db.execute("UPDATE messages SET display_metadata=NULL WHERE id=1")
+        self.assertNotIn("private instructions",json.dumps(read()))
+
+    def test_send_picture_accepts_empty_caption(self):
+        from controls import message_exchange
+        self.req.update(text="", images=[dict(path="/missing.png")])
+        frames = self.run_send(lambda *args:self.sent.append(args))
+        self.assertEqual(frames[-1]["exit_code"],1)
+        self.assertFalse(self.sent)
+
+    def test_selected_photo_is_sent_once_as_a_file(self):
+        from pathlib import Path
+        photo = (Path.cwd() / "Assets/AppIcon.png").resolve()
+        st = photo.stat()
+        image = dict(url=photo.as_uri(),inode=st.st_ino,size=st.st_size,
+                     seconds=st.st_mtime_ns//10**9,nanos=st.st_mtime_ns%10**9)
+        self.req.update(text="",images=[image])
+        def accept(chat, caption, photos):
+            self.sent.append((chat, caption, photos))
+            self.assertEqual(Path(photos[0]).read_bytes(),photo.read_bytes())
+            self.assertNotEqual(Path(photos[0]),photo)
+            self.db.execute("INSERT INTO messages VALUES (1,'dm','user',?,NULL,NULL,1,NULL,NULL,'spc-1')",
+                            ("(attachment)\n\n[Image attached at: /missing.png]\n[screenshot]",))
+            self.db.execute("INSERT INTO messages VALUES (2,'dm','assistant','seen',NULL,NULL,1,NULL,'stop',NULL)")
+            return "accepted"
+        self.assertEqual(self.run_send(accept)[-1]["text"],"seen")
+        self.assertFalse(Path(self.sent[0][2][0]).exists())
+        self.assertEqual(self.sent[0][1],"")
+        image["inode"] += 1
+        self.assertEqual(self.run_send(accept)[-1]["exit_code"],1)
+        self.assertEqual(len(self.sent),1)
+
+    def test_only_verified_cache_paths_are_rendered(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from controls import cached_photo
+        with TemporaryDirectory(dir=".build") as tmp, patch.object(Path,"home",return_value=Path(tmp).resolve()):
+            root = Path.home()/".hermes/profiles/finn/cache/documents/native-inputs"/("a"*64)
+            root.mkdir(parents=True)
+            item = root/"sample.png"
+            item.write_bytes(b"fixture")
+            self.assertEqual(cached_photo(str(item)),str(item))
+            alias = root/"link.png"
+            alias.symlink_to(item)
+            self.assertIsNone(cached_photo(str(alias)))
+            self.assertIsNone(cached_photo(str(Path.cwd()/"Assets/AppIcon.png")))
+
+    def test_each_message_keeps_its_boundary(self):
+        from controls import thread_history
+        self.db.executescript("""
+            INSERT INTO messages VALUES
+            (1,'dm','user','one'||char(10)||'two',NULL,NULL,1,NULL,NULL,'spc-1'),
+            (2,'dm','user','line A'||char(10)||'line B',NULL,NULL,1,NULL,NULL,'spc-3'),
+            (3,'dm','assistant','internal',NULL,NULL,1,'[]','tool_calls',NULL),
+            (4,'dm','assistant','checking',NULL,NULL,1,'[]','tool_calls',NULL),
+            (5,'dm','assistant','ready[split]done',NULL,NULL,1,NULL,'stop',NULL);
+        """)
+        recent = {'spc-1':'one','spc-2':'two','spc-3':'line A\nline B','out':'checking'}
+        turns = thread_history(self.db,'dm',self.link["home"],recent)['turns']
+        self.assertEqual([t['question'] for t in turns if t['question']],["one","two","line A\nline B"])
+        self.assertEqual([t['answer'] for t in turns if t['answer']],["checking","ready","done"])
+        recent['spc-2'] = "unrelated"
+        untouched = thread_history(self.db,'dm',self.link["home"],recent)['turns']
+        self.assertEqual(untouched[0]['question'],"one\ntwo")

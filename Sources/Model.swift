@@ -11,6 +11,7 @@ struct ConversationTurn: Identifiable {
     let height: CGFloat
 
     var verbatim = false
+    var images: [URL?] = []
 
     // Strip a shallow common margin, not the relative indentation of nested items.
     // Code blocks, tabs and protocol text are intentionally left alone.
@@ -164,6 +165,8 @@ final class Model: ObservableObject {
     private(set) var sharedHome = false
     @Published private(set) var viaMessages = false
     private var lastObservedRow = 0
+    @Published private(set) var currentImages: [URL?] = []
+    private var sendingImages = [TrayAsset]()
     @Published private(set) var waitingOnPhone = false
     @Published private var restoringHistory = false
     @Published private var historyUnavailable = false
@@ -194,6 +197,9 @@ final class Model: ObservableObject {
             self.sharedHome = result.source == "photon"
             self.viaMessages = self.sharedHome && result.imessage == true
             self.session = result.session
+            func photos(_ paths: [String?]?) -> [URL?] {
+                (paths ?? []).map { path in path.map { URL(fileURLWithPath:$0) } }
+            }
             var pairs: [UUID:MessagePair] = [:]
             var history = result.turns.map { item in
                 let id = UUID()
@@ -204,7 +210,8 @@ final class Model: ObservableObject {
                     links.append(link)
                 }
                 return ConversationTurn(id:id, question:item.question, answer:answer, displayText:answer,
-                    card:card, checked:[], links:links, height:self.bubbleHeight(item.question) + self.bubbleHeight(answer) + 10)
+                    card:card, checked:[], links:links, height:self.bubbleHeight(item.question) + self.bubbleHeight(answer) + 10 + CGFloat(item.images?.count ?? 0) * 190,
+                    images:photos(item.images))
             }
             let pending = self.viaMessages ? result.pendingText : nil
             self.waitingOnPhone = pending != nil
@@ -212,6 +219,7 @@ final class Model: ObservableObject {
             self.receipts = pairs
             self.transcript = history
             self.answerID = last?.id ?? UUID()
+            self.currentImages = pending == nil ? (last?.images ?? []) : photos(result.pendingImages)
             self.question = pending ?? last?.question ?? ""
             self.answer = last?.answer ?? ""
             self.status = last == nil ? "" : "Finn"
@@ -229,7 +237,7 @@ final class Model: ObservableObject {
         if continuing, session != nil {
             if completed {
                 let snapshot = ConversationTurn(id:answerID, question:question, answer:answer,displayText:readingText,
-                    card:card, checked:checked, links:links, height:exchangeHeight)
+                    card:card, checked:checked, links:links, height:exchangeHeight, images:currentImages)
                 transcript.append(snapshot)
                 previous = snapshot
             }
@@ -239,6 +247,7 @@ final class Model: ObservableObject {
             transcript = []
             session = nil
         }
+        currentImages = []
         completed = false
         question = text
         scrollToTurn = nil
@@ -258,7 +267,7 @@ final class Model: ObservableObject {
     }
     var showsSendHint: Bool {
         guard shelf == nil, tool == nil, control == nil, !actions, preview == nil,
-              !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !outgoingImages.isEmpty,
               !Definition.isNote(query.trimmingCharacters(in:.whitespacesAndNewlines)) else { return false }
         return finnFallback || replying || hasAttachment
     }
@@ -424,9 +433,9 @@ final class Model: ObservableObject {
         return rows.indices.contains(selection) ? rows[selection] : nil
     }
     var running: Bool { turn != nil }
-    var showingAnswer: Bool { !question.isEmpty && (query.isEmpty || replying) && target == nil && attachment == nil && tool == nil }
+    var showingAnswer: Bool { (!question.isEmpty || (sharedHome && !answer.isEmpty)) && (query.isEmpty || replying) && (viaMessages || (target == nil && attachment == nil)) && tool == nil }
     var composingFirstMessage: Bool {
-        replying && question.isEmpty && tool == nil && !hasAttachment && shelf == nil
+        replying && question.isEmpty && !showingAnswer && tool == nil && (!hasAttachment || viaMessages) && shelf == nil
     }
     var inConversation: Bool { showingAnswer && shelf == nil && !actions && preview == nil }
     var composingDuringReply: Bool { running && replying && !query.isEmpty && inConversation }
@@ -434,7 +443,7 @@ final class Model: ObservableObject {
     var showsProgressDots: Bool { running && !answer.isEmpty && status != "Writing…" }
     var currentExchange: ConversationTurn {
         ConversationTurn(id:answerID,question:question,answer:answer,displayText:readingText,card:card,checked:checked,links:links,height:0,
-                         verbatim:control != nil || pendingReply != nil || status == "Input required")
+                         verbatim:control != nil || pendingReply != nil || status == "Input required", images: currentImages)
     }
 
     var bubbleWidth: CGFloat { min(560, CGFloat(preferences.width) * 0.78) }
@@ -452,7 +461,7 @@ final class Model: ObservableObject {
     }
 
     private var exchangeHeight: CGFloat {
-        var result = bubbleHeight(question)
+        var result = bubbleHeight(question) + CGFloat(currentImages.count) * 190
         if !answer.isEmpty {
             let turn = currentExchange
             let body = turn.webLinks.isEmpty && !turn.verbatim ? ConversationTurn.alignedProse(turn.displayText) : String(turn.richAnswer.characters)
@@ -503,7 +512,7 @@ final class Model: ObservableObject {
             let extra: CGFloat = findMode && canSearchConnected ? 34 : 0
             return min(460, 139 + detail + extra + row * CGFloat(max(1,visibleItems.count)))
         }
-        if hasAttachment { return 68 }
+        if hasAttachment && !viaMessages { return 68 }
         if showingAnswer {
             let base: CGFloat = composingDuringReply ? (awaitingAnswer ? 120 : 78) : (awaitingAnswer ? 66 : (running ? 36 : 78))
             func reactionHeight(_ id: UUID) -> CGFloat {
@@ -1049,7 +1058,7 @@ final class Model: ObservableObject {
             askEverywhere()
             return
         }
-        guard tool == nil,!query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
+        guard tool == nil, !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !outgoingImages.isEmpty else { return }
         if waitingOnPhone || (running && replying) {
             warning = Self.waitForReply
             resize()
@@ -1089,15 +1098,18 @@ final class Model: ObservableObject {
             saveShortcut(key)
             return
         }
-        if viaMessages && hasAttachment {
-            attachmentError("Send attachments directly in Messages.")
+        let photos = outgoingImages
+        if viaMessages && hasAttachment && (photos.isEmpty || !photos.allSatisfy({ $0.current && Self.photoExtensions.contains($0.url.pathExtension.lowercased()) })) {
+            attachmentError("Choose an available image for iMessage.")
             return
         }
         let path = target?.path
         submittedFile = fileTarget
         target = nil
         sentIntent = intent
-        beginQuestion(text, continuing: !intent.independent)
+        beginQuestion(!photos.isEmpty && text.isEmpty ? "(attachment)" : text, continuing: !intent.independent)
+        sendingImages = photos
+        currentImages = photos.map { $0.url }
         inFlight = attachment
         attachment = nil
         canSave = path == nil && inFlight == nil && !replying && !Preferences.isCustomization(text)
@@ -1133,6 +1145,7 @@ final class Model: ObservableObject {
         if !answer.isEmpty && pendingReply == nil && session != nil { completed = true }
         if answer.isEmpty, let previous {
             if transcript.last?.id == previous.id { transcript.removeLast() }
+            currentImages = previous.images
             question = previous.question
             answer = previous.answer
             card = previous.card
@@ -1154,7 +1167,7 @@ final class Model: ObservableObject {
     }
 
     private func recoverDraft(_ reason: String) {
-        let draft = question
+        let draft = !sendingImages.isEmpty && question == "(attachment)" ? "" : question
         let canRestore = answer.isEmpty && streamBuffer.isEmpty && query.isEmpty && tool == nil
             && pausedDraft.isEmpty && !hasAttachment
         if canRestore, let exchange = submittedExchange {
@@ -1273,7 +1286,7 @@ final class Model: ObservableObject {
                     if let card = self.card {
                         for link in card.links where !self.links.contains(where:{$0.url == link.url}) { self.links.append(link) }
                     }
-                    if !self.answer.isEmpty { self.syncMessages(self.currentExchange) }
+                    if !self.answer.isEmpty && !self.viaMessages { self.syncMessages(self.currentExchange) }
                     if self.canSave { self.suggestSave = self.local.habits.repeated(self.question) }
                 }
             }
@@ -1291,7 +1304,9 @@ final class Model: ObservableObject {
             } else if sharedHome, let text {
                 guard let service = backend as? HomeSender, let session else { throw CocoaError(.fileReadUnknown) }
                 // Never put hidden vocabulary, settings context or private file paths on iMessage.
-                stop = try service.sendHome(viaMessages ? question : text, session:session, viaMessages:viaMessages, receive:receive)
+                let caption = !sendingImages.isEmpty && question == "(attachment)" ? "" : question
+                stop = try service.sendHome(viaMessages ? caption : text, session:session, viaMessages:viaMessages,
+                                            images:sendingImages, receive:receive)
             } else if let text {
                 stop = try backend.run(text,session:session,receive:receive)
             } else { throw CocoaError(.fileNoSuchFile) }

@@ -150,11 +150,15 @@ enum ThumbnailLoader {
 struct Thumbnail: View {
     let url: URL
     var fit = false
+    var radius: CGFloat = 0
     @State private var image: NSImage?
     @State private var job: BlockOperation?
     var body: some View {
         Group {
-            if let image { Image(nsImage:image).resizable().aspectRatio(contentMode:fit ? .fit : .fill) }
+            if let image {
+                Image(nsImage:image).resizable().aspectRatio(contentMode:fit ? .fit : .fill)
+                    .clipShape(RoundedRectangle(cornerRadius:radius,style:.continuous))
+            }
             else if fit {
                 Color.primary.opacity(0.07).overlay { Image(systemName: "photo") }
             } else { Image(systemName:"photo") }

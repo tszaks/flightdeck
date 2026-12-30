@@ -215,6 +215,7 @@ struct Attachment {
     var trayReferences = Set<TrayAsset>()
     var symbol = "text.quote"
     var captures: [TrayAsset] = []
+    var chosenPhotos: [TrayAsset] = []
     func remove() {
         if let stagedImage, stagedImage.current { try? FileManager.default.removeItem(at: stagedImage.url) }
     }
@@ -246,8 +247,8 @@ extension Model {
     func showTasks() {
         guard let desk else { return }
         var items = [ToolItem(title: "New search", detail: "⌘N", symbol: "plus") { $0.desk?.newTask() }]
-        for model in desk.models where !model.question.isEmpty || !model.pausedDraft.isEmpty || model.attachment != nil || model.target != nil {
-            let title = model.question.isEmpty ? "Draft · "+String((model.attachment?.label ?? model.target?.lastPathComponent ?? model.pausedDraft).prefix(60)) : model.question
+        for model in desk.models where model.sharedHome || !model.question.isEmpty || !model.pausedDraft.isEmpty || model.attachment != nil || model.target != nil {
+            let title = model.sharedHome ? "Finn" : model.question.isEmpty ? "Draft · "+String((model.attachment?.label ?? model.target?.lastPathComponent ?? model.pausedDraft).prefix(60)) : model.question
             items.append(
                 ToolItem(
                     title: title, detail: model.status,

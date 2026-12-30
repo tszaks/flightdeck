@@ -33,7 +33,13 @@ struct FileTarget {
 }
 
 extension Model {
-    var canAttach: Bool { !viaMessages && !running && control == nil && tool == nil && !actions && preview == nil }
+    static let photoExtensions: Set<String> = ["png","jpg","jpeg","gif","heif","heic","webp"]
+    var outgoingImages: [TrayAsset] {
+        guard viaMessages, let attachment else { return [] }
+        if let photo = attachment.stagedImage { return [photo] }
+        return attachment.chosenPhotos.isEmpty ? attachment.captures : attachment.chosenPhotos
+    }
+    var canAttach: Bool { !running && control == nil && tool == nil && !actions && preview == nil }
 
     func attachmentError(_ message: String) {
         warning = message
@@ -42,6 +48,18 @@ extension Model {
 
     func attachFiles(_ urls: [URL]) {
         guard canAttach else { return }
+        if viaMessages {
+            guard !urls.isEmpty, urls.count <= 12,
+                  urls.allSatisfy({ Self.photoExtensions.contains($0.pathExtension.lowercased()) }) else {
+                attachmentError("Choose up to 12 photos for iMessage.")
+                return
+            }
+            let assets = urls.compactMap(TrayAsset.snapshot)
+            guard assets.count == urls.count else { attachmentError("This photo isn’t available."); return }
+            attach(Attachment(label: assets.count == 1 ? "Photo" : "\(assets.count) photos",
+                              content:"", symbol:"photo", chosenPhotos:assets))
+            return
+        }
         guard urls.count == 1, let url = urls.first, url.isFileURL else {
             attachmentError("Choose one file or folder.")
             return
@@ -114,7 +132,8 @@ struct AttachmentChip: View {
     @ObservedObject var model: Model
     var body: some View {
         HStack(spacing: 8) {
-            if let captures = model.attachment?.captures, !captures.isEmpty {
+            let captures = model.viaMessages ? model.outgoingImages : model.attachment?.captures ?? []
+            if !captures.isEmpty {
                 HStack(spacing:-7) {
                     ForEach(Array(captures.prefix(3)),id:\.self) { asset in
                         Thumbnail(url:asset.url).frame(width:30,height:22)

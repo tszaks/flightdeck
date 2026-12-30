@@ -50,6 +50,7 @@ extension Tests {
         try interruptionChecks(root)
         draftTransitions()
         try capturePrivacy(root)
+        try photoMessages(root)
         sharedMessages()
         relaunchChat()
         try continuousChat()
@@ -447,6 +448,54 @@ extension Tests {
 
     }
 
+    private static func photoMessages(_ root: URL) throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.display = { k.panel.bind($0) }
+        desk.local.messagesReader = { _ in }
+        let path = root.appendingPathComponent("Sample.png")
+        let fixture = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("Assets/AppIcon.png")
+        try FileManager.default.copyItem(at:fixture,to:path)
+        let pair = MessagePair(outgoing:.init(id:1),incoming:.init(id:2))
+        k.finn.readHistory = { _, done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                .init(question:"How does this look?",answer:"I can see it.",pair:pair,images:[path.path])
+            ],imessage:true))
+        }
+        desk.messageFinn()
+        let thread = desk.active
+        check(thread.currentExchange.images.first == path,"restore verified photo")
+        try Proof.render(thread,"photo-message")
+        for theme in ["light", "dark"] {
+            let file = URL(fileURLWithPath:"dist/proof/photo-message-" + theme + ".png")
+            let image = try NSBitmapImageRep(data: Data(contentsOf:file))!
+            let scale = image.pixelsWide / thread.preferences.width
+            var blue = 0
+            for x in stride(from: 45, through: 170, by: 5) {
+                for y in stride(from: 40, through: 160, by: 5) {
+                    let pixel = image.colorAt(x:image.pixelsWide-x*scale,y:y*scale)!.usingColorSpace(.sRGB)!
+                    if pixel.blueComponent > pixel.redComponent + 0.15 { blue += 1 }
+                }
+            }
+            check(blue > 250, "photo renders in " + theme)
+        }
+        thread.attachFiles([path])
+        check(thread.inConversation && thread.showsSendHint,"image alone enables Send and stays in chat")
+        thread.enter()
+        check(k.finn.sentPhotos.first?.url == path && k.finn.homeSends == [""] && k.finn.questions.isEmpty,
+              "send image alone through Messages")
+        k.finn.events.last?(.result("Received","dm",0))
+        thread.attachFiles([path])
+        thread.editField("caption")
+        thread.enter()
+        check(k.finn.homeSends.last == "caption" && k.finn.sentPhotos.count == 1, "caption excludes file path")
+        k.finn.events.last?(.result("Received","dm",0))
+        thread.attachFiles([path])
+        try Data([0]).write(to:path,options:.atomic)
+        thread.enter()
+        check(k.finn.homeSends.count == 2 && !thread.notice.isEmpty, "replaced photo not sent")
+    }
+
     private static func sharedMessages() {
         let k = Keyboard([Hit(name:"Calculator",kind:.app)])
         let launcher = Desk(k.model)
@@ -483,7 +532,7 @@ extension Tests {
         thread.enter()
         check(backend.questions.isEmpty && backend.homeSends.isEmpty, "cannot send before home verification")
         resolve?(phone("today"))
-        check(thread.watchedSession == "dm" && !thread.canAttach, "watch visible linked text chat")
+        check(thread.watchedSession == "dm" && thread.canAttach, "watch visible linked text chat")
         thread.definitions = [Definition(term:"tomorrow",meaning:"private value")]
         check(thread.query == "and tomorrow?" && thread.answer == "today", "home sync preserves draft")
         thread.enter()

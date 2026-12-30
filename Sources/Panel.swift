@@ -99,7 +99,7 @@ struct LauncherView: View {
             if tool.key.hasPrefix("weather ") { return "Another city" }
             return "Filter " + tool.title.lowercased()
         }
-        if model.hasAttachment { return "What would you like to know?" }
+        if model.hasAttachment { return model.viaMessages ? "Add a caption" : "What would you like to know?" }
         if model.inConversation || model.replying { return model.viaMessages ? "iMessage Finn" : "Message Finn" }
         if model.showsFirstLaunchHints { return "Search your Mac" }
         return model.canFollowUp ? "Message Finn" : "Search"

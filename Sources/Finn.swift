@@ -252,18 +252,20 @@ struct ThreadHistory: Decodable {
     struct Turn: Decodable {
         let question: String
         let answer: String
-        let pair: MessagePair
+        let pair: MessagePair?
+        var images: [String?]? = nil
     }
     let session: String
     let source: String
     let turns: [Turn]
     var imessage: Bool? = nil
     var pendingText: String? = nil
+    var pendingImages: [String?]? = nil
     var lastRow: Int? = nil
 }
 
 protocol HomeSender {
-    func sendHome(_ text: String, session: String, viaMessages: Bool, receive: @escaping (Event) -> Void) throws -> () -> Void
+    func sendHome(_ text: String, session: String, viaMessages: Bool, images: [TrayAsset], receive: @escaping (Event) -> Void) throws -> () -> Void
 }
 
 extension Hermes: HomeSender {
@@ -280,11 +282,18 @@ extension Hermes: HomeSender {
         }
     }
 
-    func sendHome(_ text: String, session: String, viaMessages: Bool, receive: @escaping (Event) -> Void) throws -> () -> Void {
+    func sendHome(_ text: String, session: String, viaMessages: Bool, images: [TrayAsset], receive: @escaping (Event) -> Void) throws -> () -> Void {
         guard let script = Bundle.main.url(forResource:"controls", withExtension:"py") else {
             throw CocoaError(.fileNoSuchFile)
         }
-        let input = try JSONEncoder().encode(["operation":viaMessages ? "send-imessage" : "send-home", "session":session, "text":text])
+        struct Request: Encodable {
+            let operation: String
+            let session: String
+            let text: String
+            let images: [TrayAsset]
+        }
+        let input = try JSONEncoder().encode(Request(operation: viaMessages ? "send-imessage" : "send-home",
+                                                     session: session, text: text, images: images))
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         return try launch(python, ["-IB",script.path], input:input, receive:receive)
     }

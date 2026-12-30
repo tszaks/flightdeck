@@ -535,7 +535,25 @@ struct Conversation: View {
 
     private func exchange(_ turn: ConversationTurn, current: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            BubbleText(turn: turn, outgoing: true, model: model)
+            ForEach(turn.images.indices, id: \.self) { index in
+                Group {
+                    if let url = turn.images[index] {
+                        Button {
+                            model.preview = url
+                            model.resize()
+                        } label: {
+                            Thumbnail(url:url, fit:true, radius:16)
+                                .frame(width:min(310,model.bubbleWidth),height:180,alignment:.trailing)
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("Preview photo")
+                    } else {
+                        Label("Photo unavailable",systemImage:"photo").foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth:.infinity,alignment:.trailing)
+            }
+            if !turn.question.isEmpty && (turn.images.isEmpty || turn.question != "(attachment)") {
+                BubbleText(turn: turn, outgoing: true, model: model)
+            }
             if !turn.answer.isEmpty || turn.card != nil || !turn.links.isEmpty
                 || (current && (!model.awaitingAnswer || model.composingDuringReply))
             {
