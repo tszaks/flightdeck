@@ -183,11 +183,19 @@ extension Model {
                     url: entry.url
                 ) { $0.choose(entry) })
         }
-        tool?.items = items
+        func fileItem(_ hit:Hit) -> ToolItem? {
+            guard let url = hit.url else { return nil }
+            return ToolItem(title:hit.name,detail:url.deletingLastPathComponent().lastPathComponent,symbol:"doc",url:url) { $0.choose(hit) }
+        }
+        let cached = local.suggestions.results(q,preferences:preferences).compactMap(fileItem)
+        let interim = Set(cached.map(\.id))
+        tool?.items = items + cached
         guard q.count >= 2, !preferences.include.isEmpty else { return }
         files.find(q) { [weak self] hits in
             guard let self, self.generation == revision, self.tool?.id == token, self.query == q else { return }
-            var updated = self.tool?.items ?? []
+            self.local.suggestions.remember(hits)
+            let selected = self.visibleItems.indices.contains(self.toolIndex) ? self.visibleItems[self.toolIndex] : nil
+            var updated = (self.tool?.items ?? []).filter { !interim.contains($0.id) }
             for hit in hits where self.preferences.results.contains(hit.category) {
                 guard let url = hit.url, self.preferences.allows(url) else { continue }
                 updated.append(
@@ -197,6 +205,9 @@ extension Model {
                     ) { $0.choose(hit) })
             }
             self.tool?.items = updated
+            if let selected, let i = updated.firstIndex(where: { $0.id == selected.id || (selected.url != nil && $0.url == selected.url) }) {
+                self.toolIndex = i
+            } else { self.toolIndex = 0 }
             self.resize()
         }
     }

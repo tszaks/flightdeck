@@ -58,6 +58,9 @@ final class Model: ObservableObject {
     var height: CGFloat { contentHeight + (definitions.isEmpty ? 0 : 34) + (attachment == nil ? 0 : 36) + (warning.isEmpty ? 0 : 29) }
     func apply(_ prefs: Preferences, warning message: String) {
         let old = preferences
+        if old.include != prefs.include || old.skip != prefs.skip || old.results != prefs.results {
+            local.suggestions.reset()
+        }
         preferences = prefs
         warning = message.isEmpty ? keyWarning : message
         (files as? MetadataFiles)?.preferences = prefs
@@ -243,26 +246,32 @@ final class Model: ObservableObject {
         if q.count >= 2 && !q.hasSuffix("?") && selection == local.count {
             waitingForFiles = true
         }
-        files.find(q) { [weak self, generation] hits in
-            guard let self, generation == self.generation else { return }
-            self.waitingForFiles = false
-            let selected = self.rows[self.selection]
-            let allowed = hits.filter { hit in hit.url.map { self.preferences.allows($0) } ?? true }
-            let merged = Search.ranked(q, in: (local + allowed).map(Search.Entry.init), picks:self.picks, preferences:self.preferences)
-            var mergedRows = self.local.habits.order(merged,query:q,context:self.usageContext)
+        func merge(_ hits:[Hit], final:Bool, into model:Model) {
+            if final { model.waitingForFiles = false }
+            let selected = model.rows[model.selection]
+            let allowed = hits.filter { hit in hit.url.map { model.preferences.allows($0) } ?? true }
+            let merged = Search.ranked(q, in: (local + allowed).map(Search.Entry.init), picks:model.picks, preferences:model.preferences)
+            var mergedRows = model.local.habits.order(merged,query:q,context:model.usageContext)
             let tools = local.filter { $0.kind == .tool }
             let place = mergedRows.firstIndex { !Search.strong($0,q) } ?? mergedRows.count
             mergedRows.insert(contentsOf:tools,at:place)
-            mergedRows = Array(mergedRows.prefix(self.preferences.maxResults))
-            self.rows = mergedRows + [.ask]
-            if self.navigated {
+            mergedRows = Array(mergedRows.prefix(model.preferences.maxResults))
+            model.rows = mergedRows + [.ask]
+            if model.navigated {
                 // Keep the user's explicit choice even when metadata arrives late.
-                if !self.rows.contains(selected) { self.rows.insert(selected, at: 0) }
-                self.selection = self.rows.firstIndex(of: selected) ?? 0
+                if !model.rows.contains(selected) { model.rows.insert(selected, at: 0) }
+                model.selection = model.rows.firstIndex(of: selected) ?? 0
             } else {
-                self.selection = mergedRows.first.map { Search.strong($0,q) } == true ? 0 : mergedRows.count
+                model.selection = mergedRows.first.map { Search.strong($0,q) } == true ? 0 : mergedRows.count
             }
-            self.resize()
+            model.resize()
+        }
+        let cached = self.local.suggestions.results(q,preferences:preferences)
+        if !cached.isEmpty { merge(cached,final:false,into:self) }
+        files.find(q) { [weak self,generation] hits in
+            guard let self,self.generation == generation else { return }
+            self.local.suggestions.remember(hits)
+            merge(hits,final:true,into:self)
         }
     }
 

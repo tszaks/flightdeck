@@ -117,6 +117,7 @@ struct Tool {
 
 final class LocalState {
     let habits = Habits()
+    let suggestions = FileSuggestions()
     var spot: Spot?
     var location: CLLocationManager?
     var until: Date?

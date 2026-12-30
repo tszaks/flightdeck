@@ -58,3 +58,5 @@ Search understands abbreviated words, initials, accent folding and one-edit typo
 Task switching retains drafts in memory. A new approval always starts with a blank reply. A separate draft holds anything that was already being typed. Quitting clears those drafts. Settings changes from two writers are merged when they touch different fields. Conflicting changes need a retry.
 
 The source app icon is in Assets/AppIcon.png. Building generates ten sizes with sips and iconutil. The monochrome menu bar mark is drawn by AppKit, with progress and approval states taking priority.
+
+File searches reuse up to 1,200 recently returned paths in memory for three minutes. Typing a refinement can show matches before the fresh Spotlight query finishes. Changing search folders or categories clears these suggestions. Flightdeck never stores the file index on disk.

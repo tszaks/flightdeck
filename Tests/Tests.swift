@@ -119,6 +119,7 @@ struct Tests {
         everyday()
         playbackTests()
         spotTests()
+        try fileSuggestions()
         interruptions()
         try processTest()
         if failures > 0 { exit(1) }
