@@ -37,11 +37,13 @@ final class AccessCenter: NSObject, ObservableObject {
     let location = CLLocationManager()
     private let calendar = EKEventStore()
     private var bluetooth: CBCentralManager?
+    private let spot = Spot.installed()
     @Published var includeOthers = false
     var targets: [(String,String)] { (TabRecord.sources(includeOthers:includeOthers) + Player.allCases.map { ($0.name,$0.rawValue) })
-        .filter { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.1) != nil }
+        .filter { (spot == nil || $0.1 != Player.spotify.rawValue) && NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.1) != nil }
     }
 
+    var usesSpotifyCLI: Bool { spot != nil }
     func refresh() {
         grants["Accessibility"] =
             AXIsProcessTrusted() ? .allowed : (grants["Accessibility"] == .settings ? .settings : .request)
@@ -69,16 +71,28 @@ final class AccessCenter: NSObject, ObservableObject {
         }
     }
 
+    private var probes = [String:UUID]()
     func automation(_ name: String, _ id: String, ask: Bool) {
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else {
             grants[name] = .closed
             return
         }
         grants[name] = .waiting
+        let token = UUID()
+        probes[name] = token
+        DispatchQueue.main.asyncAfter(deadline:.now()+(ask ? 45 : 3)) {
+            guard self.probes[name] == token else { return }
+            self.probes[name] = nil
+            self.grants[name] = ask ? .settings : .request
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             let target = NSAppleEventDescriptor(bundleIdentifier: id)
             let result = AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, ask)
-            DispatchQueue.main.async { self.grants[name] = Grant.automation(result) }
+            DispatchQueue.main.async {
+                guard self.probes[name] == token else { return }
+                self.probes[name] = nil
+                self.grants[name] = Grant.automation(result)
+            }
         }
     }
 
@@ -154,6 +168,11 @@ struct PermissionView: View {
                     row("Desktop", "Screenshots and Tray originals", "FilesAndFolders")
                     row("Downloads", "Downloaded files and AirDrops", "FilesAndFolders")
                     row("Documents", "Search and open protected files", "FilesAndFolders")
+                }
+                if center.usesSpotifyCLI {
+                    Section("Spotify Connect") {
+                        Label("Uses your spot CLI sign-in. No Automation access needed.",systemImage:"hifispeaker")
+                    }
                 }
                 Section("Automation · open each app before requesting") {
                     ForEach(center.targets, id: \.1) { name, id in

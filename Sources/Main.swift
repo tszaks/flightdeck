@@ -31,6 +31,17 @@ final class Launcher: NSObject, NSApplicationDelegate {
         item.button?.image = Brand.mark
         item.button?.toolTip = product+" — "+tagline
         desk = Desk(panel.model)
+        desk.local.spot = Spot.installed()
+        if CommandLine.arguments.contains("--check-spot") {
+            if let spot = desk.local.spot {
+                spot.run(.now) { result in
+                    if case .success(let status) = result, status.active != nil {
+                        print("Spotify CLI status verified")
+                    } else { print("Spotify CLI unavailable") }
+                    fflush(stdout)
+                }
+            } else { print("Spotify CLI not installed") }
+        }
         desk.display = { [weak self] in self?.panel.bind($0) }
         desk.indicator = { [weak self] symbol, hint in
             self?.item.button?.image = symbol == "magnifyingglass" ? Brand.mark : NSImage(systemSymbolName:symbol,accessibilityDescription:product)

@@ -117,6 +117,7 @@ struct Tool {
 
 final class LocalState {
     let habits = Habits()
+    var spot: Spot?
     var location: CLLocationManager?
     var until: Date?
     var alarm: Timer?

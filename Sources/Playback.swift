@@ -69,6 +69,7 @@ struct Playback {
 
 extension Model {
     func music(_ key: String) {
+        if local.spot != nil && key != "apple music" { spotify(); return }
         let player = Player.preferred(
             command: key, running: Set(Player.allCases.filter(playback.running)),
             installed: Set(Player.allCases.filter(playback.installed)))
