@@ -19,6 +19,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
     private var panel: LauncherPanel!
     private var desk: Desk!
+    private var warmup: FileWarmup!
     private var hotKey: EventHotKeyRef?
     private let settings = SettingsStore(url:SettingsStore.location)
     private var window: NSWindow?
@@ -31,6 +32,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
         item.button?.image = Brand.mark
         item.button?.toolTip = product+" — "+tagline
         desk = Desk(panel.model)
+        warmup = FileWarmup(desk.local.suggestions)
         desk.local.spot = Spot.installed()
         if CommandLine.arguments.contains("--check-spot") {
             if let spot = desk.local.spot {
@@ -75,6 +77,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
                 fflush(stdout)
             }
             for model in self.desk.models { model.apply(preferences,warning:warning) }
+            self.warmup.configure(preferences)
         }
         settings.start(legacy:SettingsStore.location.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Finnlight/settings.json"))
         if CommandLine.arguments.contains("--check-aside") {

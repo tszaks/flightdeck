@@ -31,7 +31,7 @@ struct ToolView: View {
             }.padding(.horizontal, 10)
             if model.findMode {
                 Button(Discovery.label(model.query)) { model.askEverywhere() }
-                    .disabled(model.query.isEmpty || model.running || model.control != nil).padding(.horizontal,10)
+                    .disabled(!model.canSearchConnected).padding(.horizontal,10)
                 if !tool.message.isEmpty { Text(tool.message).font(.caption).foregroundStyle(.secondary).padding(.horizontal,10) }
                 if model.visibleItems.isEmpty && tool.message.isEmpty {
                     Text(model.query.isEmpty ? "Type to search local results." : "No local matches").foregroundStyle(.secondary).padding(10)
@@ -76,6 +76,7 @@ struct ToolView: View {
                                         .help("Select or drag original files")
                                     }
                                     Button {
+                                        model.selectionLost = false
                                         model.toolIndex = index
                                         item.perform(model)
                                     } label: {
@@ -97,7 +98,7 @@ struct ToolView: View {
                                                 .system(size: CGFloat(model.preferences.textSize)))
                                             Spacer()
                                             Text(verbatim: item.detail).lineLimit(1).opacity(0.8)
-                                            if index == model.toolIndex { Image(systemName: "return") }
+                                            if index == model.toolIndex && !model.selectionLost { Image(systemName: "return") }
                                         }.padding(.horizontal, 12).frame(
                                             height: tool.key == "screenshots" || item.asset != nil
                                                 ? 72 : model.rowHeight
@@ -105,10 +106,10 @@ struct ToolView: View {
                                         .contentShape(Rectangle())
                                     }.buttonStyle(.plain).id(index)
                                         .foregroundStyle(
-                                            index == model.toolIndex ? model.preferences.selectionText : .primary
+                                            index == model.toolIndex && !model.selectionLost ? model.preferences.selectionText : .primary
                                         )
                                         .background(
-                                            index == model.toolIndex ? model.preferences.color : .clear,
+                                            index == model.toolIndex && !model.selectionLost ? model.preferences.color : .clear,
                                             in: RoundedRectangle(cornerRadius: 12))
                                 }
                             }

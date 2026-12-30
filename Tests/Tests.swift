@@ -147,6 +147,8 @@ struct Tests {
         if failures > 0 { exit(1) }
         print("PASS ranking, filtering, cancellation, math, JSONL, arguments, session, refusal, Stop, process, inline replies, result rows, file actions, live settings, shortcuts, reset, window corners, tools, cards, background work, clipboard, Tray")
         try Proof.run()
+        try readiness()
+        if failures > 0 { exit(1) }
         var soak = Soak(seed:UInt64(ProcessInfo.processInfo.environment["SOAK_SEED"] ?? "") ?? 12345,scale:100)
         try soak.run()
         if failures > 0 { exit(1) }

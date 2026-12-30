@@ -22,3 +22,5 @@ bash scripts/build.sh
 For search, keyboard and concurrency changes, run `bash scripts/soak.sh`. It includes the normal test suite. Reports are written to `dist/proof/`. Counts include repeated assertions across scenarios.
 
 Keep ordinary searches local. Tests should use injected services, temporary files and isolated clipboard fixtures. Never bypass approvals. Keep personal settings, credentials, production prompts, user filenames and unreviewed screenshots out of commits and issues.
+
+See the [distribution guide](docs/Distribution.md) for the separate Developer ID signing and notarization workflow. Local builds and tests need no distribution credentials.

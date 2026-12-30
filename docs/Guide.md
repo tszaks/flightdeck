@@ -60,3 +60,11 @@ Task switching retains drafts in memory. A new approval always starts with a bla
 The source app icon is in Assets/AppIcon.png. Building generates ten sizes with sips and iconutil. The monochrome menu bar mark is drawn by AppKit, with progress and approval states taking priority.
 
 File searches reuse up to 1,200 recently returned paths in memory for three minutes. Typing a refinement can show matches before the fresh Spotlight query finishes. Changing search folders or categories clears these suggestions. Flightdeck never stores the file index on disk.
+
+## First searches and suggestions
+
+The field opens empty. Press ↓ before typing to show up to three familiar apps, settings or tools. Escape collapses the list. When you choose different results for the same abbreviation in different foreground apps, Flightdeck remembers those corrections separately until quit. No window titles or text selections are collected for ranking.
+
+Flightdeck warms an in-memory index from up to 20,000 recently modified Spotlight entries (180 days, refreshed every five minutes). For a home-directory search it uses Desktop, Documents and Downloads. Explicit folder scopes are included, with skip rules applied. The index holds paths and normalized filenames, never file contents. Each full search still checks Spotlight. Files outside this snapshot can take longer to appear. If a selected file disappears, choose another result with the arrows before pressing Return.
+
+Type `slack: launch plan`, `linear: login`, `mail: invoice`, `messages: dinner` or `chats: design` directly in the field. Return previews local matches. Tab sends an explicit search to Finn, scoped to the named source. A blank term sends nothing. Read-only behavior is requested in the prompt and depends on the connected agent and its tool permissions.

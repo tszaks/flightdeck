@@ -3,6 +3,7 @@ import Foundation
 // A bounded set of recently returned paths. No file contents, raw queries,
 // network access or disk persistence. Spotlight remains authoritative.
 final class FileSuggestions {
+    var index = NameIndex()
     private struct Entry {
         let hit: Hit
         let name: String
@@ -12,7 +13,7 @@ final class FileSuggestions {
     private let limit: Int
     init(limit: Int = 1200) { self.limit = limit }
 
-    func reset() { entries.removeAll() }
+    func reset() { entries.removeAll(); index = NameIndex() }
 
     func remember(_ hits: [Hit], at now: Date = Date()) {
         var seen = Set<URL>()
@@ -30,7 +31,7 @@ final class FileSuggestions {
     }
 
     func results(_ text: String, preferences: Preferences, at now: Date = Date()) -> [Hit] {
-        guard !entries.isEmpty, text.count >= 2, !preferences.include.isEmpty else { return [] }
+        guard (!entries.isEmpty || index.count > 0), text.count >= 2, !preferences.include.isEmpty else { return [] }
         let terms = Search.normalize(text).split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard !terms.isEmpty else { return [] }
         var found = [Hit]()
@@ -41,6 +42,16 @@ final class FileSuggestions {
             else { continue }
             found.append(item.hit)
             if found.count == 12 { break }
+        }
+        if found.count < 12 {
+            var seen = Set(found.compactMap(\.url))
+            for hit in index.matches(terms,limit:32) {
+                guard let url = hit.url, seen.insert(url).inserted,
+                      preferences.results.contains(hit.category), preferences.allows(url),
+                      FileManager.default.fileExists(atPath:url.path) else { continue }
+                found.append(hit)
+                if found.count == 12 { break }
+            }
         }
         return found
     }

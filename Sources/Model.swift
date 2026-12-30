@@ -30,8 +30,11 @@ final class Model: ObservableObject {
     @Published var definitions = [Definition]()
     @Published var suggestSave = false
     var findMode:Bool { tool?.key == "find" }
+    var canSearchConnected: Bool {
+        !running && control == nil && !(Discovery.scope(query)?.term ?? query.trimmingCharacters(in:.whitespacesAndNewlines)).isEmpty
+    }
     func askEverywhere() {
-        guard findMode,!running,control == nil,!query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
+        guard findMode,canSearchConnected else { return }
         desk?.archive(self)
         question = "Find · "+query
         canSave = false
@@ -45,8 +48,13 @@ final class Model: ObservableObject {
     var canSave = false
     var parentTool: (tool:Tool, filter:String, index:Int)?
     private var layoutQueued = false
+    var remoteTask: Task<Void,Never>?
     @Published var tool: Tool? {
         didSet {
+            if oldValue?.id != tool?.id {
+                remoteTask?.cancel()
+                remoteTask = nil
+            }
             guard tool != nil, !layoutQueued else { return }
             layoutQueued = true
             DispatchQueue.main.async { [weak self] in
@@ -123,6 +131,7 @@ final class Model: ObservableObject {
     @Published var links = [Hit]()
     @Published var linkIndex = 0
     var selected: Hit? {
+        if selectionLost { return nil }
         if tool != nil {
             guard visibleItems.indices.contains(toolIndex),let url = visibleItems[toolIndex].url,url.isFileURL else { return nil }
             if let asset = visibleItems[toolIndex].asset, !asset.current { return nil }
@@ -130,7 +139,6 @@ final class Model: ObservableObject {
         }
         if target != nil || attachment != nil { return nil }
         if showingAnswer { return links.indices.contains(linkIndex) ? links[linkIndex] : nil }
-        if selectionLost { return nil }
         return rows.indices.contains(selection) ? rows[selection] : nil
     }
     var running: Bool { turn != nil }
@@ -208,7 +216,7 @@ final class Model: ObservableObject {
     private var closed: Date?
     private var expiry: DispatchWorkItem?
     private var navigated = false
-    @Published private(set) var selectionLost = false
+    @Published var selectionLost = false
 
     init(index: [Hit], backend: FinnBackend = Hermes(), files: Files = MetadataFiles(), defaults: UserDefaults? = nil) {
         self.backend = backend
@@ -234,8 +242,14 @@ final class Model: ObservableObject {
         actions = false
         preview = nil
         if tool != nil { toolIndex = 0; if findMode { updateFind(text) }; resize(); return }
-        if replying || target != nil || attachment != nil { resize(); return }
+        if replying || target != nil || attachment != nil { rows = []; selection = 0; resize(); return }
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let scope = Discovery.scope(q) {
+            rows = [Hit(name:"Search "+scope.source,kind:.tool,command:Command(key:"scoped",title:scope.source,symbol:"magnifyingglass",detail:"Local results · Tab for Finn"))]
+            selection = 0
+            resize()
+            return
+        }
         if let link = Results.directLink(q) {
             rows = [link]
             selection = 0
@@ -331,12 +345,20 @@ final class Model: ObservableObject {
             return
         }
         if tool != nil {
+            if selectionLost && !visibleItems.isEmpty { selectionLost = false; toolIndex = 0; resize(); return }
             let count = visibleItems.count
             if count > 0 { toolIndex = (toolIndex + amount + count) % count }
             return
         }
         if showingAnswer {
             if !links.isEmpty { linkIndex = (linkIndex + amount + links.count) % links.count }
+            return
+        }
+        if rows.isEmpty && query.isEmpty && !hasAttachment && !selectionLost {
+            let eligible = index.map(\.hit).filter { preferences.results.contains($0.category) }
+            rows = local.habits.suggestions(eligible,picks:picks,context:usageContext,defaults:defaults)
+            selection = amount > 0 ? 0 : max(0,rows.count-1)
+            resize()
             return
         }
         guard !rows.isEmpty else { return }
@@ -355,6 +377,7 @@ final class Model: ObservableObject {
         if let command = hit.command {
             guard !reveal else { return }
             if command.key == "note",let note = Definition.parse(query) { remember(note); return }
+            if command.key == "scoped" { beginFind(query); return }
             if command.key == "find" { beginFind(String(query.trimmingCharacters(in:.whitespaces).dropFirst(5))); return }
             local.habits.record(hit,query:query,context:usageContext,defaults:defaults)
             if command.key == "save",let key = Self.saveKey(query) { saveShortcut(key) }
@@ -444,6 +467,10 @@ final class Model: ObservableObject {
     }
 
     func back() {
+        if query.isEmpty && !rows.isEmpty && !showingAnswer && tool == nil && !actions && preview == nil && !hasAttachment {
+            search("")
+            return
+        }
         if preview != nil { preview = nil }
         else if actions { actions = false }
         else if tool != nil { closeTool() }
@@ -456,7 +483,7 @@ final class Model: ObservableObject {
 
     func enter(reveal: Bool = false) {
         if selectionLost { return }
-        if let key = tool?.key, (key == "weather" || key.hasPrefix("weather ")), !reveal, Self.saveKey(query) == nil {
+        if let key = tool?.key, (key == "weather" || key.hasPrefix("weather ")), !query.isEmpty, !reveal, Self.saveKey(query) == nil {
             let city = query.trimmingCharacters(in:.whitespacesAndNewlines)
             if !city.isEmpty { openTool("weather "+city.lowercased()) }
             return
@@ -479,6 +506,12 @@ final class Model: ObservableObject {
 
     func ask() {
         if findMode { askEverywhere(); return }
+        if tool == nil && !replying && !hasAttachment && control == nil && Discovery.scope(query) != nil {
+            guard canSearchConnected else { return }
+            beginFind(query,tabs:[])
+            askEverywhere()
+            return
+        }
         guard tool == nil,!query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
         if running {
             guard let desk,desk.active === self else { return }

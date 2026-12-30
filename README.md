@@ -9,7 +9,15 @@
 
 ## Quick start
 
-You'll need **macOS 26 or later** and **Xcode 26 or later**. Flightdeck is distributed as source. The build uses SwiftUI and AppKit without third-party Swift packages.
+[**Download Flightdeck 0.1.0 for Mac**](https://github.com/tszaks/flightdeck/releases/download/v0.1.0/Flightdeck-0.1.0.dmg) · [Release notes and checksum](https://github.com/tszaks/flightdeck/releases/tag/v0.1.0)
+
+Requires **macOS 26 or later** on Apple silicon or Intel. Open the signed and notarized disk image, drag Flightdeck to Applications, and launch it from there. No developer tools or AI account are needed for local search.
+
+Press **⌥ Space**. Try `act mon`, `15 km to mi`, or `timer 15m`. Type `tools` to explore. Flightdeck lives in the menu bar and leaves Spotlight’s ⌘ Space shortcut alone.
+
+### Build from source
+
+Use Xcode 26 or later. The build uses SwiftUI and AppKit without third-party Swift packages.
 
 ```sh
 git clone https://github.com/tszaks/flightdeck.git
@@ -17,8 +25,6 @@ cd flightdeck
 bash scripts/build.sh
 open dist/Flightdeck.app
 ```
-
-Press **⌥ Space**. Try `act mon`, `15 km to mi`, or `timer 15m`. Type `tools` to explore. Flightdeck lives in the menu bar and leaves Spotlight’s ⌘ Space shortcut alone.
 
 ## One field, two ways to work
 

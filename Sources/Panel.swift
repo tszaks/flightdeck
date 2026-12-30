@@ -27,7 +27,7 @@ struct DelayedSpinner: View {
 
 struct LauncherView: View {
     @ObservedObject var model: Model
-    @FocusState private var focused: Bool
+    private func focusInput() { NotificationCenter.default.post(name:.focusSearch,object:nil) }
 
     @State private var dragActive = false
     var placeholder: String {
@@ -47,13 +47,8 @@ struct LauncherView: View {
             HStack(spacing: 14) {
                 Image(systemName: "magnifyingglass").font(.system(size: 27, weight: .medium))
                     .foregroundStyle(.secondary)
-                TextField(placeholder,
-                          text: Binding(get: { model.query }, set: { model.search($0) }))
-                    .textFieldStyle(.plain).font(.system(size: CGFloat(model.preferences.textSize)+11)).focused($focused)
-                    .disableAutocorrection(true)
-                    .accessibilityLabel(placeholder)
-                    .onAppear { focused = true }
-                    .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { _ in focused = true }
+                SearchInput(model:model,placeholder:placeholder)
+                    .frame(maxWidth:.infinity)
                 if model.finnFallback || (model.hasAttachment && !model.query.isEmpty) {
                     Button { model.ask() } label: {
                         HStack(spacing:5) {
@@ -118,12 +113,12 @@ struct LauncherView: View {
                         Spacer()
                         Text(verbatim:model.question).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(model.question)
                         if model.suggestSave && !model.replying {
-                            Button("Save shortcut") { model.search("save this as "); focused = true }
+                            Button("Save shortcut") { model.search("save this as "); focusInput() }
                         }
                         if !model.running && !model.replying && model.status == "Finn" {
                             Button("Reply  ⌘R") {
                                 model.replying = true
-                                focused = true
+                                focusInput()
                             }
                         }
                         if !model.running && !model.answer.isEmpty {
@@ -142,7 +137,7 @@ struct LauncherView: View {
                                     CardView(card:card,checked:$model.checked) { text in
                                         model.replying = true
                                         model.search(text)
-                                        focused = true
+                                        focusInput()
                                     }.id(card.title)
                                 }
                             }
@@ -275,6 +270,15 @@ final class PanelSurface: NSView {
 final class LauncherPanel: NSPanel {
     private(set) var model: Model
     private var host:NSHostingView<LauncherView>!
+    weak var queryField:QueryField?
+    @objc private func focusInput() {
+        guard let field = queryField else { return }
+        field.sync(model)
+        if field.currentEditor() == nil {
+            makeFirstResponder(field)
+            (field.currentEditor() as? NSTextView)?.setSelectedRange(NSRange(location:model.query.utf16.count,length:0))
+        }
+    }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
@@ -295,6 +299,8 @@ final class LauncherPanel: NSPanel {
         host.sizingOptions = []
         contentView = PanelSurface(frame:NSRect(origin:.zero,size:frame.size),content:host)
         bind(model)
+        contentView?.layoutSubtreeIfNeeded()
+        NotificationCenter.default.addObserver(self,selector:#selector(focusInput),name:.focusSearch,object:nil)
     }
 
     func bind(_ next: Model) {
@@ -342,8 +348,9 @@ final class LauncherPanel: NSPanel {
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             setFrame(layoutFrame(in:screen.visibleFrame), display:true)
         }
+        focusInput()
         makeKeyAndOrderFront(nil)
-        NotificationCenter.default.post(name: .focusSearch, object: nil)
+        focusInput()
         monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown,.rightMouseDown,.otherMouseDown]) { [weak self] _ in
             if self?.pickingFile == false && self?.presentingMenu == false { self?.hidePanel() }
         }
@@ -362,6 +369,7 @@ final class LauncherPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, firstResponder === self, !pickingFile, !presentingMenu { focusInput() }
         if event.type == .keyDown && event.modifierFlags.intersection([.command,.shift,.option,.control]) == .command,
            Int(event.keyCode) == kVK_ANSI_V, model.canAttach, model.pasteAttachment(.general) { return }
         if event.type == .keyDown && event.isARepeat &&

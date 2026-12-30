@@ -77,6 +77,7 @@ final class Desk {
             active = model
             display(model)
         }
+        model.parentTool = nil
         model.closeTool()
         model.reopen()
         if !model.pausedDraft.isEmpty {

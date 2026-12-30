@@ -8,7 +8,7 @@ enum Forecast {
         let latitude: Double
         let longitude: Double
     }
-    struct Places: Decodable { let results: [Place] }
+    struct Places: Decodable { let results: [Place]? }
     struct Hourly: Decodable {
         let temperature_2m: [Double]
         let precipitation_probability: [Int?]
@@ -16,7 +16,7 @@ enum Forecast {
     }
     struct Response: Decodable { let hourly: Hourly }
     static func card(_ hours: Hourly) throws -> Card {
-        guard !hours.time.isEmpty, hours.time.count == hours.temperature_2m.count,
+        guard !hours.time.isEmpty, hours.temperature_2m.allSatisfy({ $0.isFinite && abs($0) < 1000 }), hours.time.count == hours.temperature_2m.count,
             hours.time.count == hours.precipitation_probability.count
         else { throw URLError(.cannotParseResponse) }
         let rows = hours.time.indices.map { i in
@@ -43,7 +43,7 @@ extension Model {
     func remote(_ key: String) {
         let token = tool?.id
         tool?.message = "Loading…"
-        Task { @MainActor [weak self] in
+        remoteTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 if key.hasPrefix("weather") {
@@ -54,7 +54,12 @@ extension Model {
                     ]
                     guard let url = components.url else { throw URLError(.badURL) }
                     let places: Forecast.Places = try await Self.fetch(url)
-                    guard let place = places.results.first, self.tool?.id == token,
+                    guard self.tool?.id == token, !Task.isCancelled else { return }
+                    guard let place = places.results?.first else {
+                        self.tool?.message = "City not found. Enter another city and press Return."
+                        return
+                    }
+                    guard
                         let forecast = URL(
                             string:
                                 "https://api.open-meteo.com/v1/forecast?latitude=\(place.latitude)&longitude=\(place.longitude)&hourly=temperature_2m,precipitation_probability&forecast_hours=8&timezone=auto&temperature_unit=fahrenheit"
@@ -87,9 +92,17 @@ extension Model {
                     ]
                 }
             } catch {
-                if self.tool?.id == token {
-                    self.tool?.message = "No data available. Check the request or connection and press ⌘R."
+                guard !Task.isCancelled, self.tool?.id == token else { return }
+                let code = (error as? URLError)?.code
+                switch code {
+                case .notConnectedToInternet, .networkConnectionLost:
+                    self.tool?.message = "You’re offline. Local search still works."
+                case .timedOut: self.tool?.message = "The service took too long to respond."
+                default: self.tool?.message = "The service couldn’t return this result."
                 }
+                self.tool?.items = [ToolItem(title:"Try again", detail:"⌘R", symbol:"arrow.clockwise") {
+                    $0.openTool(key)
+                }]
             }
         }
     }
