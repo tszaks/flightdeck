@@ -433,6 +433,7 @@ final class VoiceDraft: NSObject, AVAudioRecorderDelegate {
 extension Model {
     func beginVoice() {
         guard viaMessages, canAttach, !hasAttachment, !hidden else { return }
+        messageAudio.stop()
         closeShelf()
         let draft = VoiceDraft()
         voice = draft

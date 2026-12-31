@@ -334,9 +334,10 @@ private struct AttachmentExport: ViewModifier {
     let part: NativeMessage.Part
     let copyLabel: String
     let copy: () -> Void
+    let dragFromLabel: Bool
 
     @ViewBuilder func body(content: Content) -> some View {
-        if part.asset != nil {
+        if part.asset != nil && !dragFromLabel {
             content.onDrag { model.dragMessageAsset(turn,part:part) }
                 .accessibilityAction(named:Text(copyLabel),copy)
         } else { content }
@@ -352,6 +353,13 @@ private struct MessageAttachment: View {
     @State private var copied: UUID?
     private var url: URL? { turn.attachmentURL(part) }
     private var copyLabel: String { part.photo == nil ? "Copy File" : "Copy Image" }
+    private var audio: MessageAudio.Clip? {
+        guard let index = part.file, let files = turn.native?.files, files.indices.contains(index),
+              let asset = part.asset, let url, asset.url.path == url.path,
+              files[index].mime.hasPrefix("audio/") || ["m4a","caf","wav","mp3","aac","aiff"].contains(url.pathExtension.lowercased())
+        else { return nil }
+        return MessageAudio.Clip(turn:turn.id,asset:asset)
+    }
     private func copyMedia() {
         model.copyMessageAsset(turn,part:part) { success in
             guard success else { return }
@@ -372,6 +380,7 @@ private struct MessageAttachment: View {
             model.attachmentError("This attachment changed or is no longer available.")
             return
         }
+        model.messageAudio.stop()
         model.preview = url
         model.resize()
     }
@@ -397,7 +406,13 @@ private struct MessageAttachment: View {
     var body: some View {
         let incoming = turn.native?.outgoing == false
         Group {
-            if canReact {
+            if let audio {
+                AudioBubble(playback:model.messageAudio,clip:audio,outgoing:!incoming,
+                    valid:{ model.voice == nil && model.messageAsset(turn,part:part) == audio.asset },
+                    failed:{ model.attachmentError("Couldn’t play this recording. Try Quick Look.") },
+                    drag:{ model.dragMessageAsset(turn,part:part) })
+                    .accessibilityAction(named:Text(copyLabel),copyMedia)
+            } else if canReact {
                 thumbnail.contentShape(Rectangle())
                     .gesture(TapGesture(count:2).exclusively(before:TapGesture()).onEnded { tap in
                         switch tap {
@@ -428,7 +443,7 @@ private struct MessageAttachment: View {
                     .accessibilityLabel("Copied").allowsHitTesting(false)
             }
         }
-        .modifier(AttachmentExport(model:model,turn:turn,part:part,copyLabel:copyLabel,copy:copyMedia))
+        .modifier(AttachmentExport(model:model,turn:turn,part:part,copyLabel:copyLabel,copy:copyMedia,dragFromLabel:audio != nil))
         .contextMenu {
             if part.asset != nil { Button(copyLabel,action:copyMedia) }
             if url != nil { Button("Quick Look",action:preview) }

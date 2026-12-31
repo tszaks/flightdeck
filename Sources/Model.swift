@@ -255,6 +255,7 @@ final class Model: ObservableObject {
     }
     @Published private(set) var outbox: [Outgoing] = []
     private var handingOff: UUID?
+    let messageAudio = MessageAudio()
     @Published var voice: VoiceDraft?
     @Published var recordingSince: Date?
     @Published var finnWorking = false
@@ -747,12 +748,14 @@ final class Model: ObservableObject {
             guard let current = rows.first(where:{ $0.native?.id == anchor }) else { return }
             self.replies = ReplyThread(anchor:anchor,source:current,items:rows,media:result.mediaWatch ?? [],
                                        history:result.historyWatch,height:min(440,height))
+            self.messageAudio.retainOnlyVisible(rows)
             self.reconcileReply()
             self.resize()
         }
     }
 
     func closeReplies() {
+        messageAudio.stop()
         clearVersions()
         replyLookup = nil
         replies = nil
@@ -1158,6 +1161,9 @@ final class Model: ObservableObject {
             self.linkIndex = 0
             self.checked = []
             self.completed = last != nil
+            if self.messageAudio.clip != nil {
+                self.messageAudio.retainOnlyVisible(self.transcript + [self.currentExchange])
+            }
             self.reconcileEdit()
             if let position {
                 if before != 0 {
@@ -2320,6 +2326,7 @@ final class Model: ObservableObject {
     }
 
     func removeContext() {
+        messageAudio.stop()
         invalidateHistoryRead()
         closeMessageFind(focus:false)
         pendingDrops.removeAll()
@@ -2387,6 +2394,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        messageAudio.stop()
         invalidateHistoryRead()
         cancelScrollHistory()
         closeMessageFind(focus:false)

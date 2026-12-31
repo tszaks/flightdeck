@@ -1,3 +1,4 @@
+import AVFoundation
 import SQLite3
 import Carbon.HIToolbox
 import SwiftUI
@@ -386,6 +387,7 @@ extension Tests {
         try capturePrivacy(root)
         try photoMessages(root)
         try exportChecks(root)
+        try audioChecks(root)
         try sentEditChecks()
         try nativeConversation()
         messageEditor()
@@ -2882,5 +2884,106 @@ extension Tests {
         check(international.first?.messageURL?.absoluteString == "sms:+442079460958","preserve international prefix")
         let web = Results.messageLinks("Read https://example.org/a/800-555-0123 then https://example.org/b")
         check(web.map(\.kind) == [.web,.web],"numbers inside web links are not separate calls")
+    }
+}
+
+extension Tests {
+    private final class SilentPlayer: ClipPlayer {
+        var duration = 12.0
+        var currentTime = 0.0
+        var isPlaying = false
+        var starts = 0
+        func play() -> Bool { starts += 1; isPlaying = true; return true }
+        func pause() { isPlaying = false }
+        func stop() { isPlaying = false; currentTime = 0 }
+    }
+
+    private static func audioChecks(_ root:URL) throws {
+        let url = root.appendingPathComponent("fixture.wav")
+        do {
+            let format = AVAudioFormat(standardFormatWithSampleRate:8000,channels:1)!
+            let file = try AVAudioFile(forWriting:url,settings:format.settings)
+            let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:96000)!
+            buffer.frameLength = 96000
+            let data = buffer.floatChannelData![0]
+            for i in 0..<96000 { data[i] = 0 }
+            for i in 0..<40 { data[i*2400] = Float((i*17)%23)/23 }
+            try file.write(from:buffer)
+        }
+        let asset = TrayAsset.snapshot(url)!
+        guard let overview = AudioOverview.read(asset) else { check(false,"read offline waveform"); return }
+        check(overview.peaks.count == 40 && overview.peaks.first == 0 && overview.peaks.max() == 1,
+              "audio bars reflect actual samples, including silence")
+        check(overview.duration == 12 && AudioOverview.time(overview.duration) == "0:12" &&
+              AudioOverview.time(61) == "1:01","recording duration and minute rollover")
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        let part = NativeMessage.Part(file:0,asset:asset)
+        func recording(_ id:Int, outgoing:Bool) -> ThreadHistory.Turn {
+            let info = NativeMessage(parts:[part],id:id,outgoing:outgoing,date:Double(id),read:nil,
+                delivery:nil,edited:false,reply:nil,badges:"",
+                files:[.init(name:"fixture.wav",mime:"audio/wav",path:url.path)])
+            return .init(question:"",answer:"",pair:nil,native:info)
+        }
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[recording(1,outgoing:true),
+                recording(2,outgoing:false)],imessage:true,nativeChat:1,recipient:"+10000000001"))
+        }
+        desk.messageFinn()
+        let m = desk.active
+        m.editField("Still writing")
+        let playback = m.messageAudio
+        let first = MessageAudio.Clip(turn:m.answerID,asset:asset)
+        let second = MessageAudio.Clip(turn:m.transcript[0].id,asset:asset)
+        var callbacks = [(ClipPlayer?)->Void]()
+        var failures = 0
+        playback.prepare = { _,done in callbacks.append(done) }
+        func press(_ clip:MessageAudio.Clip,at:Double=0) {
+            playback.toggle(clip,start:at,valid:{ !m.hidden },failed:{ failures += 1 })
+        }
+        try Proof.render(m,"voice-bubbles")
+        check(callbacks.isEmpty,"drawing audio never starts playback")
+        let a = SilentPlayer(), b = SilentPlayer()
+        press(first)
+        press(second,at:0.25)
+        callbacks[0](a)
+        callbacks[1](b)
+        check(a.starts == 0 && b.isPlaying && b.currentTime == 3,"only newest clip starts at selected position")
+        press(second)
+        playback.seek(0.5)
+        check(!b.isPlaying && b.currentTime == 6,"seek while paused stays paused")
+        press(second)
+        check(b.isPlaying && b.currentTime == 6,"resume without restarting")
+        press(first)
+        check(!b.isPlaying,"switching recordings stops prior playback")
+        callbacks[2](a)
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[recording(1,outgoing:true),
+                recording(2,outgoing:false),recording(3,outgoing:false)],imessage:true,nativeChat:1,recipient:"+10000000001"))
+        }
+        m.restoreThread("dm")
+        check(a.isPlaying && playback.clip == first && m.query == "Still writing",
+              "new arrivals keep playing the same recording without changing the draft")
+        a.isPlaying = false
+        playback.update()
+        check(playback.clip == nil && playback.progress == 0,"natural completion resets playback")
+        press(first)
+        m.hide()
+        callbacks[3](a)
+        check(!a.isPlaying && !playback.playing && failures == 0,"late preparation cannot play after close")
+        m.reopen(fromLauncher:false)
+        press(first)
+        callbacks[4](a)
+        m.hide()
+        check(!a.isPlaying && playback.clip == nil,"closing stops active playback")
+        m.reopen(fromLauncher:false)
+        press(first)
+        callbacks[5](a)
+        playback.retainOnlyVisible([m.currentExchange])
+        check(!a.isPlaying && playback.clip == nil,"removed recording stops even if the same file appears elsewhere")
+        try Data("replaced".utf8).write(to:url,options:.atomic)
+        check(AudioOverview.read(asset) == nil,"replaced audio never decodes")
+        check(k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"listening never sends")
     }
 }
