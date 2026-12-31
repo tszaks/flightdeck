@@ -38,6 +38,7 @@ final class FakeFinn: FinnBackend, ReactionBackend {
     var sentAsMessage = false
     var sentPhotos = [TrayAsset]()
     var versionLookup: ((Int,Int,@escaping (MessageVersions?)->Void)->Void)?
+    var foundScopes = [MessageMatches.Scope]()
     var onFind: ((String,@escaping (MessageMatches?) -> Void) -> Void)?
     var readReplies: ((Int, @escaping (ThreadHistory?) -> Void) -> Void)?
     var readHeld: ((Int) -> ThreadHistory?)?
@@ -324,8 +325,9 @@ extension FakeFinn: VersionReader {
 }
 
 extension FakeFinn: ConversationSearch {
-    func findMessages(_ query:String,session:String,chat:Int,before:Int,
+    func findMessages(_ query:String,scope:MessageMatches.Scope,session:String,chat:Int,before:Int,
                       completion:@escaping (MessageMatches?) -> Void) -> () -> Void {
+        foundScopes.append(scope)
         if let onFind { onFind(query,completion) } else { completion(nil) }
         return {}
     }

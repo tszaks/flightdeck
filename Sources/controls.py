@@ -677,7 +677,7 @@ async def main():
         data = None
         if request.get("session") and current_home() == request["session"]:
             data = linked_history(messages_link(),configured_home(),40,before=int(request["before"]),
-                                  search=request["query"])
+                                  search=request["query"],scope=request.get("scope",""))
             if data and data["chat"] != int(request["chat"]):
                 data = None
         emit(type="result",exit_code=0 if data else 1,text=json.dumps(data) if data else "")

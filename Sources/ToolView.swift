@@ -1,4 +1,6 @@
+import AVFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ToolView: View {
     @ObservedObject var model: Model
@@ -137,6 +139,12 @@ enum ThumbnailLoader {
     static func load(_ url: URL, fit: Bool) -> CGImage? {
         if let values = try? url.resourceValues(forKeys:[.ubiquitousItemDownloadingStatusKey]),
            values.ubiquitousItemDownloadingStatus == .notDownloaded { return nil }
+        if UTType(filenameExtension:url.pathExtension)?.conforms(to:.movie) == true {
+            let frames = AVAssetImageGenerator(asset:AVURLAsset(url:url))
+            frames.appliesPreferredTrackTransform = true
+            frames.maximumSize = CGSize(width:640,height:640)
+            return try? frames.copyCGImage(at:.zero,actualTime:nil)
+        }
         guard let source = CGImageSourceCreateWithURL(url as CFURL,nil) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source,0,[
             kCGImageSourceCreateThumbnailFromImageAlways:true,
@@ -150,6 +158,7 @@ enum ThumbnailLoader {
 struct Thumbnail: View {
     let url: URL
     var fit = false
+    var large = false
     var radius: CGFloat = 0
     @State private var image: NSImage?
     @State private var job: BlockOperation?
@@ -169,7 +178,7 @@ struct Thumbnail: View {
             job = operation
             operation.addExecutionBlock { [weak operation] in
                 guard let operation, !operation.isCancelled,
-                      let cg = ThumbnailLoader.load(current,fit:fit) else { return }
+                      let cg = ThumbnailLoader.load(current,fit:fit || large) else { return }
                 DispatchQueue.main.async {
                     guard job === operation, !operation.isCancelled else { return }
                     image = NSImage(cgImage:cg,size:.zero)

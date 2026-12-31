@@ -294,7 +294,39 @@ struct NativeMessage: Decodable, Equatable {
         let name: String
         let mime: String
         let path: String?
+        var transcript: String? = nil
     }
+    // Text and attachments in the order Messages shows them. Only present
+    // when text comes before an attachment.
+    struct Segment: Decodable, Equatable {
+        var part: Int? = nil
+        var text: String? = nil
+        var styles: [[Int]]? = nil
+        var badges: String? = nil
+    }
+    // Labels the sender's Messages saved. The destination always comes from
+    // the message text, never from this preview.
+    struct Link: Decodable, Equatable {
+        let title: String
+        let summary: String
+        let site: String
+        let image: TrayAsset?
+        let icon: TrayAsset?
+    }
+    struct Sticker: Decodable, Equatable {
+        let asset: TrayAsset
+        let x: Double
+        let y: Double
+        let scale: Double
+        let rotation: Double
+        var part: Int? = nil
+    }
+    var stickers: [Sticker]? = nil
+    var layout: [Segment]? = nil
+    var styles: [[Int]]? = nil
+    var link: Link? = nil
+    var effect: String? = nil
+    var service: String? = nil
     let id: Int
     let outgoing: Bool
     let date: TimeInterval?
@@ -302,7 +334,7 @@ struct NativeMessage: Decodable, Equatable {
     let delivery: String?
     let edited: Bool
     let reply: String?
-    let badges: String
+    var badges: String
     let files: [File]
     var replyRow: Int? = nil
     var replies: Int? = nil
@@ -453,10 +485,11 @@ extension Hermes {
             sqlite3_table_column_metadata(db,nil,"message",column,nil,nil,nil,nil,nil) == SQLITE_OK
         }
         let scheduled = has("schedule_type") && has("schedule_state") ? "(m.schedule_type>0 AND m.schedule_state>0)" : "0"
+        let preview = has("payload_data") ? "length(m.payload_data)" : "0"
         // Same projection as native_messages.history, including hidden reactions.
         let sql = """
             SELECT m.ROWID,m.date_read,m.is_delivered,m.error,m.date_edited,m.date_retracted,m.is_sent,
-                   m.date,\(scheduled),m.cache_has_attachments,m.associated_message_type
+                   m.date,\(scheduled),m.cache_has_attachments,m.associated_message_type,\(preview)
             FROM chat_message_join j JOIN message m ON m.ROWID=j.message_id
             WHERE j.chat_id=? AND m.is_system_message=0 AND m.item_type=0
             ORDER BY j.message_date DESC,j.message_id DESC LIMIT ?
@@ -572,7 +605,7 @@ extension Hermes {
             SELECT m.rowid FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
             WHERE j.chat_id=? AND j.message_id>? AND m.is_system_message=0 AND m.item_type=0
             AND m.is_from_me=0 AND coalesce(m.date_retracted,0)=0
-            AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
+            AND coalesce(m.associated_message_type,0) NOT BETWEEN 1000 AND 3999
             ORDER BY j.message_date,j.message_id LIMIT 1
             """
         guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
@@ -663,7 +696,7 @@ struct HistoryWatch: Decodable, Equatable {
             SELECT m.rowid,0,0,0,0,0,0,0 FROM chat_message_join j JOIN message m ON j.message_id=m.rowid
             WHERE j.chat_id=?1 AND j.message_id>?2 AND m.is_system_message=0 AND m.item_type=0
               AND (m.thread_originator_guid IN (SELECT guid FROM visible)
-                OR (m.associated_message_type BETWEEN 2000 AND 3999 AND
+                OR (m.associated_message_type BETWEEN 1000 AND 3999 AND
                     substr(m.associated_message_guid,instr(m.associated_message_guid,'/')+1)
                     IN (SELECT guid FROM visible)))
             ORDER BY 1
@@ -762,6 +795,12 @@ struct MessageMatches: Decodable {
         let excerpt: String
         let date: TimeInterval?
         var revision: Int64? = nil
+        var title: String? = nil
+        var asset: TrayAsset? = nil
+    }
+    enum Scope: String, CaseIterable {
+        case text = "", photos, links, files
+        var label: String { self == .text ? "Messages" : rawValue.capitalized }
     }
     let chat: Int
     let hits: [Match]
@@ -769,16 +808,16 @@ struct MessageMatches: Decodable {
 }
 
 protocol ConversationSearch {
-    func findMessages(_ query:String, session:String, chat:Int, before:Int,
+    func findMessages(_ query:String, scope:MessageMatches.Scope, session:String, chat:Int, before:Int,
                       completion:@escaping (MessageMatches?) -> Void) -> () -> Void
 }
 
 extension Hermes: ConversationSearch {
-    func findMessages(_ query:String, session:String, chat:Int, before:Int,
+    func findMessages(_ query:String, scope:MessageMatches.Scope, session:String, chat:Int, before:Int,
                       completion:@escaping (MessageMatches?) -> Void) -> () -> Void {
         guard let script = Bundle.main.url(forResource:"controls",withExtension:"py"),
               let input = try? JSONEncoder().encode(["operation":"search-thread","session":session,
-                  "query":query,"chat":String(chat),"before":String(before)]) else { completion(nil); return {} }
+                  "query":query,"scope":scope.rawValue,"chat":String(chat),"before":String(before)]) else { completion(nil); return {} }
         let python = URL(fileURLWithPath:NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         var done = false
         do {

@@ -9,8 +9,17 @@ struct ConversationTurn: Identifiable {
     }
 
     var mediaHeight: CGFloat {
-        CGFloat(images.count) * 190 + CGFloat(native?.files.count ?? 0) * 52
+        CGFloat(images.count) * 190 + (native?.files ?? []).reduce(CGFloat.zero) {
+            $0 + ($1.mime.hasPrefix("video/") ? 190 : 52) + ($1.transcript == nil ? 0 : 44)
+        }
             + CGFloat(native?.badgeRows ?? 0) * 12 + (native?.groupBadges?.isEmpty == false ? 28 : 0)
+            + captionHeight
+    }
+    // Large emoji, and the line below a bubble when no receipt shares it.
+    private var captionHeight: CGFloat {
+        guard let native else { return 0 }
+        let caption = native.service != nil || (native.effect != nil && native.effect != "Invisible Ink")
+        return (MessageStyle.jumbo(native.outgoing ? question : answer) ? 30 : 0) + (caption && native.delivery == nil ? 18 : 0)
     }
 
     let id: UUID
@@ -26,6 +35,9 @@ struct ConversationTurn: Identifiable {
     var images: [URL?] = []
     var native: NativeMessage? = nil
     var grouped = false
+    var header: TimeInterval? = nil
+
+    var linkHeight: CGFloat? { linkCard.map { $0.link.image == nil ? 62 : 218 } }
 
     // Strip a shallow common margin, not the relative indentation of nested items.
     // Code blocks, tabs and protocol text are intentionally left alone.
@@ -138,6 +150,17 @@ final class Model: ObservableObject {
     @Published var scrollToTurn: UUID?
     private var previous: ConversationTurn?
     private var completed = false
+    @Published private(set) var screenEffect: ScreenEffect?
+    func play(_ effect:String,text:String) {
+        guard !hidden, ScreenEffect.names.contains(effect) else { return }
+        let shown = ScreenEffect(name:effect,text:text)
+        screenEffect = shown
+        DispatchQueue.main.asyncAfter(deadline:.now()+ScreenEffect.length) { [weak self] in
+            if self?.screenEffect == shown { self?.screenEffect = nil }
+        }
+    }
+    private(set) var latestHeader: TimeInterval?
+    private(set) var latestRead: Int?
     @Published private(set) var receipts: [UUID:MessagePair] = [:]
     @Published private(set) var sendingReaction: Set<UUID> = []
     private static let reactionError = "Couldn’t confirm the Tapback. Check your connection and try again."
@@ -738,7 +761,7 @@ final class Model: ObservableObject {
             }
             var height: CGFloat = 78
             for row in rows {
-                height += self.bubbleHeight(row.question) + self.bubbleHeight(row.answer) + 16
+                height += (row.linkHeight ?? self.bubbleHeight(row.question) + self.bubbleHeight(row.answer)) + 16
                 height += row.mediaHeight
                 if row.native?.id == self.latestOutgoing { height += 20 }
                 if height >= 440 { break }
@@ -892,6 +915,7 @@ final class Model: ObservableObject {
     struct MessageFind {
         var token = UUID()
         var text = ""
+        var scope = MessageMatches.Scope.text
         var results: [MessageMatches.Match] = []
         var selected = 0
         var busy = false
@@ -928,26 +952,28 @@ final class Model: ObservableObject {
         }
     }
 
-    func findInMessages(_ text:String, more:Bool = false, refresh:Bool = false) {
+    func findInMessages(_ text:String, scope:MessageMatches.Scope? = nil, more:Bool = false, refresh:Bool = false) {
         guard var state = messageFind, let chat = nativeChat, let session,
               let reader = backend as? ConversationSearch else { return }
-        if !more && !refresh && state.text == text && state.failure == nil { return }
+        let scope = scope ?? state.scope
+        if !more && !refresh && state.text == text && state.scope == scope && state.failure == nil { return }
         if more && (state.busy || !state.more) { return }
         let before = more ? state.results.last?.id ?? 0 : 0
-        if !more { state = MessageFind(); state.text = text }
+        if !more { state = MessageFind(); state.text = text; state.scope = scope }
         let token = UUID()
         state.token = token
         state.failure = nil
         let term = text.trimmingCharacters(in:.whitespacesAndNewlines)
-        state.busy = !term.isEmpty
+        let searches = !term.isEmpty || scope != .text
+        state.busy = searches
         messageFind = state
         cancelFind?()
         cancelFind = nil
         resize()
-        guard !term.isEmpty else { return }
+        guard searches else { return }
         DispatchQueue.main.asyncAfter(deadline:.now() + (more ? 0 : 0.18)) { [weak self] in
             guard let self, self.messageFind?.token == token, !self.hidden else { return }
-            let cancel = reader.findMessages(term,session:session,chat:chat,before:before) { [weak self] response in
+            let cancel = reader.findMessages(term,scope:scope,session:session,chat:chat,before:before) { [weak self] response in
                 guard let self, var current = self.messageFind, current.token == token, !self.hidden else { return }
                 self.cancelFind = nil
                 current.busy = false
@@ -1024,8 +1050,8 @@ final class Model: ObservableObject {
                       result.recipient == self.recipient, result.imessage == true,
                       result.turns.contains(where:{ row in
                           row.native?.id == match.id && row.native?.outgoing == match.outgoing &&
-                          row.native?.retracted != true && row.native?.revision == match.revision && !match.excerpt.isEmpty &&
-                          (match.outgoing ? row.question : row.answer).contains(match.excerpt)
+                          row.native?.retracted != true && row.native?.revision == match.revision &&
+                          (match.title != nil || !match.excerpt.isEmpty) && (match.excerpt.isEmpty || (match.outgoing ? row.question : row.answer).contains(match.excerpt))
                       }) else {
                     self.messageFind?.results.removeAll()
                     self.messageFind?.failure = "That message changed. Press Return to search again."
@@ -1133,12 +1159,18 @@ final class Model: ObservableObject {
                 var turn = ConversationTurn(id:id, question:item.question, answer:answer, displayText:answer,
                     card:card, checked:[], links:links, height:self.bubbleHeight(item.question) + self.bubbleHeight(answer) + 10,
                     images:photos(item.images), native:item.native)
+                if let card = turn.linkHeight { turn.height = card + 10 }
                 turn.height += turn.mediaHeight
                 return turn
             }
             self.nativeIDs = Dictionary(history.compactMap { turn in
                 turn.native.map { ($0.id,turn.id) }
             }, uniquingKeysWith: { first,_ in first })
+            for i in history.indices {
+                history[i].header = MessageTime.header(history[i].native?.date,
+                                                       after:i == 0 ? nil : history[i-1].native?.date)
+                if history[i].header != nil { history[i].height += 30 }
+            }
             for i in history.indices.dropLast() {
                 if let current = history[i].native, let next = history[i+1].native {
                     history[i].grouped = current.outgoing == next.outgoing && (next.date ?? 0)-(current.date ?? 0) < 120
@@ -1150,6 +1182,10 @@ final class Model: ObservableObject {
             self.latestOutgoing = result.turns.last(where: {
                 $0.native?.outgoing == true && $0.native?.delivery != "Scheduled" && $0.native?.retracted != true
             })?.native?.id
+            self.latestRead = result.turns.last(where: {
+                $0.native?.outgoing == true && $0.native?.read != nil && $0.native?.retracted != true
+            })?.native?.id
+            self.latestHeader = last?.header
             self.latestNative = last?.native
             self.receipts = pairs
             self.transcript = history
@@ -1328,8 +1364,8 @@ final class Model: ObservableObject {
     }
     var height: CGFloat {
         if let search = messageFind {
-            if search.failure != nil { return 126 }
-            return CGFloat(72 + max(1,min(6,search.results.count))*54 + (search.more ? 30 : 0))
+            if search.failure != nil { return 164 }
+            return CGFloat(110 + max(1,min(6,search.results.count))*54 + (search.more ? 30 : 0))
         }
         if let edit { return min(440,max(170,bubbleHeight(edit.original)+min(160,bubbleHeight(edit.text))+105)+(notice.isEmpty ? 0 : 36)) }
         let previousHeight = versions?.versions.dropLast().reduce(CGFloat.zero) {
@@ -1436,7 +1472,8 @@ final class Model: ObservableObject {
     var showsProgressDots: Bool { running && !answer.isEmpty && status != "Writing…" }
     var currentExchange: ConversationTurn {
         ConversationTurn(id:answerID,question:question,answer:answer,displayText:latestNative == nil ? readingText : answer,card:card,checked:checked,links:links,height:0,
-                         verbatim:control != nil || pendingReply != nil || status == "Input required", images: currentImages, native:latestNative)
+                         verbatim:control != nil || pendingReply != nil || status == "Input required", images: currentImages, native:latestNative,
+                         header:latestNative == nil ? nil : latestHeader)
     }
 
     var bubbleWidth: CGFloat { min(560, CGFloat(preferences.width) * 0.78) }
@@ -1454,14 +1491,15 @@ final class Model: ObservableObject {
     }
 
     private var exchangeHeight: CGFloat {
-        var result = bubbleHeight(question) + currentExchange.mediaHeight + (latestNative?.reply == nil ? 0 : 44) + (latestNative?.delivery == nil ? 0 : 18)
-        if !answer.isEmpty {
+        let card = currentExchange.linkHeight
+        var result = (card ?? bubbleHeight(question)) + (currentExchange.header == nil ? 0 : 30) + currentExchange.mediaHeight + (latestNative?.reply == nil ? 0 : 44) + (latestNative?.delivery == nil ? 0 : 18)
+        if !answer.isEmpty && card == nil {
             let turn = currentExchange
             let body = turn.webLinks.isEmpty && !turn.verbatim ? ConversationTurn.alignedProse(turn.displayText) : String(turn.richAnswer.characters)
             result += 10 + bubbleHeight(body)
         }
         if !links.isEmpty { result += CGFloat(currentExchange.remainingLinks.count) * 40 }
-        if let card { result += card.kind == .checklist ? 84 + CGFloat(card.rows.count) * 32 : 395 }
+        if let card = self.card { result += card.kind == .checklist ? 84 + CGFloat(card.rows.count) * 32 : 395 }
         if control?.choices.isEmpty == false { result += 28 }
         if !running && !status.isEmpty && status != "Finn" { result += 24 }
         if showsProgressDots || waitingBelowMessages { result += 38 }
@@ -2635,7 +2673,7 @@ extension Model {
             else {
                 cancelFind?()
                 cancelFind = nil
-                messageFind = MessageFind(text:state.text,failure:"Couldn’t verify the results. Press Return to search again.")
+                messageFind = MessageFind(text:state.text,scope:state.scope,failure:"Couldn’t verify the results. Press Return to search again.")
                 resize()
             }
         } else if let session {

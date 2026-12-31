@@ -32,9 +32,9 @@ class NativeHistory(unittest.TestCase):
         self.db.execute("UPDATE message SET date_read=800000000000000123 WHERE rowid=1")
         snapshot = self.history()["nativeSnapshot"]
         self.assertEqual(snapshot, [
-            4,0,0,0,0,0,0,400,0,0,2006,
-            2,0,0,0,10,0,0,200,0,0,0,
-            1,800000000000000123,1,0,0,0,1,100,0,0,0])
+            4,0,0,0,0,0,0,400,0,0,2006,0,
+            2,0,0,0,10,0,0,200,0,0,0,0,
+            1,800000000000000123,1,0,0,0,1,100,0,0,0,0])
         from native_messages import history
         self.assertIsNone(history(self.db,'any;-;+10000000001',before=2).get("nativeSnapshot"))
 
@@ -138,6 +138,146 @@ class NativeHistory(unittest.TestCase):
         self.assertEqual(native["parts"],[dict(photo=0,badges="👋")])
         self.assertEqual(native["badges"],"")
 
+    @staticmethod
+    def archive(text, bold):
+        """A synthetic archive in the layout Messages writes: one plain run, then one bold run."""
+        raw = text.encode()
+        return (b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00"
+            b"\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+" + bytes([len(raw)]) + raw +
+            b"\x86\x84\x02iI\x01" + bytes([len(text)-bold]) + b"\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x02"
+            b"\x92\x84\x96\x96&__kIMBaseWritingDirectionAttributeName\x86\x92\x84\x84\x84\x08NSNumber\x00\x84\x84\x07NSValue\x00\x94"
+            b"\x84\x01*\x84\x84\x01q\x9d\xff\x86\x92\x84\x96\x96\x1d__kIMMessagePartAttributeName\x86\x92\x84\x9b\x9c\x9d\x9d\x00\x86\x86"
+            b"\x97\x02" + bytes([bold]) + b"\x92\x84\x98\x99\x03\x92\x99\x92\x9a\x92\x9e\x92\x9f\x92\x84\x96\x96\x1a__kIMTextBoldAttributeName"
+            b"\x86\x92\x84\x9b\x9c\x84\x99\x99\x01\x86\x86\x86")
+
+    def test_bold_ranges_and_damaged_archives(self):
+        from native_messages import text_styles
+        blob = self.archive("Meet at seven",5)
+        self.assertEqual(text_styles(blob,"Meet at seven"),[[8,5,1]])
+        self.assertEqual(text_styles(blob,"Other text"),[])
+        for end in range(len(blob)):
+            self.assertEqual(text_styles(blob[:end],"Meet at seven"),[])
+        for index in range(len(blob)):
+            text_styles(blob[:index]+bytes([blob[index]^0xff])+blob[index+1:],"Meet at seven")
+        self.db.execute("UPDATE message SET attributedBody=? WHERE rowid=1",(blob,))
+        self.assertEqual(self.history()["turns"][0]["native"]["styles"],[[8,5,1]])
+        self.db.execute("UPDATE message SET date_retracted=9 WHERE rowid=1")
+        self.assertNotIn("styles",self.history()["turns"][0]["native"])
+
+    def test_text_before_attachments_keeps_its_place(self):
+        self.db.executescript("""
+            CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes,user_info);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            UPDATE message SET cache_has_attachments=1,text='First\n\ufffc\nThen 👋\ufffc' WHERE rowid=1;
+            INSERT INTO attachment VALUES(NULL,'image/jpeg',0,1,3,NULL),(NULL,'audio/x-m4a',0,1,4,NULL);
+            INSERT INTO message_attachment_join VALUES(1,1),(1,2);
+        """)
+        import plistlib
+        self.db.execute("UPDATE attachment SET user_info=? WHERE rowid=2",
+                        (plistlib.dumps({"audio-transcription":" On my way "}),))
+        native = self.history()["turns"][0]["native"]
+        self.assertEqual(native["layout"],[dict(text="First",styles=[],badges="👋"),dict(part=0),
+                                           dict(text="Then 👋",styles=[],badges=""),dict(part=1)])
+        self.assertEqual(native["files"][0]["transcript"],"On my way")
+        self.db.execute("UPDATE message SET text='\ufffc\ufffcCaption' WHERE rowid=1")
+        self.assertNotIn("layout",self.history()["turns"][0]["native"])
+        self.db.execute("UPDATE message SET text='One\ufffcTwo' WHERE rowid=1")
+        self.assertNotIn("layout",self.history()["turns"][0]["native"])
+
+    def test_link_preview_uses_saved_labels_and_local_images(self):
+        import plistlib
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        uid = plistlib.UID
+        def payload(index=1,placeholder=False):
+            return plistlib.dumps({"$top":{"root":uid(1)},"$objects":["$null",
+                {"richLinkIsPlaceholder":placeholder,"richLinkMetadata":uid(2)},
+                {"title":uid(3),"siteName":uid(0),"image":uid(4),"icon":uid(5)},"River  paths",
+                {"richLinkImageAttachmentSubstituteIndex":index},{"richLinkImageAttachmentSubstituteIndex":0}]},
+                fmt=plistlib.FMT_BINARY)
+        self.db.executescript("""
+            ALTER TABLE message ADD COLUMN balloon_bundle_id;
+            ALTER TABLE message ADD COLUMN payload_data;
+            ALTER TABLE message ADD COLUMN expressive_send_style_id;
+            ALTER TABLE message ADD COLUMN service;
+            CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            UPDATE message SET text='https://example.com/river',cache_has_attachments=1,service='SMS',
+                expressive_send_style_id='com.apple.MobileSMS.expressivesend.impact',
+                balloon_bundle_id='com.apple.messages.URLBalloonProvider' WHERE rowid=2;
+        """)
+        before = self.history()["nativeSnapshot"]
+        with TemporaryDirectory(dir=".build") as folder, patch.object(Path,"home",return_value=Path(folder).resolve()):
+            image = Path.home()/"Library/Messages/Attachments/a/image.pluginPayloadAttachment"
+            image.parent.mkdir(parents=True)
+            image.write_bytes(b"abc")
+            self.db.execute("INSERT INTO attachment VALUES('/outside/icon.png',NULL,1,5,9),(?,NULL,1,5,9)",(str(image),))
+            self.db.execute("INSERT INTO message_attachment_join VALUES(2,1),(2,2)")
+            self.db.execute("UPDATE message SET payload_data=? WHERE rowid=2",(payload(),))
+            result = self.history()
+            native = result["turns"][-1]["native"]
+            self.assertEqual((native["link"]["title"],native["link"]["site"]),("River paths",""))
+            self.assertEqual(native["link"]["image"]["url"],image.as_uri())
+            self.assertIsNone(native["link"]["icon"])
+            self.assertEqual((native["files"],native["effect"],native["service"]),([],"Slam","SMS"))
+            self.assertNotEqual(result["nativeSnapshot"],before)
+            for bad in (payload(9),):
+                self.db.execute("UPDATE message SET payload_data=? WHERE rowid=2",(bad,))
+                self.assertIsNone(self.history()["turns"][-1]["native"]["link"]["image"])
+            for bad in (payload(placeholder=True),b"bplist00broken",b"x"):
+                self.db.execute("UPDATE message SET payload_data=? WHERE rowid=2",(bad,))
+                self.assertNotIn("link",self.history()["turns"][-1]["native"])
+
+    def test_stickers_follow_their_part(self):
+        import plistlib
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        self.db.executescript("""
+            CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes,sticker_user_info);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            INSERT INTO message(guid,is_from_me,date,associated_message_type,associated_message_guid,is_system_message,item_type,
+                cache_has_attachments) VALUES('s',0,500,1000,'p:0/a',0,0,1),('t',0,600,2007,'p:0/a',0,0,1);
+            INSERT INTO chat_message_join VALUES(1,5,500),(1,6,600);
+        """)
+        with TemporaryDirectory(dir=".build") as folder, patch.object(Path,"home",return_value=Path(folder).resolve()):
+            image = Path.home()/"Library/Messages/Attachments/a/s.png"
+            image.parent.mkdir(parents=True)
+            image.write_bytes(b"abc")
+            good = plistlib.dumps(dict(sxs="0.25",sys="1.2",ssa="0.45",sro="0.1"))
+            self.db.execute("INSERT INTO attachment VALUES(?,'image/png',0,5,3,?),(?,'image/png',0,5,3,NULL)",(str(image),good,str(image)))
+            self.db.execute("INSERT INTO message_attachment_join VALUES(5,1),(6,2)")
+            turns = self.history()["turns"]
+            self.assertEqual([t["native"]["id"] for t in turns],[1,2])
+            placed = turns[0]["native"]["stickers"]
+            self.assertEqual([(s["x"],s["y"],s["scale"],s["part"]) for s in placed],[(0.25,1.2,0.45,None),(1.0,0.0,0.2,None)])
+            self.db.execute("UPDATE attachment SET sticker_user_info=? WHERE rowid=1",
+                            (plistlib.dumps(dict(sxs="nan",sys="inf",ssa="1",sro="0")),))
+            self.db.execute("""INSERT INTO message(guid,is_from_me,date,associated_message_type,associated_message_guid,
+                is_system_message,item_type) VALUES('u',0,700,3007,'p:0/a',0,0)""")
+            self.db.execute("INSERT INTO chat_message_join VALUES(1,7,700)")
+            self.assertEqual([(s["x"],s["y"]) for s in self.history()["turns"][0]["native"]["stickers"]],[(1.0,1.0)])
+
+    def test_browse_shared_items_in_this_chat_only(self):
+        from native_messages import search_history
+        self.db.executescript("""
+            CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            INSERT INTO attachment VALUES(NULL,'image/jpeg',0,0,3),(NULL,'application/pdf',0,0,4),(NULL,NULL,0,0,4),
+                (NULL,'image/png',1,0,4);
+            INSERT INTO message_attachment_join VALUES(1,1),(2,2),(3,1),(1,4);
+        """)
+        def find(scope,query=""):
+            result = search_history(self.db,"any;-;+10000000001",query,0,scope)
+            return result and [hit["id"] for hit in result["hits"]]
+        self.assertEqual((find("photos"),find("files"),find("links")),([1],[2],[]))
+        self.assertEqual(find("photos","nothing"),[])
+        self.assertIsNone(find("everything"))
+        self.assertIsNone(find(""))
+        self.db.execute("UPDATE message SET date_retracted=1 WHERE rowid=1")
+        self.assertEqual(find("photos"),[])
+
     def test_find_private_current_message_text_only(self):
         from native_messages import search_history
         def find(q):
@@ -208,7 +348,7 @@ class NativeHistory(unittest.TestCase):
             self.db.execute("INSERT INTO chat_message_join VALUES(1,?,?)",(n,n*100))
         live = history(self.db,guid,3)
         self.assertEqual([t["native"]["id"] for t in live["turns"]],[1,2])
-        self.assertEqual(live["nativeSnapshot"][::11],[16,15,14])
+        self.assertEqual(live["nativeSnapshot"][::12],[16,15,14])
         self.assertEqual(live["lastRow"],16)
         self.assertEqual(live["turns"][-1]["native"]["badges"],"👍")
         self.assertEqual(history(self.db,guid,3,before=16)["turns"],live["turns"])

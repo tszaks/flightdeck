@@ -1,0 +1,5 @@
+name: flightdeck-typing
+version: 1.0.0
+description: Mirror acknowledged home DM typing signals locally to Flightdeck.
+provides_hooks:
+  - gateway_platform_event

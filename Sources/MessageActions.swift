@@ -90,7 +90,9 @@ enum MessageAction: Equatable {
     var isReaction: Bool {
         switch self { case .tapback, .emoji, .tapbackDetails: return true; default: return false }
     }
-    case tapback(String), tapbackDetails, reply, edit, undoSend, emoji, sendLater
+    // Messages opens its own picker, recipient field or confirmation.
+    var finishesInMessages: Bool { [.forward,.delete,.sticker].contains(self) }
+    case tapback(String), tapbackDetails, reply, edit, undoSend, emoji, sendLater, forward, delete, sticker
     static let native = ["❤️":"Heart","👍":"Thumbs up","👎":"Thumbs down","😂":"Ha ha!","‼️":"Exclamation mark","❓":"Question mark"]
     func resolve(_ offered:[String]) -> String? {
         let names: [String]
@@ -103,6 +105,9 @@ enum MessageAction: Equatable {
         case .emoji: names = ["Add Emoji as Tapback"]
         case .sendLater: names = ["Send Later"]
         case .edit: names = ["Edit"]
+        case .forward: names = ["Forward…","Forward..."]
+        case .delete: names = ["Delete…","Delete..."]
+        case .sticker: names = ["Attach Sticker…","Attach Sticker..."]
         case .undoSend: names = ["Undo Send"]
         }
         let matches = offered.filter(names.contains)
@@ -514,7 +519,7 @@ enum MessagesAccessibility {
                   reactionIsCurrent(in:file,chat:chat,row:request.item.id,revision:revision) else { return .staleReaction }
         }
         guard AXUIElementPerformAction(current,names[i] as CFString) == .success else { return .unknown }
-        if request.action == .edit || request.action == .emoji || request.action == .tapbackDetails,
+        if request.action == .edit || request.action == .emoji || request.action == .tapbackDetails || request.action.finishesInMessages,
            let window = linkedWindow(request) {
             _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         }
@@ -548,10 +553,10 @@ extension Model {
             return
         }
         let standalone = turn.mediaParts.count == 1 && turn.question.isEmpty && turn.answer.isEmpty
-        let selected = attachmentURL ?? (action.isReaction && standalone ? turn.attachmentURLs.first : nil)
+        let selected = attachmentURL ?? ((action.isReaction || action.finishesInMessages) && standalone ? turn.attachmentURLs.first : nil)
         let attachment = selected.map { AttachmentTarget(url:$0,standalone:standalone) }
         if let selected {
-            guard action.isReaction, BubbleIdentity(attachment:selected,turn:turn) != nil else { return }
+            guard action.isReaction || action.finishesInMessages, BubbleIdentity(attachment:selected,turn:turn) != nil else { return }
         }
         let timeline = transcript + [currentExchange]
         let identities = timeline.compactMap { entry -> (UUID,Int?,BubbleIdentity)? in
@@ -620,7 +625,7 @@ extension Model {
                     if case .tapback(let glyph) = action, self.nativeChat == nativeChatID {
                         self.checkTapback(turn,glyph:glyph,url:selected)
                     }
-                    if action == .reply || action == .edit || action == .emoji || action == .tapbackDetails || action == .sendLater {
+                    if action == .reply || action == .edit || action == .emoji || action == .tapbackDetails || action == .sendLater || action.finishesInMessages {
                         self.finishNativeAction(app)
                     }
                 case .staleReaction: self.attachmentError("Couldn’t verify your current Tapback. Check Messages before trying again.")

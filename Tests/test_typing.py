@@ -8,7 +8,7 @@ from pathlib import Path
 
 class TypingBridgeTests(unittest.TestCase):
     def setUp(self):
-        publisher = Path("Integrations/photon_typing.py")
+        publisher = Path("Integrations/flightdeck-typing/photon_typing.py")
         spec = importlib.util.spec_from_file_location("typing_fixture", publisher)
         self.bridge = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.bridge)
@@ -50,9 +50,14 @@ class TypingBridgeTests(unittest.TestCase):
 
     def test_only_start_and_stop_are_queued(self):
         from unittest.mock import patch
-        with patch.object(self.bridge._worker, "submit") as submit:
+        fake = Path(self.home) / ".hermes/profiles/finn/plugins/flightdeck-typing/photon_typing.py"
+        with patch.object(self.bridge._worker, "submit") as submit, patch.object(
+                self.bridge, "__file__", str(fake)), patch.object(Path,"home",return_value=self.home):
             for state in ("start","unrelated","stop"):
-                self.bridge.accepted_typing("dm", state)
+                self.bridge.accepted_typing(state)
             self.assertEqual([call.args[4] for call in submit.call_args_list], [True,False])
             submit.side_effect = RuntimeError("closed")
-            self.bridge.accepted_typing("dm","stop")
+            self.bridge.accepted_typing("stop")
+        with patch.object(self.bridge._worker,"submit") as submit:
+            self.bridge.accepted_typing("start")
+            submit.assert_not_called()

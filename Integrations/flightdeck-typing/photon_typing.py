@@ -21,7 +21,7 @@ def publish(home, link, chat, active, at):
         owner = binding["home"]
         if not re.fullmatch(r"\+[1-9]\d{6,14}",owner):
             return
-        if chat not in (owner,"any;-;"+owner,"iMessage;-;"+owner):
+        if chat is not None and chat not in (owner,"any;-;"+owner,"iMessage;-;"+owner):
             return
         if not re.fullmatch(r"(?:any|iMessage);-;\+[1-9]\d{6,14}",binding["chat"]):
             return
@@ -53,13 +53,15 @@ def publish(home, link, chat, active, at):
 _worker = ThreadPoolExecutor(max_workers=1,thread_name_prefix="flightdeck-typing")
 
 
-def accepted_typing(chat, state):
+def accepted_typing(state):
     """For a transport that exposes a successful outbound typing event."""
     if state not in ("start", "stop"):
         return
-    home = Path.home() / ".hermes/profiles/finn"
+    home = Path(__file__).resolve().parents[2]
+    if home != (Path.home() / ".hermes/profiles/finn").resolve():
+        return
     link = Path.home() / "Library/Application Support/Flightdeck/FinnMessages.json"
     try:
-        _worker.submit(publish, home, link, chat, state == "start", time.time())
+        _worker.submit(publish, home, link, None, state == "start", time.time())
     except RuntimeError:
         pass  # A shutting-down observer must never affect the transport.

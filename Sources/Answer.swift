@@ -1,6 +1,8 @@
 import Charts
 import LinkPresentation
 import SwiftUI
+import Translation
+import UniformTypeIdentifiers
 
 struct ReadingPane<Content: View>: View {
     @Binding var offset: CGFloat
@@ -390,16 +392,43 @@ private struct MessageAttachment: View {
         model.nativeAction(action,turn:turn,attachmentURL:url)
     }
 
+    // Messages keeps the transcript after the recording expires.
+    @ViewBuilder private var transcript: some View {
+        if let index = part.file, let files = turn.native?.files, files.indices.contains(index),
+           let text = files[index].transcript {
+            Text(verbatim:text).font(.callout).foregroundStyle(.secondary)
+                .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                .frame(maxWidth:280,alignment:turn.native?.outgoing == false ? .leading : .trailing)
+                .accessibilityLabel("Transcript: " + text)
+        }
+    }
+
     @ViewBuilder private var thumbnail: some View {
         if part.photo != nil {
             if let url { Thumbnail(url:url,fit:true,radius:16).accessibilityLabel("Photo") }
             else { Label("Photo unavailable",systemImage:"photo").foregroundStyle(.secondary) }
+        } else if part.isVideo(in:turn), let url {
+            Thumbnail(url:url,fit:true,radius:16)
+                .overlay {
+                    Image(systemName:"play.circle.fill").font(.system(size:40))
+                        .symbolRenderingMode(.palette).foregroundStyle(.white,.black.opacity(0.45))
+                }.accessibilityElement(children:.ignore).accessibilityLabel("Video")
         } else if let index = part.file, let files = turn.native?.files, files.indices.contains(index) {
             let file = files[index]
-            Label(file.name,systemImage:file.mime.hasPrefix("video/") ? "play.circle" :
-                  file.mime.hasPrefix("audio/") ? "waveform" : "doc")
-                .lineLimit(1).truncationMode(.middle).padding(12)
-                .background(.primary.opacity(0.09),in:RoundedRectangle(cornerRadius:15))
+            let type = file.transcript != nil ? .audio : UTType(filenameExtension:(file.name as NSString).pathExtension) ?? .data
+            let detail = url == nil ? "Not on this Mac" : type.localizedDescription
+            HStack(spacing:10) {
+                Image(nsImage:NSWorkspace.shared.icon(for:type)).resizable().frame(width:28,height:28)
+                VStack(alignment:.leading,spacing:1) {
+                    Text(verbatim:file.transcript != nil && url == nil ? "Audio Message" : file.name).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim:[detail,part.asset.map {
+                        ByteCountFormatter.string(fromByteCount:$0.size,countStyle:.file)
+                    }].compactMap { $0 }.joined(separator:" · "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .padding(.horizontal,12).frame(height:46)
+            .background(.primary.opacity(0.09),in:RoundedRectangle(cornerRadius:15))
         }
     }
 
@@ -407,11 +436,14 @@ private struct MessageAttachment: View {
         let incoming = turn.native?.outgoing == false
         Group {
             if let audio {
-                AudioBubble(playback:model.messageAudio,clip:audio,outgoing:!incoming,
-                    valid:{ model.voice == nil && model.messageAsset(turn,part:part) == audio.asset },
-                    failed:{ model.attachmentError("Couldn’t play this recording. Try Quick Look.") },
-                    drag:{ model.dragMessageAsset(turn,part:part) })
-                    .accessibilityAction(named:Text(copyLabel),copyMedia)
+                VStack(alignment:incoming ? .leading : .trailing,spacing:4) {
+                    AudioBubble(playback:model.messageAudio,clip:audio,outgoing:!incoming,
+                        valid:{ model.voice == nil && model.messageAsset(turn,part:part) == audio.asset },
+                        failed:{ model.attachmentError("Couldn’t play this recording. Try Quick Look.") },
+                        drag:{ model.dragMessageAsset(turn,part:part) })
+                        .accessibilityAction(named:Text(copyLabel),copyMedia)
+                    transcript
+                }
             } else if canReact {
                 thumbnail.contentShape(Rectangle())
                     .gesture(TapGesture(count:2).exclusively(before:TapGesture()).onEnded { tap in
@@ -424,7 +456,12 @@ private struct MessageAttachment: View {
                     .accessibilityAction { preview() }
                     .accessibilityAction(named:"Tapback") { choosing = true }
             } else {
-                Button(action:preview) { thumbnail }.buttonStyle(.plain).disabled(url == nil)
+                VStack(alignment:incoming ? .leading : .trailing,spacing:4) {
+                    Button { if url == nil { model.openMessages() } else { preview() } } label: { thumbnail }
+                        .buttonStyle(.plain).disabled(url == nil && !model.canOpenMessages)
+                        .help(url == nil ? "Open in Messages to download" : "Quick Look")
+                    transcript
+                }
             }
         }
         .overlay(alignment:incoming ? .topTrailing : .topLeading) {
@@ -435,6 +472,11 @@ private struct MessageAttachment: View {
                 .buttonStyle(.plain).offset(x:incoming ? 6 : -6,y:-12)
                 .help(canReact ? "Tapback" : "View reactions in Messages")
             }
+        }
+        .overlay {
+            let mine = turn.mediaParts.firstIndex(of:part)
+            let placed = turn.native?.stickers?.filter { $0.part != nil && $0.part == mine } ?? []
+            if !placed.isEmpty { StickerLayer(stickers:placed) }
         }
         .overlay(alignment:.bottomTrailing) {
             if copied != nil {
@@ -455,6 +497,9 @@ private struct MessageAttachment: View {
                     Button("More Emoji in Messages…") { react(.emoji) }
                 }
                 if !part.badges.isEmpty { Button("Tapback Details…") { react(.tapbackDetails) } }
+                Button("Attach Sticker…") { react(.sticker) }
+                Button("Forward…") { react(.forward) }
+                Button("Delete…",role:.destructive) { react(.delete) }
             }
             if model.canOpenMessages { Button("Open Conversation in Messages") { model.openMessages() } }
         }
@@ -477,7 +522,7 @@ private struct BubbleText: View {
         self.turn = turn
         self.outgoing = outgoing
         self.model = model
-        messageLinks = turn.native == nil ? [] : Results.messageLinks(outgoing ? turn.question : turn.displayText)
+        messageLinks = turn.messageLinks
         let pair = model.receipts[turn.id]
         receipt = outgoing ? pair?.outgoing : pair?.incoming
         canReact = (pair != nil || (model.canOpenMessages && BubbleIdentity(turn) != nil))
@@ -490,6 +535,9 @@ private struct BubbleText: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var hovering = false
+    @State private var revealed = false
+    @State private var translating = false
+    @State private var plays = 0
     @State private var choosing = false
     @State private var confirmingUndo = false
     @State private var previewLink: URL?
@@ -502,6 +550,7 @@ private struct BubbleText: View {
             value.addAttribute(.link,value:link.url,range:link.range)
             value.addAttribute(.underlineStyle,value:NSUnderlineStyle.single.rawValue,range:link.range)
         }
+        MessageStyle.apply(turn.native?.styles ?? [],to:value)
         return AttributedString(value)
     }
     @State private var copied: UUID?
@@ -534,6 +583,11 @@ private struct BubbleText: View {
             Button("Compose Email") { openContact(link) }
         } else if link.kind == .address {
             Button("Open in Maps") { openContact(link) }
+        } else if let event = link.event {
+            Button("Create Event…") {
+                contact = nil
+                model.openMessageEvent(link,in:turn)
+            }.help(event.label)
         }
         Button(link.copyTitle) {
             contact = nil
@@ -558,7 +612,37 @@ private struct BubbleText: View {
         .accessibilityLabel(copied == nil ? "Copy message" : "Copied")
         .help("Copy message")
     }
-    private var message: some View {
+    private var fill: Color {
+        guard outgoing else { return Color.primary.opacity(scheme == .dark ? 0.13 : 0.085) }
+        if turn.native?.service != nil { return Color(red:0.09,green:contrast == .increased ? 0.38 : 0.52,blue:0.2) }
+        return Color(red:0.02,green:contrast == .increased ? 0.31 : 0.42,blue:0.87)
+    }
+    private var concealed: Bool { turn.native?.effect == "Invisible Ink" && !revealed }
+
+    @ViewBuilder private var content: some View {
+        if concealed {
+            Button { revealed = true } label: {
+                Label("Invisible Ink",systemImage:"sparkles").font(.system(size:fontSize))
+                    .foregroundStyle(outgoing ? Color.white : Color.primary)
+                    .padding(.horizontal,14).padding(.vertical,8)
+                    .background(fill,in:Bubble(outgoing:outgoing,grouped:turn.grouped))
+            }.buttonStyle(.plain).help("Show message")
+        } else if let card = turn.linkCard {
+            LinkCard(link:card.link,host:card.url.host ?? "")
+                .gesture(TapGesture(count:2).exclusively(before:TapGesture()).onEnded { tap in
+                    switch tap {
+                    case .first: if canReact { choosing = true }
+                    case .second: _ = model.openDestination(card.url)
+                    }
+                })
+                .help(card.url.absoluteString)
+                .accessibilityAddTraits(.isLink)
+                .accessibilityAction { _ = model.openDestination(card.url) }
+        } else if turn.native != nil && MessageStyle.jumbo(text) {
+            Text(verbatim:text).font(.system(size:fontSize*3)).fixedSize()
+        } else { prose }
+    }
+    private var prose: some View {
         Text(formatted)
             .tint(outgoing ? .white : Color(nsColor: .linkColor))
             .environment(
@@ -586,11 +670,25 @@ private struct BubbleText: View {
             .foregroundStyle(outgoing ? Color.white : Color.primary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(
-                outgoing
-                    ? Color(red: 0.02, green: contrast == .increased ? 0.31 : 0.42, blue: 0.87)
-                    : Color.primary.opacity(scheme == .dark ? 0.13 : 0.085), in: Bubble(outgoing: outgoing, grouped:turn.grouped)
-            )
+            .background(fill,in:Bubble(outgoing:outgoing,grouped:turn.grouped))
+    }
+    private func playEffect() {
+        guard !reduced, let effect = turn.native?.effect else { return }
+        if ScreenEffect.names.contains(effect) { model.play(effect,text:text) } else { plays += 1 }
+    }
+    private var message: some View {
+        content
+            .modifier(BubbleEffect(name:turn.native?.effect,plays:plays))
+            .overlay {
+                let placed = turn.native?.stickers?.filter { $0.part == nil } ?? []
+                if !placed.isEmpty { StickerLayer(stickers:placed) }
+            }
+            .onAppear {
+                // Play once as it arrives. Older messages wait for Replay.
+                if turn.native?.outgoing == false, let sent = turn.native?.date,
+                   (0..<10).contains(Date().timeIntervalSince1970-sent) { playEffect() }
+            }
+            .translationPresentation(isPresented:$translating,text:text)
             .overlay(alignment: outgoing ? .topLeading : .topTrailing) {
                 if !badges.isEmpty {
                     Button {
@@ -602,9 +700,11 @@ private struct BubbleText: View {
                 }
             }
             .contentShape(Rectangle())
-            .simultaneousGesture(TapGesture(count: 2).onEnded { if canReact { choosing = true } })
+            .simultaneousGesture(TapGesture(count: 2).onEnded { if canReact && turn.linkCard == nil { choosing = true } })
             .contextMenu {
                 Button("Copy", action: copy)
+                if turn.native != nil && !concealed && turn.linkCard == nil { Button("Translate") { translating = true } }
+                if let effect = turn.native?.effect, effect != "Invisible Ink", !reduced { Button("Replay " + effect,action:playEffect) }
                 if !outgoing, turn.webLinks.count == 1, let url = turn.webLinks.first?.url {
                     Button("Copy link") { model.copy(url.absoluteString) }
                 }
@@ -635,6 +735,11 @@ private struct BubbleText: View {
                             Button("More Emoji in Messages…") { model.nativeAction(.emoji,turn:turn) }
                         }
                     }
+                    if turn.native != nil {
+                        Button("Attach Sticker…") { model.nativeAction(.sticker,turn:turn) }
+                        Button("Forward…") { model.nativeAction(.forward,turn:turn) }
+                        Button("Delete…",role:.destructive) { model.nativeAction(.delete,turn:turn) }
+                    }
                 }
                 if outgoing && model.suggestSave && turn.id == model.answerID && model.query.isEmpty {
                     Button("Save shortcut") { model.search("save this as ") }
@@ -662,7 +767,7 @@ private struct BubbleText: View {
                 }
                 if model.desk != nil { Button("New search") { model.desk?.newTask() } }
             }
-            .accessibilityLabel(Text(verbatim: (outgoing ? "You, " : "Finn, ") + text))
+            .accessibilityLabel(Text(verbatim: (outgoing ? "You, " : "Finn, ") + (concealed ? "Invisible Ink" : text)))
             .accessibilityAction(named: "Copy", copy)
             .accessibilityActions {
                 ForEach(messageLinks.filter { $0.kind != .web }) { link in
@@ -677,7 +782,7 @@ private struct BubbleText: View {
             }
             .popover(item:$contact) { link in
                 VStack(alignment:.leading,spacing:10) {
-                    Text(verbatim:link.label).fontWeight(.medium).lineLimit(3)
+                    Text(verbatim:link.event?.label ?? link.label).fontWeight(.medium).lineLimit(3)
                     Divider()
                     contactButtons(link)
                 }.buttonStyle(.link).padding(14).frame(width:260)
@@ -970,6 +1075,7 @@ struct Conversation: View {
                 ).frame(height: 10)
             }
         }
+        .overlay { if let effect = model.screenEffect { EffectOverlay(effect:effect).id(effect.id) } }
         .overlay(alignment: .bottom) {
             if !model.hasNewMessages && !following && bottomFade && model.scrollToTurn == nil && model.resumeAt == nil {
                 Button {
@@ -988,6 +1094,7 @@ struct Conversation: View {
             Label(item.outgoing ? "You unsent a message" : "Finn unsent a message",systemImage:"arrow.uturn.backward")
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity)
         } else {
+            if model.replies == nil, let header = turn.header { TimeHeader(stamp:header) }
             messageContent(turn,current:current)
                 .background {
                     if model.scrollToTurn == turn.id {
@@ -999,22 +1106,44 @@ struct Conversation: View {
 
     @ViewBuilder private func mediaRows(_ turn: ConversationTurn, incoming: Bool) -> some View {
         let parts = turn.mediaParts
-        let side: Alignment = incoming ? .leading : .trailing
         ForEach(parts.indices,id: \.self) { i in
-            let part = parts[i]
-            HStack(alignment:.bottom,spacing:10) {
-                if incoming {
-                    let visible = i == parts.count-1 && turn.answer.isEmpty && !turn.grouped
-                    FinnAvatar(image:model.local.chatAvatar).opacity(visible ? 1 : 0)
-                        .accessibilityHidden(!visible)
-                }
-                MessageAttachment(model:model,turn:turn,part:part)
-                    .id(turn.attachmentURL(part))
-                .frame(width:part.photo == nil ? nil : min(310,model.bubbleWidth),
-                       height:part.photo == nil ? nil : 180,alignment:side)
-                .padding(.top,part.badges.isEmpty ? 0 : 12)
+            mediaRow(turn,part:parts[i],incoming:incoming,
+                     avatar:i == parts.count-1 && turn.answer.isEmpty && !turn.grouped)
+        }
+    }
+
+    private func mediaRow(_ turn: ConversationTurn, part: NativeMessage.Part, incoming: Bool, avatar: Bool) -> some View {
+        let side: Alignment = incoming ? .leading : .trailing
+        let framed = part.photo != nil || (part.isVideo(in:turn) && turn.attachmentURL(part) != nil)
+        return HStack(alignment:.bottom,spacing:10) {
+            if incoming {
+                FinnAvatar(image:model.local.chatAvatar).opacity(avatar ? 1 : 0)
+                    .accessibilityHidden(!avatar)
             }
-            .frame(maxWidth:.infinity,alignment:side)
+            MessageAttachment(model:model,turn:turn,part:part)
+                .id(turn.attachmentURL(part))
+                .frame(width:framed ? min(310,model.bubbleWidth) : nil,
+                       height:framed ? 180 : nil,alignment:side)
+                .padding(.top,part.badges.isEmpty ? 0 : 12)
+        }
+        .frame(maxWidth:.infinity,alignment:side)
+    }
+
+    // Messages keeps text and attachments in the order they were written.
+    @ViewBuilder private func orderedRows(_ turn: ConversationTurn, _ layout: [NativeMessage.Segment], incoming: Bool) -> some View {
+        let parts = turn.mediaParts
+        ForEach(layout.indices,id: \.self) { i in
+            let avatar = i == layout.count-1 && !turn.grouped
+            if let index = layout[i].part, parts.indices.contains(index) {
+                mediaRow(turn,part:parts[index],incoming:incoming,avatar:avatar)
+            } else if let piece = turn.piece(layout[i],last:i == layout.count-1) {
+                HStack(alignment:.bottom,spacing:10) {
+                    if incoming {
+                        FinnAvatar(image:model.local.chatAvatar).opacity(avatar ? 1 : 0).accessibilityHidden(!avatar)
+                    }
+                    BubbleText(turn:piece,outgoing:!incoming,model:model)
+                }
+            }
         }
     }
 
@@ -1039,11 +1168,13 @@ struct Conversation: View {
                 TapbackBadge(glyphs:badges)
                     .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
             }
-            mediaRows(turn,incoming:incoming)
-            if !turn.question.isEmpty && (turn.images.isEmpty || turn.question != "(attachment)") {
+            let layout = turn.native?.layout
+            if let layout { orderedRows(turn,layout,incoming:incoming) }
+            else { mediaRows(turn,incoming:incoming) }
+            if layout == nil && !turn.question.isEmpty && (turn.images.isEmpty || turn.question != "(attachment)") {
                 BubbleText(turn: turn, outgoing: true, model: model)
             }
-            if !turn.answer.isEmpty || turn.card != nil || !turn.links.isEmpty
+            if (layout == nil && !turn.answer.isEmpty) || turn.card != nil || !turn.links.isEmpty
                 || (current && (model.composingDuringReply || (!model.viaMessages && !model.awaitingAnswer)))
             {
                 HStack(alignment: .bottom, spacing: 10) {
@@ -1122,12 +1253,13 @@ struct Conversation: View {
                     } else if native.delivery == "Not delivered" {
                         Text("Not delivered").foregroundStyle(.red)
                         Button("Check Messages") { model.openMessages() }.buttonStyle(.link)
-                    } else if native.id == model.latestOutgoing && model.outbox.isEmpty, let label = native.delivery {
+                    } else if (native.id == model.latestOutgoing && model.outbox.isEmpty) || native.id == model.latestRead,
+                              let label = native.delivery {
                         Text(label)
-                        if let time = native.read {
-                            Text(Date(timeIntervalSince1970:time),style:.time)
-                        }
+                        if let time = native.read { Text(verbatim:MessageTime.receipt(time)) }
                     }
+                    if let service = native.service { Text(service == "SMS" ? "Text Message · SMS" : "Text Message · RCS") }
+                    if let effect = native.effect, effect != "Invisible Ink" { Text("Sent with " + effect) }
                 }.font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
                 if let history = model.versions, history.id == native.id {

@@ -746,7 +746,7 @@ private struct ConversationFinder: View {
     @FocusState private var focused: Bool
 
     private func excerpt(_ hit:MessageMatches.Match) -> Text {
-        let line = hit.excerpt.replacingOccurrences(of:"\n",with:" ")
+        let line = (hit.title ?? hit.excerpt).replacingOccurrences(of:"\n",with:" ")
         let query = state.text.trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:"\n",with:" ")
         var text = AttributedString(line)
         if let range = text.range(of:query,options:.caseInsensitive) {
@@ -765,11 +765,15 @@ private struct ConversationFinder: View {
                 if state.busy { DelayedSpinner() }
                 Button("Done") { model.closeMessageFind() }.buttonStyle(.plain).foregroundStyle(.blue)
             }.padding(.horizontal,20).frame(height:57)
+            Picker("Show",selection:Binding(get:{ state.scope },set:{ model.findInMessages(state.text,scope:$0) })) {
+                ForEach(MessageMatches.Scope.allCases,id:\.self) { Text($0.label).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal,20).frame(height:26).padding(.bottom,12)
             Divider().padding(.horizontal,16)
             if let error = state.failure {
                 Text(error).foregroundStyle(.secondary).frame(maxHeight:.infinity)
             } else if state.results.isEmpty {
-                Text(state.busy ? "Searching…" : state.text.isEmpty ? "Search messages with Finn on this Mac" : "No matching messages")
+                Text(state.busy ? "Searching…" : state.scope != .text ? "No " + state.scope.rawValue + " found" :
+                        state.text.isEmpty ? "Search messages with Finn on this Mac" : "No matching messages")
                     .foregroundStyle(.secondary).frame(maxHeight:.infinity)
             } else {
                 ScrollViewReader { reader in
@@ -777,6 +781,13 @@ private struct ConversationFinder: View {
                         LazyVStack(spacing:0) {
                             ForEach(Array(state.results.enumerated()),id:\.element.id) { index,hit in
                                 Button { model.jumpToMatch(index) } label: {
+                                    HStack(spacing:10) {
+                                    if hit.title != nil {
+                                        Group {
+                                            if let asset = hit.asset, state.scope != .files { Thumbnail(url:asset.url) }
+                                            else { Image(systemName:state.scope == .links ? "safari" : state.scope == .photos ? "photo" : "doc").foregroundStyle(.secondary) }
+                                        }.frame(width:38,height:38).clipShape(RoundedRectangle(cornerRadius:7)).accessibilityHidden(true)
+                                    }
                                     VStack(alignment:.leading,spacing:3) {
                                         HStack {
                                             Text(hit.outgoing ? "You" : "Finn").fontWeight(.medium)
@@ -787,6 +798,7 @@ private struct ConversationFinder: View {
                                         }.font(.caption).foregroundStyle(.secondary)
                                         excerpt(hit)
                                             .lineLimit(1).truncationMode(.tail)
+                                    }
                                     }.padding(.horizontal,12).frame(height:54)
                                         .background(.primary.opacity(index == state.selected ? 0.09 : 0),
                                                     in:RoundedRectangle(cornerRadius:11))

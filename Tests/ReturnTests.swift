@@ -3,7 +3,7 @@ import SQLite3
 import Carbon.HIToolbox
 import SwiftUI
 
-private final class Keyboard {
+final class Keyboard {
     let model: Model
     let panel: LauncherPanel
     let files = FakeFiles()
@@ -68,6 +68,7 @@ extension Tests {
     }
 
     static func versionChecks() throws {
+        try ParityTests.run()
         let k = Keyboard()
         let desk = Desk(k.model)
         desk.local.messagesReader = { _ in }
@@ -137,7 +138,7 @@ extension Tests {
         exec("ALTER TABLE message ADD COLUMN cache_has_attachments INTEGER DEFAULT 0")
         var raced = false
         let snapshot = Task { @MainActor in
-            raced = await Hermes.nativeChange(in:file,chat:1,after:1,snapshot:[1,0,0,0,0,0,1,0,0,0,0])
+            raced = await Hermes.nativeChange(in:file,chat:1,after:1,snapshot:[1,0,0,0,0,0,1,0,0,0,0,0])
         }
         RunLoop.main.run(until:Date().addingTimeInterval(0.3))
         snapshot.cancel()
@@ -145,7 +146,7 @@ extension Tests {
         var changed = false
         var activity = [Bool]()
         let watcher = Task { @MainActor in
-            changed = await Hermes.nativeChange(in:file,chat:1,after:1,snapshot:[1,0,1,0,0,0,1,0,0,0,0])
+            changed = await Hermes.nativeChange(in:file,chat:1,after:1,snapshot:[1,0,1,0,0,0,1,0,0,0,0,0])
         }
         let progress = Task { @MainActor in
             await Hermes.observingWork(in:file,session:"dm") { activity.append($0) }

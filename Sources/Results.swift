@@ -8,11 +8,12 @@ enum LocalAction: String, CaseIterable {
 enum Results {
     private static let detector = try? NSDataDetector(types:NSTextCheckingResult.CheckingType.link.rawValue)
     struct MessageLink: Identifiable, Equatable {
-        enum Kind { case web, phone, email, address }
+        enum Kind { case web, phone, email, address, date }
         let kind: Kind
         let range: NSRange
         let label: String
         let url: URL
+        var event: MessageEvent? = nil
         var id: Int { range.location }
         var copyTitle: String {
             switch kind {
@@ -20,6 +21,7 @@ enum Results {
             case .phone: return "Copy Number"
             case .email: return "Copy Email Address"
             case .address: return "Copy Address"
+            case .date: return "Copy Date"
             }
         }
         var messageURL: URL? {
