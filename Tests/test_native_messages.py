@@ -84,7 +84,9 @@ class NativeHistory(unittest.TestCase):
         """)
         native=self.history()["turns"][0]["native"]
         self.assertEqual(native["badges"],"😂")
-        self.assertEqual(native["parts"],[dict(photo=0,badges="👋"),dict(file=0,badges="👍"),
+        self.assertIsNone(native["myTapback"])
+        self.assertEqual(native["reactionRevision"],5)
+        self.assertEqual(native["parts"],[dict(photo=0,badges="👋"),dict(file=0,badges="👍",myTapback="👍"),
                                           dict(photo=1,badges="")])
         self.db.execute("UPDATE message SET text='caption' WHERE rowid=1")
         ambiguous=self.history()["turns"][0]["native"]
@@ -116,6 +118,27 @@ class NativeHistory(unittest.TestCase):
         self.assertEqual(rows[1]['native']['reply'],'hi')
         self.assertEqual(rows[1]['native']['replyRow'],1)
         self.assertTrue(rows[1]['native']['edited'])
+
+    def test_tapback_ownership_survives_replacement_and_removal(self):
+        def status():
+            native = self.history()["turns"][0]["native"]
+            return native["badges"], native.get("myTapback"), native.get("reactionRevision")
+        def react(n, kind, glyph=None, mine=1):
+            self.db.execute("""INSERT INTO message(guid,is_from_me,date,associated_message_type,
+                associated_message_guid,associated_message_emoji,is_system_message,item_type)
+                VALUES(?,?,?,?, 'p:0/a',?,0,0)""", (str(n), mine, n*100, kind, glyph))
+            self.db.execute("INSERT INTO chat_message_join VALUES(1,?,?)", (n,n*100))
+        self.assertEqual(status(), ("👋", None, 0))
+        react(5,2006,"👋")
+        self.assertEqual(status(), ("👋👋","👋",5))
+        react(6,2000)
+        self.assertEqual(status(), ("👋❤️","❤️",6))
+        react(7,3006,"👋")
+        self.assertEqual(status(), ("👋❤️","❤️",7))
+        react(8,3000)
+        self.assertEqual(status(), ("👋",None,8))
+        react(9,3006,"👋",mine=0)
+        self.assertEqual(status(), ("",None,8))
 
     def test_read_and_removal(self):
         self.db.execute('UPDATE message SET date_read=500 WHERE guid="a"')

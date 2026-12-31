@@ -143,6 +143,55 @@ final class Model: ObservableObject {
     private static let reactionError = "Couldn’t confirm the Tapback. Check your connection and try again."
     static let tapbacks = ["❤️","👍","👎","😂","‼️","❓"]
 
+    struct TapbackExpectation {
+        let row: Int
+        let revision: Int64
+        let url: URL?
+        let expected: String?
+
+        init?(_ turn:ConversationTurn, glyph:String, url:URL?) {
+            guard let native = turn.native, let revision = native.reactionRevision else { return nil }
+            row = native.id
+            self.revision = revision
+            self.url = url
+            let current: String?
+            if let url {
+                let targets = turn.mediaParts.filter { turn.attachmentURL($0) == url }
+                guard targets.count == 1 else { return nil }
+                current = targets[0].myTapback
+            } else { current = native.myTapback }
+            expected = current == glyph ? nil : glyph
+        }
+
+        func confirmed(_ turn:ConversationTurn) -> Bool {
+            guard let native = turn.native, native.id == row, native.retracted != true,
+                  let next = native.reactionRevision, next > revision else { return false }
+            if let url {
+                let targets = turn.mediaParts.filter { turn.attachmentURL($0) == url }
+                return targets.count == 1 && targets[0].myTapback == expected
+            }
+            return native.myTapback == expected
+        }
+    }
+
+    func checkTapback(_ turn:ConversationTurn, glyph:String, url:URL?) {
+        guard let attempt = TapbackExpectation(turn,glyph:glyph,url:url), let chat = nativeChat else { return }
+        let id = turn.id
+        sendingReaction.insert(id)
+        Task { @MainActor [weak self] in
+            defer { self?.sendingReaction.remove(id) }
+            for tick in 0...20 {
+                if tick > 0 { try? await Task.sleep(for:.milliseconds(100)) }
+                guard let self, !self.hidden, self.nativeChat == chat else { return }
+                let current = self.replies?.items.first(where:{ $0.id == id })
+                    ?? (self.answerID == id ? self.currentExchange : self.transcript.first(where:{ $0.id == id }))
+                guard let current else { return }
+                if attempt.confirmed(current) { return }
+            }
+            self?.attachmentError("Couldn’t confirm the Tapback. Check Messages before trying again.")
+        }
+    }
+
     func syncMessages(_ turn: ConversationTurn, reactingTo outgoing: Bool? = nil, emoji: String? = nil) {
         guard let session, let service = backend as? ReactionBackend,
               !sendingReaction.contains(turn.id) else { return }

@@ -250,10 +250,18 @@ extension Tests {
                 VALUES(0,0,2000,'p:0/original'),(0,0,2000,'p:0/other');
             INSERT INTO chat_message_join VALUES(2,51,501),(1,52,502);
             """)
+        exec("ALTER TABLE message ADD COLUMN is_from_me INTEGER DEFAULT 0; UPDATE message SET is_from_me=1 WHERE rowid=51")
+        func currentReaction(_ revision:Int64) -> Bool {
+            MessagesAccessibility.reactionIsCurrent(in:file,chat:1,row:4,revision:revision)
+        }
+        check(currentReaction(0),"cross-chat reaction does not count as mine")
         let past = HistoryWatch(through:50,rows:[4,900,0,0,1,0,1,0])
         check(past.changed(db,chat:1) == false,"unrelated and cross-chat Tapbacks leave a thread alone")
         exec("UPDATE message SET associated_message_guid='p:0/original' WHERE rowid=52")
         check(past.changed(db,chat:1) == true,"new Tapback on an older message refreshes the thread")
+        check(currentReaction(0),"Finn's reaction is not a change to my selection")
+        exec("UPDATE message SET is_from_me=1 WHERE rowid=52")
+        check(!currentReaction(0) && currentReaction(52),"reject stale picker after reaction from another device")
         exec("UPDATE message SET associated_message_type=3000 WHERE rowid=52")
         check(past.changed(db,chat:1) == true,"Tapback removal refreshes an older page")
         exec("UPDATE message SET associated_message_type=0,associated_message_guid=NULL,thread_originator_guid='original' WHERE rowid=52")
@@ -264,6 +272,7 @@ extension Tests {
         check(past.changed(db,chat:1) == true,"earlier edit without a new row")
         exec("UPDATE message SET date_edited=900,date_retracted=800 WHERE rowid=4")
         check(past.changed(db,chat:1) == true,"unsent text invalidates a visible quote")
+        check(!currentReaction(0),"retracted original can never authorize a reaction")
         exec("DELETE FROM chat_message_join WHERE chat_id=1 AND message_id=4")
         check(past.changed(db,chat:1) == true,"removed row invalidates older page")
         check(Results.messageLinks("Read https://example.org and file:///secret").count == 1, "web-only native links")
@@ -291,6 +300,18 @@ extension Tests {
     static func returnTests() throws {
         try watchLatency()
         messageActions()
+        try MainActor.assumeIsolated {
+            for dark in [false,true] {
+                let view = TapbackPicker(selected:dark ? "👍" : "👋",choose:{ _ in },more:{})
+                    .padding(2).background(Color(white:dark ? 0.17 : 0.96),in:Capsule())
+                    .environment(\.colorScheme,dark ? .dark : .light)
+                let renderer = ImageRenderer(content:view)
+                renderer.scale = 2
+                guard let image = renderer.cgImage else { throw CocoaError(.fileWriteUnknown) }
+                let url = URL(fileURLWithPath:"dist/proof/tapback-" + (dark ? "dark" : "light") + ".png")
+                try NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:])!.write(to:url)
+            }
+        }
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

@@ -83,7 +83,7 @@ def related(db, chat, rows):
     """A page boundary is not a boundary for message relationships."""
     keys = {r[1] for r in rows if not 2000 <= (r[9] or 0) < 4000}
     parents = {r[12] for r in rows if r[12]} - keys
-    quotes, counts, reactions = {}, {}, {}
+    quotes, counts, reactions, revisions = {}, {}, {}, {}
     if parents:
         marks = ",".join("?" for _ in parents)
         for rid,key,text,blob,retracted,edited in db.execute(f"""
@@ -105,24 +105,27 @@ def related(db, chat, rows):
             GROUP BY m.thread_originator_guid""",(chat,*keys)))
         # A Tapback may have been added or removed much later than its target.
         # Use the part identifier as well as sender when applying removals.
-        for target,mine,kind,emoji in db.execute(f"""
-            SELECT m.associated_message_guid,m.is_from_me,m.associated_message_type,m.associated_message_emoji
+        for row_id,target,mine,kind,emoji in db.execute(f"""
+            SELECT m.rowid,m.associated_message_guid,m.is_from_me,m.associated_message_type,m.associated_message_emoji
             FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
             WHERE j.chat_id=? AND m.associated_message_type BETWEEN 2000 AND 3999
               AND substr(m.associated_message_guid,instr(m.associated_message_guid,'/')+1) IN ({marks})
             ORDER BY j.message_date,j.message_id""",(chat,*keys)):
             code = kind % 1000
             glyph = TAPBACKS[code] if code < len(TAPBACKS) else emoji
+            if mine:
+                key = target.split("/")[-1]
+                revisions[key] = max(row_id, revisions.get(key, 0))
             ident = (target,mine)
             if kind < 3000 and glyph:
                 reactions[ident] = glyph
             elif not glyph or reactions.get(ident) == glyph:
                 reactions.pop(ident,None)
     badges = {}
-    for (target,_),glyph in reactions.items():
+    for (target,mine),glyph in reactions.items():
         key = target.split("/")[-1]
-        badges.setdefault(key, []).append((target, glyph))
-    return quotes,counts,badges
+        badges.setdefault(key, []).append((target, glyph, bool(mine)))
+    return quotes,counts,badges,revisions
 
 
 def message_parts(raw, items, reactions):
@@ -134,7 +137,8 @@ def message_parts(raw, items, reactions):
         parts.append({kind: indices[kind], "badges": ""})
         indices[kind] += 1
     if not items:
-        return parts, "".join(glyph for _, glyph in reactions), ""
+        owned = [glyph for _, glyph, mine in reactions if mine]
+        return parts, "".join(glyph for _, glyph, _ in reactions), "", owned[0] if len(owned) == 1 else None
 
     # A text run is one part, each object replacement marker is another.
     # A bare attachment has no text run and sometimes no marker.
@@ -147,18 +151,26 @@ def message_parts(raw, items, reactions):
     if layout.count("media") != len(parts):
         layout = []
     caption = group = ""
-    for target, glyph in reactions:
+    owned = []
+    for target, glyph, mine in reactions:
         part = re.fullmatch(r"p:(\d{1,6})/[^/]+", target)
         index = int(part[1]) if part else -1
         if len(parts) == 1 and not raw.strip() and index in (-1, 0):
-            parts[0]["badges"] += glyph
+            media = parts[0]
         elif not 0 <= index < len(layout):
             group += glyph
+            continue
         elif layout[index] == "text":
             caption += glyph
+            if mine:
+                owned.append(glyph)
+            continue
         else:
-            parts[layout[:index].count("media")]["badges"] += glyph
-    return parts, caption, group
+            media = parts[layout[:index].count("media")]
+        media["badges"] += glyph
+        if mine:
+            media["myTapback"] = glyph if "myTapback" not in media else None
+    return parts, caption, group, owned[0] if len(owned) == 1 else None
 
 
 def verified_chat(db, guid):
@@ -265,7 +277,7 @@ def history(db, guid, limit=120, before=0, thread=0):
         """,(*args,limit+1)).fetchall()
     if thread and len(rows)>limit:
         return None
-    by_id, counts, badges = related(db,chat,rows[:limit])
+    by_id, counts, badges, reaction_revisions = related(db,chat,rows[:limit])
     # Capture the same read transaction as the visible history. Include quoted
     # parents outside this page so an unsent original cannot linger in a quote.
     history_watch = None
@@ -293,7 +305,7 @@ def history(db, guid, limit=120, before=0, thread=0):
             continue
         photos = [f["path"] for f in items if f["mime"].startswith("image/")]
         others = [f for f in items if not f["mime"].startswith("image/")]
-        parts, caption_badges, group_badges = message_parts(
+        parts, caption_badges, group_badges, mine_badge = message_parts(
             (text or plain_body(blob)) if items else "", items, [] if retracted else badges.get(key, ()))
         delivery = None
         if mine and not retracted:
@@ -305,7 +317,8 @@ def history(db, guid, limit=120, before=0, thread=0):
                       delivery=delivery, edited=bool(edited and not retracted), retracted=bool(retracted), files=others,
                       reply=quoted[1] if quoted else ("Original unavailable" if parent and parent!=key else None),
                       replyRow=quoted[0] if quoted else None, badges=caption_badges,parts=parts,
-                      groupBadges=group_badges,replies=counts.get(key,0))
+                      groupBadges=group_badges,replies=counts.get(key,0),myTapback=mine_badge,
+                      reactionRevision=reaction_revisions.get(key,0))
         by_id[key] = (rid, (body or "Attachment")[:120])
         turns.append(dict(question=body if mine else "",answer="" if mine else body,images=photos,
                                native=native,userRow=rid if mine else None))

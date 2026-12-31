@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import SQLite3
 
 struct BubbleIdentity: Equatable {
     let body: String
@@ -87,9 +88,9 @@ struct AttachmentTarget {
 
 enum MessageAction: Equatable {
     var isReaction: Bool {
-        switch self { case .tapback, .emoji: return true; default: return false }
+        switch self { case .tapback, .emoji, .tapbackDetails: return true; default: return false }
     }
-    case tapback(String), reply, edit, undoSend, emoji, sendLater
+    case tapback(String), tapbackDetails, reply, edit, undoSend, emoji, sendLater
     static let native = ["❤️":"Heart","👍":"Thumbs up","👎":"Thumbs down","😂":"Ha ha!","‼️":"Exclamation mark","❓":"Question mark"]
     func resolve(_ offered:[String]) -> String? {
         let names: [String]
@@ -98,6 +99,7 @@ enum MessageAction: Equatable {
             guard let label = Self.native[glyph] else { return nil }
             names = [label]
         case .reply: names = ["Reply…","Reply...","Reply"]
+        case .tapbackDetails: names = ["Tapback Details…","Tapback Details...","Tapback Details"]
         case .emoji: names = ["Add Emoji as Tapback"]
         case .sendLater: names = ["Send Later"]
         case .edit: names = ["Edit"]
@@ -121,7 +123,7 @@ enum MessageAction: Equatable {
 // Act only on the native control itself. No synthesized keys, clicks by
 // coordinate, clipboard writes or fallback actions on the newest message.
 enum MessagesAccessibility {
-    enum Outcome: Equatable { case invoked, replyPressed, permission, noTarget, unavailable, unknown, readOnly, occupied }
+    enum Outcome: Equatable { case invoked, replyPressed, staleReaction, permission, noTarget, unavailable, unknown, readOnly, occupied }
     struct Target {
         let app: NSRunningApplication
         let target: Int
@@ -132,6 +134,7 @@ enum MessagesAccessibility {
         var draft: String? = nil
         var submitReply = false
         var attachment: AttachmentTarget? = nil
+        var chat: Int? = nil
     }
     private static func string(_ element:AXUIElement,_ key:String) -> String? {
         Accessibility.value(element,key) as? String
@@ -465,6 +468,30 @@ enum MessagesAccessibility {
         return .noTarget
     }
 
+    // Selecting an already active Tapback removes it. Refuse an old picker
+    // if a change from another device could reverse the intended operation.
+    static func reactionIsCurrent(in file: URL, chat:Int, row:Int, revision:Int64) -> Bool {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(file.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return false }
+        var query: OpaquePointer?
+        defer { sqlite3_finalize(query) }
+        let sql = """
+            SELECT (
+                SELECT coalesce(max(r.rowid),0) FROM message r
+                JOIN chat_message_join j ON j.message_id=r.rowid
+                WHERE j.chat_id=?1 AND r.is_from_me=1 AND r.associated_message_type BETWEEN 2000 AND 3999
+                AND substr(r.associated_message_guid,instr(r.associated_message_guid,'/')+1)=m.guid
+            ) FROM message m JOIN chat_message_join c ON c.message_id=m.rowid
+            WHERE c.chat_id=?1 AND m.rowid=?2 AND coalesce(m.date_retracted,0)=0
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&query,nil) == SQLITE_OK,
+              sqlite3_bind_int64(query,1,Int64(chat)) == SQLITE_OK,
+              sqlite3_bind_int64(query,2,Int64(row)) == SQLITE_OK,
+              sqlite3_step(query) == SQLITE_ROW else { return false }
+        return sqlite3_column_int64(query,0) == revision
+    }
+
     static func perform(_ request:Target) -> Outcome {
         guard AXIsProcessTrusted() else { return .permission }
         guard request.app.bundleIdentifier == "com.apple.MobileSMS", !request.app.isTerminated else { return .noTarget }
@@ -481,8 +508,13 @@ enum MessagesAccessibility {
         let verified = commands(current)
         guard request.action.resolve(verified.offered) == choice,
               let j = verified.offered.firstIndex(of:choice), verified.names[j] == names[i] else { return .unavailable }
+        if case .tapback = request.action {
+            let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
+            guard let chat = request.chat, let revision = request.item.reactionRevision,
+                  reactionIsCurrent(in:file,chat:chat,row:request.item.id,revision:revision) else { return .staleReaction }
+        }
         guard AXUIElementPerformAction(current,names[i] as CFString) == .success else { return .unknown }
-        if request.action == .edit || request.action == .emoji,
+        if request.action == .edit || request.action == .emoji || request.action == .tapbackDetails,
            let window = linkedWindow(request) {
             _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         }
@@ -510,6 +542,7 @@ extension Model {
                       attachmentURL:URL? = nil) {
         guard viaMessages, nativeChat != nil, let item = turn.native, let address = linkedAddress,
               !performingNativeAction else { return }
+        if action.isReaction && sendingReaction.contains(turn.id) { return }
         guard action.allowed(on:item,now:Date()) else {
             attachmentError("This message is no longer eligible for that action.")
             return
@@ -550,7 +583,7 @@ extension Model {
         }
         let target = MessagesAccessibility.Target(app:app,target:index,history:identities.map { $0.2 },
             action:action,item:item,recipient:address,draft:draft,submitReply:submitReply && receipt != nil,
-            attachment:attachment)
+            attachment:attachment,chat:nativeChat)
         transferringSchedule = action == .sendLater
         performingNativeAction = true
         let nativeChatID = nativeChat
@@ -584,9 +617,13 @@ extension Model {
                         return
                     }
                     self.warning = self.settingsWarning
-                    if action == .reply || action == .edit || action == .emoji || action == .sendLater {
+                    if case .tapback(let glyph) = action, self.nativeChat == nativeChatID {
+                        self.checkTapback(turn,glyph:glyph,url:selected)
+                    }
+                    if action == .reply || action == .edit || action == .emoji || action == .tapbackDetails || action == .sendLater {
                         self.finishNativeAction(app)
                     }
+                case .staleReaction: self.attachmentError("Couldn’t verify your current Tapback. Check Messages before trying again.")
                 case .readOnly: self.attachmentError("Messages won’t accept the draft. Finish in Messages.")
                 case .occupied: self.attachmentError("Finish the existing draft in Messages first.")
                 case .permission: self.attachmentError("Allow Accessibility for Flightdeck in System Settings.")

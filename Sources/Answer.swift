@@ -279,6 +279,44 @@ private struct Bubble: Shape {
     }
 }
 
+struct TapbackPicker: View {
+    let selected: String?
+    let choose: (String) -> Void
+    let more: (() -> Void)?
+
+    static func title(_ glyph:String, selected:String?) -> String {
+        let label = MessageAction.native[glyph] ?? glyph
+        return selected == glyph ? "Remove " + label : label
+    }
+
+    var body: some View {
+        HStack(spacing:3) {
+            ForEach(Model.tapbacks,id:\.self) { glyph in
+                Button { choose(glyph) } label: {
+                    Text(glyph).font(.system(size:20)).frame(width:36,height:36)
+                        .background(selected == glyph ? Color.blue.opacity(0.24) : .clear,in:Circle())
+                        .overlay { if selected == glyph { Circle().stroke(.blue,lineWidth:1.5) } }
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(Self.title(glyph,selected:selected))
+                    .accessibilityAddTraits(selected == glyph ? .isSelected : [])
+                    .help(Self.title(glyph,selected:selected))
+            }
+            if let more {
+                let custom = selected.flatMap { Model.tapbacks.contains($0) ? nil : $0 }
+                Button(action:more) {
+                    Group {
+                        if let custom { Text(verbatim:custom).font(.system(size:20)) }
+                        else { Image(systemName:"face.smiling") }
+                    }.frame(width:36,height:36)
+                        .background(custom == nil ? .clear : Color.blue.opacity(0.24),in:Circle())
+                        .overlay { if custom != nil { Circle().stroke(.blue,lineWidth:1.5) } }
+                }.buttonStyle(.plain).help("More Emoji in Messages")
+                    .accessibilityLabel(custom.map { "Your reaction " + $0 + ". More Emoji in Messages" } ?? "More Emoji in Messages")
+            }
+        }.padding(6)
+    }
+}
+
 private struct TapbackBadge: View {
     let glyphs: String
     var body: some View {
@@ -298,7 +336,7 @@ private struct MessageAttachment: View {
 
     private var url: URL? { turn.attachmentURL(part) }
     private var canReact: Bool {
-        guard let url, model.canOpenMessages, !model.performingNativeAction else { return false }
+        guard let url, model.canOpenMessages, !model.sendingReaction.contains(turn.id), !model.performingNativeAction else { return false }
         return BubbleIdentity(attachment:url,turn:turn) != nil
     }
     private func preview() {
@@ -357,24 +395,16 @@ private struct MessageAttachment: View {
             if canReact {
                 Menu("Tapback") {
                     ForEach(Model.tapbacks,id:\.self) { glyph in
-                        Button(glyph) { react(.tapback(glyph)) }
+                        Button(part.myTapback == glyph ? "Remove " + glyph : glyph) { react(.tapback(glyph)) }
                     }
                     Button("More Emoji in Messages…") { react(.emoji) }
                 }
+                if !part.badges.isEmpty { Button("Tapback Details…") { react(.tapbackDetails) } }
             }
             if model.canOpenMessages { Button("Open Conversation in Messages") { model.openMessages() } }
         }
         .popover(isPresented:$choosing,arrowEdge:.top) {
-            HStack(spacing:3) {
-                ForEach(Model.tapbacks,id:\.self) { glyph in
-                    Button { react(.tapback(glyph)) } label: {
-                        Text(glyph).font(.system(size:20)).frame(width:36,height:36)
-                    }.buttonStyle(.plain).help("React")
-                }
-                Button { react(.emoji) } label: {
-                    Image(systemName:"face.smiling").frame(width:32,height:36)
-                }.buttonStyle(.plain).help("More Emoji in Messages")
-            }.padding(6)
+            TapbackPicker(selected:part.myTapback,choose:{ react(.tapback($0)) },more:{ react(.emoji) })
         }
     }
 }
@@ -423,6 +453,7 @@ private struct BubbleText: View {
     private var original: String {
         outgoing ? turn.question : turn.answer + (turn.card.map { "\n" + $0.plain } ?? "")
     }
+    private var myTapback: String? { turn.native == nil ? receipt?.user : turn.native?.myTapback }
     private var badges: String { turn.native?.badges ?? [receipt?.agent, receipt?.user].compactMap { $0 }.joined() }
 
     private func copy() {
@@ -497,6 +528,9 @@ private struct BubbleText: View {
                     Button("Copy link") { model.copy(url.absoluteString) }
                 }
                 if canReact, let native = turn.native {
+                    if !badges.isEmpty {
+                        Button("Tapback Details…") { model.nativeAction(.tapbackDetails,turn:turn) }
+                    }
                     if model.replies == nil {
                         Button("Reply…") { model.showReplies(turn) }
                     }
@@ -514,7 +548,7 @@ private struct BubbleText: View {
                 if canReact {
                     Menu("Tapback") {
                         ForEach(Model.tapbacks, id: \.self) { glyph in
-                            Button(receipt?.user == glyph ? "Remove " + glyph : glyph) { react(glyph) }
+                            Button(myTapback == glyph ? "Remove " + glyph : glyph) { react(glyph) }
                         }
                         if turn.native != nil {
                             Button("More Emoji in Messages…") { model.nativeAction(.emoji,turn:turn) }
@@ -548,26 +582,10 @@ private struct BubbleText: View {
                 if let url = previewLink { MessageLinkPreview(url:url).frame(width:310,height:180).padding(8) }
             }
             .popover(isPresented: $choosing, arrowEdge: .top) {
-                HStack(spacing: 3) {
-                    ForEach(Model.tapbacks, id: \.self) { glyph in
-                        Button {
-                            react(glyph)
-                        } label: {
-                            Text(glyph).font(.system(size: 20)).frame(width: 36, height: 36)
-                                .background(
-                                    receipt?.user == glyph ? Color.primary.opacity(0.12) : .clear,
-                                    in: Circle())
-                        }.buttonStyle(.plain).help(receipt?.user == glyph ? "Remove Tapback" : "React")
-                    }
-                    if turn.native != nil {
-                        Button {
-                            choosing = false
-                            model.nativeAction(.emoji,turn:turn)
-                        } label: {
-                            Image(systemName:"face.smiling").frame(width:32,height:36)
-                        }.buttonStyle(.plain).help("More Emoji in Messages")
-                    }
-                }.padding(6)
+                TapbackPicker(selected:myTapback,choose:react,more:turn.native == nil ? nil : {
+                    choosing = false
+                    model.nativeAction(.emoji,turn:turn)
+                })
             }
     }
     var body: some View {

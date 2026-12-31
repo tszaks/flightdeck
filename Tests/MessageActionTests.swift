@@ -20,6 +20,12 @@ extension Tests {
         check(MessageAction.reply.resolve(["Reply…","Copy"]) == "Reply…", "native reply action")
         check(MessageAction.edit.resolve(["Edit","Delete…"]) == "Edit", "edit uses the named action")
         check(MessageAction.undoSend.resolve(["Delete…","Remove","Undo"]) == nil,"delete never substitutes for undo send")
+        check(TapbackPicker.title("👍",selected:"👍") == "Remove Thumbs up","mark my selected reaction")
+        check(TapbackPicker.title("👍",selected:nil) == "Thumbs up","Finn's reaction is not removable by me")
+        check(MessageAction.tapbackDetails.resolve(["Tapback Details…","Heart"]) == "Tapback Details…",
+              "details opens its own native action")
+        check(MessageAction.tapbackDetails.resolve(["Heart","Add Emoji as Tapback"]) == nil,
+              "never react when inspecting Tapbacks")
         check(MessageAction.tapback("❤️").resolve(["Heart","Ha ha!"]) == "Heart", "native heart")
         check(MessageAction.tapback("x").resolve(["Delete…"]) == nil, "ignore unrecognized actions")
         check(MessageAction.tapback("❤️").resolve(["Heart","Heart"]) == nil, "ambiguous actions refused")
@@ -129,6 +135,19 @@ extension Tests {
               "repeated photo refused")
         check(BubbleIdentity.match(1,history:anchorPhoto,visible:[anchor,.init("Example.jpg",true,photoIdentity.minute)]) == nil,
               "a text filename cannot receive a photo reaction")
+        var reacted = thread.currentExchange
+        reacted.native?.reactionRevision = 30
+        reacted.native?.parts = [.init(photo:0,badges:"👍",myTapback:"👍")]
+        let removal = Model.TapbackExpectation(reacted,glyph:"👍",url:fileURL)!
+        let change = Model.TapbackExpectation(reacted,glyph:"❤️",url:fileURL)!
+        check(!removal.confirmed(reacted) && !change.confirmed(reacted),"a tap alone cannot confirm its own result")
+        reacted.native?.reactionRevision = 31
+        reacted.native?.parts = [.init(photo:0,badges:"❤️")]
+        check(removal.confirmed(reacted) && !change.confirmed(reacted),"Finn's heart cannot confirm my heart")
+        reacted.native?.parts = [.init(photo:0,badges:"❤️❤️",myTapback:"❤️")]
+        check(change.confirmed(reacted) && !removal.confirmed(reacted),"matching owned attachment Tapback confirms replacement")
+        reacted.images = []
+        check(!removal.confirmed(reacted),"a vanished attachment cannot confirm removal")
         let oldPhoto = thread.currentExchange
         fake.readHistory = { _,done in
             done(ThreadHistory(session:"dm",source:"photon",turns:[

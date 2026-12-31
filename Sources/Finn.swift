@@ -253,7 +253,10 @@ struct NativeMessage: Decodable, Equatable {
         var photo: Int? = nil
         var file: Int? = nil
         var badges: String = ""
+        var myTapback: String? = nil
     }
+    var myTapback: String? = nil
+    var reactionRevision: Int64? = nil
     var parts: [Part]? = nil
     var groupBadges: String? = nil
     var badgeRows: Int {
