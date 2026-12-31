@@ -255,6 +255,19 @@ struct NativeMessage: Decodable, Equatable {
         var badges: String = ""
         var myTapback: String? = nil
     }
+    struct StagedFile: Decodable, Equatable {
+        let number: Int
+        let kind: String
+        let size: Int64?
+
+        func matches(_ asset:TrayAsset) -> Bool {
+            let ext = asset.url.pathExtension.lowercased()
+            let normalized = ["jpeg":"jpg","heif":"heic"][ext] ?? ext
+            return kind == normalized && (size == nil || size == 0 || size == asset.size)
+        }
+    }
+    var staged: [StagedFile]? = nil
+    var stagedFiles: [StagedFile] { staged ?? [] }
     var myTapback: String? = nil
     var reactionRevision: Int64? = nil
     var parts: [Part]? = nil

@@ -30,17 +30,23 @@ def plain_body(blob):
         return ""
 
 
-def media(db, row_id, watches):
+def media(db, row_id, watches, staged, has_transfer_name):
     root = (Path.home()/"Library/Messages/Attachments").resolve()
     # Record even an empty join. Messages can commit the attachment after its bubble.
     watch = dict(message=row_id, records=[], pending={})
     watches.append(watch)
-    for aid, filename, kind, state, size in db.execute("""
-        SELECT a.rowid,a.filename,a.mime_type,a.transfer_state,a.total_bytes FROM message_attachment_join j
+    transfer = "a.transfer_name" if has_transfer_name else "NULL"
+    for aid, filename, kind, state, size, name in db.execute(f"""
+        SELECT a.rowid,a.filename,a.mime_type,a.transfer_state,a.total_bytes,{transfer} FROM message_attachment_join j
         JOIN attachment a ON a.rowid=j.attachment_id WHERE j.message_id=? AND a.hide_attachment=0
         ORDER BY a.rowid
     """, (row_id,)):
         watch["records"].extend([aid, state or 0, size or 0, len(filename or ""), len(kind or "")])
+        # Only expose the ordinal and type used by prepare_photos, never a source path.
+        if staged is not None:
+            match = re.fullmatch(r"Attachment-([1-9]|1[0-2])\.([a-z0-9]+)", name or Path(filename or "").name)
+            if match:
+                staged.append(dict(number=int(match[1]),kind=match[2],size=size))
         path = None
         available = False
         try:
@@ -294,13 +300,15 @@ def history(db, guid, limit=120, before=0, thread=0):
             """, tuple(ids))
         history_watch = dict(through=through,rows=[int(v or 0) for row in metadata for v in row])
     turns, watches = [], []
+    has_transfer_name = any(col[1] == "transfer_name" for col in db.execute("PRAGMA table_info(attachment)"))
     for row in reversed(rows[:limit]):
         rid,key,text,blob,mine,date,read,delivered,error,kind,target,emoji,parent,edited,retracted,files,sent,scheduled = row
         if kind and 2000 <= kind < 4000:
             continue
         retracted = retracted or (edited and summary(db,chat,rid).get("rp"))
         body = message_text(text,blob,retracted)
-        items = list(media(db,rid,watches)) if files and not retracted else []
+        staged = [] if mine and files and not retracted else None
+        items = list(media(db,rid,watches,staged,has_transfer_name)) if files and not retracted else []
         if not body and not items:
             continue
         photos = [f["path"] for f in items if f["mime"].startswith("image/")]
@@ -319,6 +327,8 @@ def history(db, guid, limit=120, before=0, thread=0):
                       replyRow=quoted[0] if quoted else None, badges=caption_badges,parts=parts,
                       groupBadges=group_badges,replies=counts.get(key,0),myTapback=mine_badge,
                       reactionRevision=reaction_revisions.get(key,0))
+        if staged:
+            native["staged"] = staged
         by_id[key] = (rid, (body or "Attachment")[:120])
         turns.append(dict(question=body if mine else "",answer="" if mine else body,images=photos,
                                native=native,userRow=rid if mine else None))

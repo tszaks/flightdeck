@@ -233,7 +233,11 @@ final class Model: ObservableObject {
         let text: String
         let photos: [TrayAsset]
         let context: Attachment?
-        let bubble: ConversationTurn
+        var bubble: ConversationTurn
+        var remaining: IndexSet
+        var captionPending: Bool
+        var after: Int?
+        var hasNativePart: Bool { remaining.count < photos.count || (!captionPending && !text.isEmpty) }
         var submitted = false
         var issue: String?
     }
@@ -255,22 +259,37 @@ final class Model: ObservableObject {
             return
         }
         let id = UUID()
-        let images = photos.filter { Self.photoExtensions.contains($0.url.pathExtension.lowercased()) }
-        let files = photos.filter { !Self.photoExtensions.contains($0.url.pathExtension.lowercased()) }
-        let bubble = ConversationTurn(id:id, question:query, answer:"", displayText:"", card:nil,
-            checked:[], links:[], height:bubbleHeight(query) + CGFloat(images.count)*190 + CGFloat(files.count)*48,
-            images:images.map { $0.url },native:files.isEmpty ? nil :
-                NativeMessage(id:0,outgoing:true,date:nil,read:nil,delivery:nil,edited:false,reply:nil,badges:"",
-                    files:files.map { .init(name:$0.url.lastPathComponent,mime:"",path:$0.url.path) }))
-        outbox.append(Outgoing(id:id, session:session, text:query, photos:photos, context:attachment, bubble:bubble))
+        let bubble = outgoingBubble(id:id,text:query,assets:photos)
+        outbox.append(Outgoing(id:id,session:session,text:query,photos:photos,context:attachment,bubble:bubble,
+                               remaining:IndexSet(integersIn:photos.indices),captionPending:!query.isEmpty))
         attachment = nil
         replying = true
         search("")
         handOffNext()
     }
 
+    private func outgoingBubble(id:UUID,text:String,assets:[TrayAsset]) -> ConversationTurn {
+        var images = [URL?](), files = [NativeMessage.File](), parts = [NativeMessage.Part]()
+        for asset in assets {
+            if Self.photoExtensions.contains(asset.url.pathExtension.lowercased()) {
+                parts.append(.init(photo:images.count))
+                images.append(asset.url)
+            } else {
+                parts.append(.init(file:files.count))
+                files.append(.init(name:asset.url.lastPathComponent,mime:"",path:asset.url.path))
+            }
+        }
+        return ConversationTurn(id:id,question:text,answer:"",displayText:"",card:nil,
+            checked:[],links:[],height:bubbleHeight(text) + CGFloat(images.count)*190 + CGFloat(files.count)*52,
+            images:images,native:files.isEmpty ? nil :
+                NativeMessage(parts:parts,id:0,outgoing:true,date:nil,read:nil,delivery:nil,edited:false,
+                              reply:nil,badges:"",files:files))
+    }
+
     private func handOffNext() {
-        guard handingOff == nil, let next = outbox.first(where: { !$0.submitted && $0.issue == nil }) else { return }
+        guard handingOff == nil, let index = outbox.firstIndex(where: { !$0.submitted && $0.issue == nil }) else { return }
+        outbox[index].after = lastObservedRow
+        let next = outbox[index]
         let id = next.id
         handingOff = id
         let tray = next.context?.trayReferences ?? []
@@ -303,13 +322,18 @@ final class Model: ObservableObject {
         guard let i = outbox.firstIndex(where: { $0.id == id }) else { return }
         if let failure {
             guard outbox[i].issue == nil else { return }
-            if !uncertain && !outbox[i].submitted && query.isEmpty && !hasAttachment && tool == nil && !hidden {
+            // A previous accepted callback or an observed part takes precedence
+            // over a late failure. Restoring the batch could resend those files.
+            let partial = outbox[i].hasNativePart
+            let ambiguous = uncertain || outbox[i].submitted || partial
+            if !ambiguous && query.isEmpty && !hasAttachment && tool == nil && !hidden {
+                outbox[i].issue = "Not sent"
                 editUnsentMessage(id)
             } else {
-                outbox[i].issue = uncertain ? "Check Messages" : "Not sent"
-                outbox[i].submitted = uncertain
+                outbox[i].issue = ambiguous ? "Check Messages" : "Not sent"
+                outbox[i].submitted = ambiguous
             }
-            warning = failure
+            warning = partial ? "Some items reached Messages. Check the conversation before resending." : failure
             resize()
         } else if !outbox[i].submitted && outbox[i].issue == nil {
             outbox[i].submitted = true
@@ -322,7 +346,7 @@ final class Model: ObservableObject {
     }
 
     func editUnsentMessage(_ id: UUID) {
-        guard let index = outbox.firstIndex(where: { $0.id == id && !$0.submitted }),
+        guard let index = outbox.firstIndex(where: { $0.id == id && !$0.submitted && !$0.hasNativePart && $0.issue != nil }),
               query.isEmpty, !hasAttachment, control == nil, tool == nil else { return }
         let failed = outbox.remove(at:index)
         attachment = failed.context
@@ -331,8 +355,64 @@ final class Model: ObservableObject {
         NotificationCenter.default.post(name:.focusSearch,object:nil)
     }
 
+    // AppleScript hands off each file and then the caption. A history read
+    // can land between those writes or before a file is linked to its row.
+    private struct Echo: Hashable {
+        let row: Int
+        let part: Int // zero is the caption, files are numbered from one
+    }
+    private var claimedEchoes = Set<Echo>()
+
+    private func reconcileNative(_ result:ThreadHistory) {
+        var queue = outbox
+        func claim(_ key:Echo, matches:(Outgoing)->Bool) {
+            guard !claimedEchoes.contains(key),
+                  let i = queue.firstIndex(where:{ entry in
+                      guard let after = entry.after, key.row > after, entry.session == result.session,
+                            entry.submitted || entry.id == handingOff else { return false }
+                      return matches(entry)
+                  }) else { return }
+            claimedEchoes.insert(key)
+            if key.part == 0 { queue[i].captionPending = false }
+            else { queue[i].remaining.remove(key.part-1) }
+            let entry = queue[i]
+            if entry.remaining.isEmpty && !entry.captionPending {
+                if nativeIDs[key.row] == nil { nativeIDs[key.row] = entry.id }
+                queue.remove(at:i).context?.remove()
+            } else {
+                queue[i].bubble = outgoingBubble(id:entry.id,text:entry.captionPending ? entry.text : "",
+                    assets:entry.remaining.map { entry.photos[$0] })
+            }
+        }
+        for turn in result.turns {
+            guard let item = turn.native, item.outgoing, item.id > 0,
+                  item.delivery != "Scheduled", item.retracted != true,
+                  item.reply == nil, item.replyRow == nil else { continue }
+            let text = turn.question.trimmingCharacters(in:.whitespacesAndNewlines)
+            if !text.isEmpty {
+                claim(Echo(row:item.id,part:0)) {
+                    $0.captionPending && $0.text.trimmingCharacters(in:.whitespacesAndNewlines).utf8.elementsEqual(text.utf8)
+                }
+            }
+            for file in item.stagedFiles where (1...12).contains(file.number) {
+                claim(Echo(row:item.id,part:file.number)) { entry in
+                    guard entry.remaining.contains(file.number-1) else { return false }
+                    let asset = entry.photos[file.number-1]
+                    return file.matches(asset)
+                }
+            }
+        }
+        outbox = queue
+        if let oldest = queue.compactMap(\.after).min() {
+            claimedEchoes = claimedEchoes.filter { $0.row > oldest }
+        } else {
+            claimedEchoes.removeAll()
+        }
+    }
+
     private func reconcile(_ result: ThreadHistory) {
         guard !outbox.isEmpty else { return }
+        if result.nativeChat != nil { reconcileNative(result); return }
         func echo(_ row: Int?, _ text: String, _ count: Int) {
             guard let row, row > lastObservedRow,
                   let i = outbox.firstIndex(where: { entry in
@@ -1899,6 +1979,7 @@ final class Model: ObservableObject {
         voice?.cancel()
         for item in outbox { item.context?.remove() }
         outbox.removeAll()
+        claimedEchoes.removeAll()
         releaseSubmission()
         attachment?.remove()
         attachment = nil

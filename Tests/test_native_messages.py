@@ -69,6 +69,23 @@ class NativeHistory(unittest.TestCase):
             self.db.execute("UPDATE message SET date_retracted=1 WHERE rowid=2")
             self.assertEqual(self.history()["mediaWatch"],[])
 
+    def test_staged_files_match_outgoing_transport_only(self):
+        self.db.executescript("""
+            CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes,transfer_name);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            UPDATE message SET cache_has_attachments=1 WHERE rowid IN (1,2);
+            INSERT INTO attachment VALUES(NULL,'image/jpeg',0,1,11,'Attachment-2.jpg'),
+              ('/fixture/Attachment-1.pdf','application/pdf',0,1,19,NULL),
+              (NULL,'image/jpeg',0,1,11,'personal.jpg');
+            INSERT INTO message_attachment_join VALUES(1,1),(1,2),(1,3),(2,1);
+        """)
+        outgoing,incoming = self.history()["turns"]
+        self.assertEqual(outgoing["native"]["staged"],[
+            dict(number=2,kind="jpg",size=11),dict(number=1,kind="pdf",size=19)])
+        self.assertNotIn("staged", incoming["native"])
+        self.db.execute("UPDATE message SET date_retracted=101 WHERE rowid=1")
+        self.assertNotIn("staged",self.history()["turns"][0]["native"])
+
     def test_media_tapbacks_follow_parts_and_removals(self):
         self.db.executescript("""
             CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes);

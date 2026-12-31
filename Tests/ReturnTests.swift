@@ -334,6 +334,7 @@ extension Tests {
         try nativeConversation()
         messageEditor()
         try rapidMessages()
+        try partialEchoes(root)
         sharedMessages()
         relaunchChat()
         try continuousChat()
@@ -1043,6 +1044,103 @@ extension Tests {
         m.editField("42")
         m.enter()
         check(k.finn.homeSends.last == "42","linked Return sends a numeric answer")
+    }
+
+    private static func partialEchoes(_ root:URL) throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        var rows = [ThreadHistory.Turn]()
+        func row(_ id:Int, _ text:String = "", image:String? = nil, file:String? = nil,
+                 delivery:String = "Sent", reply:Int? = nil) -> ThreadHistory.Turn {
+            let files = file.map { [NativeMessage.File(name:$0,mime:"application/pdf",path:nil)] } ?? []
+            var native = NativeMessage(id:id,outgoing:true,date:Double(id),read:nil,delivery:delivery,
+                edited:false,reply:nil,badges:"",files:files,replyRow:reply)
+            if let path = image ?? file {
+                let url = URL(fileURLWithPath:path)
+                if let n = Int(url.deletingPathExtension().lastPathComponent.dropFirst("Attachment-".count)) {
+                    native.staged = [.init(number:n,kind:url.pathExtension,size:file == nil ? 3 : 9)]
+                }
+            }
+            return .init(question:text,answer:"",pair:nil,images:image.map { [$0] },userRow:id,native:native)
+        }
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:rows,imessage:true,
+                lastRow:rows.compactMap(\.userRow).max() ?? 0,nativeChat:1,recipient:"+10000000001"))
+        }
+        desk.messageFinn()
+        let model = desk.active
+        let file = root.appendingPathComponent("first.pdf")
+        let photo = root.appendingPathComponent("second.png")
+        try Data("%PDF-test".utf8).write(to:file)
+        try Data([1,2,3]).write(to:photo)
+        model.attachFiles([file,photo])
+        model.editField("caption")
+        model.enter()
+        k.finn.events.last?(.delivered)
+        check(model.outbox.first?.bubble.mediaParts.first?.file == 0,"queued attachments retain selection order")
+        model.editField("caption")
+        model.enter()
+        k.finn.events.last?(.delivered)
+        let finalID = model.outbox.last?.id
+        rows = [row(1,"caption",delivery:"Scheduled"),row(2,"caption",reply:1)]
+        model.restoreThread("dm")
+        check(model.outbox.count == 2,"scheduled and threaded texts cannot consume plain sends")
+        rows.append(row(3,file:"Attachment-1.pdf"))
+        model.restoreThread("dm")
+        check(model.outbox.first?.bubble.native?.files.isEmpty != false &&
+              model.outbox.first?.bubble.images.count == 1,"only the confirmed document leaves a mixed send")
+        rows.append(row(4,"caption"))
+        model.restoreThread("dm")
+        check(model.outbox.count == 2 && model.outbox.first?.bubble.question == "",
+              "early caption clears only itself while a photo is pending")
+        rows.append(row(5,"caption"))
+        model.restoreThread("dm")
+        check(model.answerID == finalID,"matching text retains its optimistic bubble identity")
+        rows.append(row(6,image:"/fixture/Attachment-2.png"))
+        model.restoreThread("dm")
+        check(model.outbox.isEmpty && k.finn.homeSends.count == 2,"all parts confirmed exactly once")
+        model.attachFiles([photo,file])
+        model.enter()
+        k.finn.events.last?(.delivered)
+        rows.append(row(7,image:"/fixture/another-device.png"))
+        model.restoreThread("dm")
+        check(model.outbox.count == 1,"unrelated image cannot confirm a file batch")
+        rows.append(row(8,image:"/fixture/Attachment-1.png"))
+        model.restoreThread("dm")
+        check(model.outbox.first?.bubble.images.isEmpty == true && model.outbox.first?.bubble.native?.files.count == 1,
+              "photo-only echo keeps remaining document on screen")
+        rows.append(row(9,file:"Attachment-2.pdf"))
+        model.restoreThread("dm")
+        check(model.outbox.isEmpty,"uncaptioned batch completes after final file")
+        model.attachFiles([photo,file])
+        model.enter()
+        let late = k.finn.events.last
+        rows.append(row(10,image:"/fixture/Attachment-1.png"))
+        model.restoreThread("dm")
+        late?(.result("Refused",nil,1))
+        check(model.outbox.last?.submitted == true && model.outbox.last?.issue == "Check Messages"
+              && !model.hasAttachment && model.query.isEmpty, "partial delivery cannot restore an entire batch")
+        model.editField("next")
+        model.enter()
+        check(k.finn.homeSends.last == "next" && k.finn.homeSends.count == 5,
+              "uncertain batch never blocks or duplicates the next text")
+        k.finn.events.last?(.delivered)
+        rows.append(row(11,"next"))
+        rows.append(row(12,file:"Attachment-2.pdf"))
+        model.restoreThread("dm")
+        check(model.outbox.isEmpty,"late file reconciles after a newer text")
+        model.attachFiles([photo])
+        model.enter()
+        k.finn.events.last?(.delivered)
+        var delayed = row(13,image:"/fixture/Attachment-1.png")
+        delayed.native?.staged = [.init(number:1,kind:"png",size:99)]
+        rows.append(delayed)
+        model.restoreThread("dm")
+        check(model.outbox.count == 1,"mismatched byte count cannot confirm an attachment")
+        rows[rows.count-1] = row(13,image:"/fixture/Attachment-1.png")
+        model.restoreThread("dm")
+        check(model.outbox.isEmpty,"late metadata resolves an existing attachment row")
     }
 
     private static func rapidMessages() throws {
