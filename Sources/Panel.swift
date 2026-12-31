@@ -272,7 +272,7 @@ struct LauncherView: View {
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .task(id: model.mediaPage) { await model.watchMedia() }
+            .task(id: model.observedPage) { await model.watchPage() }
             .task(id: model.watchingPast) { await model.watchPast() }
             .task(id: model.watchedSession) { await model.watchReplies() }
             .task(id: model.activitySession) { await model.watchActivity() }

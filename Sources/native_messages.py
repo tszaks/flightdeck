@@ -230,6 +230,21 @@ def history(db, guid, limit=120, before=0, thread=0):
     if thread and len(rows)>limit:
         return None
     by_id, counts, badges = related(db,chat,rows[:limit])
+    # Capture the same read transaction as the visible history. Include quoted
+    # parents outside this page so an unsent original cannot linger in a quote.
+    history_watch = None
+    ids = {value[0] for value in by_id.values()}
+    if before or thread:
+        ids.update(row[0] for row in rows[:limit])
+    if ids:
+        through = db.execute("SELECT max(message_id) FROM chat_message_join WHERE chat_id=?",
+                             (chat,)).fetchone()[0]
+        marks = ",".join("?" for _ in ids)
+        metadata = db.execute(f"""
+            SELECT rowid,date_edited,date_retracted,date_read,is_delivered,error,is_sent,cache_has_attachments
+            FROM message WHERE rowid IN ({marks}) ORDER BY rowid
+            """, tuple(ids))
+        history_watch = dict(through=through,rows=[int(v or 0) for row in metadata for v in row])
     turns, watches = [], []
     for row in reversed(rows[:limit]):
         rid,key,text,blob,mine,date,read,delivered,error,kind,target,emoji,parent,edited,retracted,files,sent,scheduled = row
@@ -261,7 +276,7 @@ def history(db, guid, limit=120, before=0, thread=0):
     if not before and not thread:
         snapshot = [int(row[i] or 0) for row in rows[:limit]
                     for i in (0,6,7,8,13,14,16,5,17,15,9)]
-    return dict(turns=turns,thread=thread,mediaWatch=watches,nativeSnapshot=snapshot,lastRow=max((row[0] for row in rows),default=0),
+    return dict(turns=turns,thread=thread,historyWatch=history_watch,mediaWatch=watches,nativeSnapshot=snapshot,lastRow=max((row[0] for row in rows),default=0),
                 nativeChat=chat,recipient=guid.split(";")[-1],more=len(rows)>limit,
                 cursor=rows[limit-1][0] if len(rows)>limit else None)
 

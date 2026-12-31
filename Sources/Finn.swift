@@ -287,6 +287,7 @@ struct ThreadHistory: Decodable {
     var lastRow: Int? = nil
     var nativeSnapshot: [Int64]? = nil
     var mediaWatch: [MediaWatch]? = nil
+    var historyWatch: HistoryWatch? = nil
     var nativeChat: Int? = nil
     var recipient: String? = nil
     var more: Bool? = nil
@@ -547,14 +548,63 @@ extension Hermes: VersionReader {
     }
 }
 
+// Historical pages and inline replies have a fixed set of rows. Check edits
+// in place, plus newer replies and reactions addressed to that set only.
+struct HistoryWatch: Decodable, Equatable {
+    let through: Int64
+    let rows: [Int64]
+
+    func changed(_ db: OpaquePointer?, chat: Int) -> Bool? {
+        guard !rows.isEmpty, rows.count % 8 == 0 else { return nil }
+        let ids = stride(from:0,to:rows.count,by:8).map { String(rows[$0]) }.joined(separator:",")
+        // All interpolated IDs are Int64. No message text crosses this boundary.
+        let sql = """
+            WITH visible AS (
+                SELECT m.rowid AS mid,m.guid,m.date_edited,m.date_retracted,m.date_read,
+                       m.is_delivered,m.error,m.is_sent,m.cache_has_attachments
+                FROM message m WHERE m.rowid IN (\(ids))
+                AND EXISTS (SELECT 1 FROM chat_message_join WHERE chat_id=?1 AND message_id=m.rowid)
+            )
+            SELECT mid,date_edited,date_retracted,date_read,is_delivered,error,is_sent,cache_has_attachments
+            FROM visible
+            UNION ALL
+            SELECT m.rowid,0,0,0,0,0,0,0 FROM chat_message_join j JOIN message m ON j.message_id=m.rowid
+            WHERE j.chat_id=?1 AND j.message_id>?2 AND m.is_system_message=0 AND m.item_type=0
+              AND (m.thread_originator_guid IN (SELECT guid FROM visible)
+                OR (m.associated_message_type BETWEEN 2000 AND 3999 AND
+                    substr(m.associated_message_guid,instr(m.associated_message_guid,'/')+1)
+                    IN (SELECT guid FROM visible)))
+            ORDER BY 1
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
+              sqlite3_bind_int64(statement,1,Int64(chat)) == SQLITE_OK,
+              sqlite3_bind_int64(statement,2,through) == SQLITE_OK else { return nil }
+        var index = 0
+        while !Task.isCancelled {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                for column:Int32 in 0..<8 {
+                    guard index < rows.count, sqlite3_column_int64(statement,column) == rows[index] else { return true }
+                    index += 1
+                }
+            case SQLITE_DONE: return index != rows.count
+            default: return nil
+            }
+        }
+        return nil
+    }
+}
+
 // Only watch attachments that the linked history reader identified on this page.
 struct MediaWatch: Decodable, Equatable {
     let message: Int64
     let records: [Int64]
     let pending: [String:Int64]
 
-    static func changed(in database:URL, chat:Int, watches:[Self]) async -> Bool {
-        guard !watches.isEmpty else { return false }
+    static func changed(in database:URL, chat:Int, watches:[Self], history:HistoryWatch? = nil) async -> Bool {
+        guard !watches.isEmpty || history != nil else { return false }
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return false }
@@ -580,6 +630,10 @@ struct MediaWatch: Decodable, Equatable {
             let current = sqlite3_column_int64(version,0)
             sqlite3_reset(version)
             if current != previous {
+                if let history {
+                    guard let updated = history.changed(db,chat:chat) else { return false }
+                    if updated { return true }
+                }
                 for watch in watches {
                     guard !Task.isCancelled, sqlite3_bind_int64(statement,1,watch.message) == SQLITE_OK else { return false }
                     var records = [Int64]()

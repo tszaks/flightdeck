@@ -241,6 +241,31 @@ extension Tests {
         RunLoop.main.run(until:Date().addingTimeInterval(0.55))
         download.cancel()
         check(mediaChanged,"photo available without another database commit")
+        exec("""
+            ALTER TABLE message ADD COLUMN guid TEXT;
+            ALTER TABLE message ADD COLUMN thread_originator_guid TEXT;
+            ALTER TABLE message ADD COLUMN associated_message_guid TEXT;
+            UPDATE message SET guid='original' WHERE rowid=4;
+            INSERT INTO message(item_type,is_system_message,associated_message_type,associated_message_guid)
+                VALUES(0,0,2000,'p:0/original'),(0,0,2000,'p:0/other');
+            INSERT INTO chat_message_join VALUES(2,51,501),(1,52,502);
+            """)
+        let past = HistoryWatch(through:50,rows:[4,900,0,0,1,0,1,0])
+        check(past.changed(db,chat:1) == false,"unrelated and cross-chat Tapbacks leave a thread alone")
+        exec("UPDATE message SET associated_message_guid='p:0/original' WHERE rowid=52")
+        check(past.changed(db,chat:1) == true,"new Tapback on an older message refreshes the thread")
+        exec("UPDATE message SET associated_message_type=3000 WHERE rowid=52")
+        check(past.changed(db,chat:1) == true,"Tapback removal refreshes an older page")
+        exec("UPDATE message SET associated_message_type=0,associated_message_guid=NULL,thread_originator_guid='original' WHERE rowid=52")
+        check(past.changed(db,chat:1) == true,"new inline reply triggers reload")
+        exec("UPDATE message SET thread_originator_guid=NULL WHERE rowid=52")
+        check(past.changed(db,chat:1) == false,"ordinary texts do not replace an open thread")
+        exec("UPDATE message SET date_edited=901 WHERE rowid=4")
+        check(past.changed(db,chat:1) == true,"earlier edit without a new row")
+        exec("UPDATE message SET date_edited=900,date_retracted=800 WHERE rowid=4")
+        check(past.changed(db,chat:1) == true,"unsent text invalidates a visible quote")
+        exec("DELETE FROM chat_message_join WHERE chat_id=1 AND message_id=4")
+        check(past.changed(db,chat:1) == true,"removed row invalidates older page")
         check(Results.messageLinks("Read https://example.org and file:///secret").count == 1, "web-only native links")
         let k = Keyboard()
         let desk = Desk(k.model)
@@ -828,6 +853,12 @@ extension Tests {
         check(m.replies?.items.count == 3 && m.watchedSession == nil,"open exact thread")
         check(m.height < 340 && m.watchingPast == 1,"short thread fits contents and watches incoming messages")
         m.replyDraft = "This is just for this thread"
+        let firstReplyIDs = m.replies?.items.map(\.id)
+        m.showReplies(source)
+        replyCallback?(messages)
+        check(firstReplyIDs == m.replies?.items.map(\.id),"reply refresh keeps off-page message identity")
+        check(m.replyDraft == "This is just for this thread" && m.answerOffset == 32,
+              "reply refresh preserves independent draft and conversation position")
         try Proof.render(m,"inline-replies")
         m.messagesApplication = { .current }
         m.performMessageAction = { request in
@@ -848,6 +879,12 @@ extension Tests {
         m.showReplies(source)
         replyCallback?(messages)
         check(m.replyDraft == "This is just for this thread", "Escape preserves thread-specific draft")
+        m.showReplies(source)
+        replyCallback?(nil)
+        check(m.replies == nil,"failed refresh cannot leave stale replies visible")
+        m.showReplies(source)
+        replyCallback?(messages)
+        check(m.replyDraft == "This is just for this thread","failed refresh preserves the reply draft")
         m.acceptReplyDraft("wrong draft",for:1)
         check(!m.replyDraft.isEmpty,"late acknowledgment must not clear a different draft")
         m.performMessageAction = { _ in .invoked }

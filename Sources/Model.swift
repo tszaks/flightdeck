@@ -291,6 +291,7 @@ final class Model: ObservableObject {
     private var lastObservedRow = 0
     private var nativeSnapshot: [Int64]?
     private var pageMedia = [MediaWatch]()
+    private var pageHistory: HistoryWatch?
     @Published private(set) var nativeChat: Int?
     @Published private(set) var moreHistory = false
     @Published private(set) var hasNewMessages = false
@@ -437,6 +438,7 @@ final class Model: ObservableObject {
         let source: ConversationTurn
         let items: [ConversationTurn]
         let media: [MediaWatch]
+        let history: HistoryWatch?
         let height: CGFloat
     }
     @Published private(set) var replies: ReplyThread?
@@ -477,11 +479,18 @@ final class Model: ObservableObject {
             guard let result, result.session == session, result.nativeChat == chat, result.thread == anchor,
                   result.recipient == self.recipient, result.turns.contains(where: { $0.native?.id == anchor }),
                   result.turns.first?.native?.replyRow == nil else {
+                // Do not keep showing a stale thread after its anchor disappears.
+                if self.replies?.anchor == anchor { self.closeReplies() }
                 self.attachmentError("Couldn’t load these replies. Open Messages to check the thread.")
                 return
             }
+            let previous = (self.replies?.anchor == anchor ? self.replies?.items : nil) ?? []
+            var identities = self.nativeIDs
+            for row in previous {
+                if let id = row.native?.id { identities[id] = row.id }
+            }
             let rows = result.turns.map { item in
-                ConversationTurn(id:item.native.flatMap { self.nativeIDs[$0.id] } ?? UUID(),question:item.question,answer:item.answer,displayText:item.answer,
+                ConversationTurn(id:item.native.flatMap { identities[$0.id] } ?? UUID(),question:item.question,answer:item.answer,displayText:item.answer,
                     card:nil,checked:[],links:[],height:0,
                     images:(item.images ?? []).map { $0.map { URL(fileURLWithPath:$0) } },native:item.native)
             }
@@ -495,7 +504,9 @@ final class Model: ObservableObject {
             }
             self.clearVersions()
             self.finnWorking = false
-            self.replies = ReplyThread(anchor:anchor,source:turn,items:rows,media:result.mediaWatch ?? [],height:min(440,height))
+            guard let current = rows.first(where:{ $0.native?.id == anchor }) else { return }
+            self.replies = ReplyThread(anchor:anchor,source:current,items:rows,media:result.mediaWatch ?? [],
+                                       history:result.historyWatch,height:min(440,height))
             self.resize()
         }
     }
@@ -587,6 +598,7 @@ final class Model: ObservableObject {
             self.historyCursor = result.cursor
             self.nativeChat = result.nativeChat
             self.pageMedia = result.mediaWatch ?? []
+            self.pageHistory = result.historyWatch
             self.moreHistory = result.more == true
             if before == 0 { self.reconcile(result) }
             if before == 0 {
@@ -1894,28 +1906,31 @@ final class Model: ObservableObject {
 }
 
 extension Model {
-    struct MediaPage: Equatable {
+    struct ObservedPage: Equatable {
         let session: String
         let chat: Int
         let boundary: Int
         let anchor: Int?
         let watches: [MediaWatch]
+        let history: HistoryWatch?
     }
 
-    var mediaPage: MediaPage? {
+    var observedPage: ObservedPage? {
         guard viaMessages, !hidden, !restoringHistory, !historyUnavailable,
               inConversation || composingFirstMessage, let session, let chat = nativeChat else { return nil }
         let watches = replies?.media ?? pageMedia
-        guard !watches.isEmpty else { return nil }
-        return MediaPage(session:session,chat:chat,boundary:pageBoundary,anchor:replies?.anchor,watches:watches)
+        let history = replies == nil ? pageHistory : replies?.history
+        guard !watches.isEmpty || history != nil else { return nil }
+        return ObservedPage(session:session,chat:chat,boundary:pageBoundary,anchor:replies?.anchor,
+                         watches:watches,history:history)
     }
 
-    @MainActor func watchMedia() async {
-        guard backend is Hermes, let page = mediaPage else { return }
+    @MainActor func watchPage() async {
+        guard backend is Hermes, let page = observedPage else { return }
         let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
-        while !Task.isCancelled, page == mediaPage {
-            let changed = await MediaWatch.changed(in:db,chat:page.chat,watches:page.watches)
-            guard !Task.isCancelled, page == mediaPage else { return }
+        while !Task.isCancelled, page == observedPage {
+            let changed = await MediaWatch.changed(in:db,chat:page.chat,watches:page.watches,history:page.history)
+            guard !Task.isCancelled, page == observedPage else { return }
             if changed {
                 if let thread = replies {
                     if replyLookup == nil { showReplies(thread.source); return }
@@ -1938,11 +1953,15 @@ extension Model {
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
         var last = lastObservedRow
         while !Task.isCancelled {
-            guard let next = await Hermes.nextNativeText(in:url,chat:chat,after:last),
-                  !Task.isCancelled, watchingPast == chat else { return }
+            let next = await Hermes.nextNativeText(in:url,chat:chat,after:last)
+            guard !Task.isCancelled, watchingPast == chat else { return }
+            guard let next else {
+                do { try await Task.sleep(for:.seconds(1)) } catch { return }
+                continue
+            }
             last = next
             hasNewMessages = true
-            if let thread = replies { showReplies(thread.source) }
+            if let thread = replies, thread.history == nil { showReplies(thread.source) }
         }
     }
 

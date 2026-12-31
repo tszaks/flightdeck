@@ -116,6 +116,7 @@ class NativeHistory(unittest.TestCase):
         from native_messages import history
         guid = 'any;-;+10000000001'
         recent = history(self.db,guid,2)
+        self.assertEqual(recent['historyWatch']['rows'][::8],[1])
         self.assertEqual(recent['turns'][0]['native']['reply'],'hi')
         self.assertEqual(recent['turns'][0]['native']['replyRow'],1)
         previous = history(self.db,guid,2,recent['cursor'])
@@ -139,6 +140,17 @@ class NativeHistory(unittest.TestCase):
         self.db.execute("UPDATE message SET date_retracted=600 WHERE guid='a'")
         self.assertEqual(history(self.db,guid,2)['turns'][-1]['native']['reply'],'Message unsent')
         self.assertNotIn("'hi'",str(history(self.db,guid,thread=2)))
+
+    def test_watch_visible_thread_and_earlier_messages(self):
+        from native_messages import history
+        guid = "any;-;+10000000001"
+        for result, expected in [(history(self.db,guid,thread=2),[1,2]),
+                                 (history(self.db,guid,before=2),[1])]:
+            watch = result["historyWatch"]
+            self.assertEqual(watch["through"],4)
+            self.assertEqual(watch["rows"][::8],expected)
+            self.assertEqual(watch["rows"][:8],[1,0,0,0,1,0,1,0])
+        self.assertIsNone(self.history().get("historyWatch"))
 
     def test_cross_chat_parent_never_disclosed(self):
         from native_messages import history
