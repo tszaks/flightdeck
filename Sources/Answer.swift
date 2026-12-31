@@ -498,6 +498,12 @@ struct Conversation: View {
                 if model.latestNative != nil || !model.question.isEmpty || !model.answer.isEmpty || model.card != nil {
                     exchange(model.currentExchange, current: true).id(model.answerID)
                 }
+                if model.pageBoundary != 0 {
+                    HStack(spacing:16) {
+                        Button("Newer messages") { model.newerMessages() }
+                        Button("Latest") { model.newerMessages(latest:true) }
+                    }.buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+                }
                 ForEach(model.outbox) { message in
                     VStack(alignment:.trailing,spacing:4) {
                         exchange(message.bubble, current:false)

@@ -42,7 +42,7 @@ def media(db, row_id):
                    name=path.name if path else "Attachment")
 
 
-def history(db, guid, limit=120):
+def history(db, guid, limit=120, before=0):
     match = PHONE.fullmatch(guid)
     if not match:
         return None
@@ -51,14 +51,25 @@ def history(db, guid, limit=120):
     if len(handles)!=1 or handles[0][1] != match[1]:
         return None
     chat = handles[0][0]
-    rows = db.execute("""
+    limit = max(1,min(limit,2000))
+    args = [chat]
+    boundary = ""
+    if before:
+        point = db.execute("SELECT message_date FROM chat_message_join WHERE chat_id=? AND message_id=?",
+                           (chat,before)).fetchone()
+        if not point:
+            return None
+        boundary = "AND (j.message_date,j.message_id) < (?,?)"
+        args.extend((point[0],before))
+    rows = db.execute(f"""
         SELECT m.rowid,m.guid,m.text,substr(m.attributedBody,1,263168),m.is_from_me,m.date,m.date_read,
             m.is_delivered,m.error,m.associated_message_type,m.associated_message_guid,m.associated_message_emoji,
             m.thread_originator_guid,m.date_edited,m.date_retracted,m.cache_has_attachments,m.is_sent
         FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
         WHERE j.chat_id=? AND m.is_system_message=0 AND m.item_type=0
+        {boundary}
         ORDER BY j.message_date DESC,j.message_id DESC LIMIT ?
-        """,(chat,min(2000,limit)+1)).fetchall()
+        """,(*args,limit+1)).fetchall()
     reactions, by_id, turns = {}, {}, []
     for row in reversed(rows[:limit]):
         rid,key,text,blob,mine,date,read,delivered,error,kind,target,emoji,parent,edited,retracted,files,sent = row
@@ -91,10 +102,11 @@ def history(db, guid, limit=120):
     for key,turn in turns:
         turn["native"]["badges"] = "".join(reactions.get((key,i),"") for i in (0,1))
     return dict(turns=[t for _,t in turns],lastRow=max((row[0] for row in rows),default=0),
-                nativeChat=chat,recipient=match[1],more=len(rows)>limit and limit<2000)
+                nativeChat=chat,recipient=match[1],more=len(rows)>limit,
+                cursor=rows[limit-1][0] if len(rows)>limit else None)
 
 
-def linked_history(link, home, limit):
+def linked_history(link, home, limit, before=0):
     if not link or link.get("home") != home:
         return None
     path = Path.home()/"Library/Messages/chat.db"
@@ -102,6 +114,6 @@ def linked_history(link, home, limit):
         with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=0.25)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            return history(db,link["chat"],limit)
+            return history(db,link["chat"],limit,before)
     except (OSError,sqlite3.Error,ValueError):
         return None

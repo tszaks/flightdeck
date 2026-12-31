@@ -113,7 +113,7 @@ struct LauncherView: View {
         VStack(spacing: 0) {
             if let tool = model.tool, let exchange = tool.exchange {
                 MessagesPreview(exchange:exchange,id:tool.id,model:model)
-            } else if model.inConversation { Conversation(model: model) }
+            } else if model.inConversation { Conversation(model: model).id(model.pageBoundary) }
             else if composing { Spacer(minLength: 0) }
             HStack(spacing: chat ? 8 : 18) {
                 if waiting {

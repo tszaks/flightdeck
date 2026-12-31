@@ -56,3 +56,17 @@ class NativeHistory(unittest.TestCase):
         rows = self.history()['turns']
         self.assertEqual(rows[0]['native']['delivery'],'Not delivered')
         self.assertNotIn('Hi again',str(rows))
+
+    def test_page_boundary_is_chat_scoped_and_stable_under_new_arrivals(self):
+        from native_messages import history
+        guid = 'any;-;+10000000001'
+        self.db.execute('UPDATE chat_message_join SET message_date=100 WHERE message_id=2')
+        first = history(self.db,guid,2)
+        self.assertTrue(first['more'])
+        self.assertEqual(first['cursor'],2)
+        self.db.execute("INSERT INTO message VALUES('new','later',NULL,0,700,0,0,0,0,NULL,NULL,NULL,0,0,0,0,0,0)")
+        self.db.execute('INSERT INTO chat_message_join VALUES(1,5,700)')
+        earlier = history(self.db,guid,2,first['cursor'])
+        self.assertEqual([r['question'] for r in earlier['turns']],['hi'])
+        self.assertFalse(earlier['more'])
+        self.assertIsNone(history(self.db,guid,2,3))

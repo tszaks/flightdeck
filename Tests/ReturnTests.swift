@@ -604,7 +604,7 @@ extension Tests {
             done(ThreadHistory(session:"dm",source:"photon",turns:[
                 item(1,"Ready?",outgoing:true),item(2,"Yep",outgoing:false,reply:"Ready?"),
                 item(3,"Meet you at the cafe.",outgoing:false),item(4,"See you there!",outgoing:true)
-            ],imessage:true,lastRow:4,nativeChat:1,recipient:"+10000000001",more:true))
+            ],imessage:true,lastRow:4,nativeChat:1,recipient:"+10000000001",more:true,cursor:1))
         }
         desk.messageFinn()
         let m = desk.active
@@ -615,6 +615,16 @@ extension Tests {
         m.restoreThread("dm")
         check(m.answerID == id && m.query.contains("\n"),"refresh keeps bubble identity and multiline draft")
         try Proof.render(m,"native-conversation",height:440)
+        k.finn.readPage = { boundary in
+            guard boundary == 1 else { return nil }
+            return ThreadHistory(session:"dm",source:"photon",turns:[item(0,"Earlier",outgoing:false)],
+                                 imessage:true,nativeChat:1,recipient:"+10000000001",more:false)
+        }
+        m.olderMessages()
+        check(m.pageBoundary == 1 && m.answer == "Earlier" && m.watchedSession == nil, "older page stays put")
+        m.newerMessages()
+        check(m.pageBoundary == 0 && m.question == "See you there!" && m.query.contains("five") &&
+              m.watchedSession == "dm" && k.finn.homeSends.isEmpty, "return to live messages keeps unsent draft")
     }
 
     private static func messageEditor() {

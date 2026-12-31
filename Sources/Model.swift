@@ -288,7 +288,10 @@ final class Model: ObservableObject {
     private var lastObservedRow = 0
     @Published private(set) var nativeChat: Int?
     @Published private(set) var moreHistory = false
-    private var historyLimit = 120
+    private let historyLimit = 120
+    private var historyCursor: Int?
+    @Published private(set) var pageBoundary = 0
+    private var previousBoundaries: [Int] = []
     private var recipient: String?
     private var nativeIDs = [Int:UUID]()
     @Published private(set) var latestNative: NativeMessage?
@@ -310,16 +313,29 @@ final class Model: ObservableObject {
 
     func olderMessages() {
         guard moreHistory, !restoringHistory, let session else { return }
-        historyLimit = min(2000, historyLimit+120)
-        scrollToTurn = transcript.first?.id
-        restoreThread(session)
+        guard let cursor = historyCursor else { return }
+        previousBoundaries.append(pageBoundary)
+        loadPage(before:cursor,session:session)
+    }
+
+    func newerMessages(latest: Bool = false) {
+        guard !restoringHistory, let session, pageBoundary != 0 else { return }
+        let boundary = latest ? 0 : previousBoundaries.popLast() ?? 0
+        if latest { previousBoundaries.removeAll() }
+        loadPage(before:boundary,session:session)
+    }
+
+    private func loadPage(before: Int, session: String) {
+        answerOffset = nil
+        scrollToTurn = nil
+        restoreThread(session,before:before)
     }
     @Published private(set) var currentImages: [URL?] = []
     @Published private(set) var waitingOnPhone = false
     @Published private var restoringHistory = false
     @Published private var historyUnavailable = false
 
-    func restoreThread(_ saved: String) {
+    func restoreThread(_ saved: String, before: Int = 0) {
         guard let reader = backend as? ThreadReader, !running, control == nil, !restoringHistory else { return }
         restoringHistory = true
         historyUnavailable = false
@@ -351,10 +367,13 @@ final class Model: ObservableObject {
             }
             self.recipient = result.recipient
             if self.nativeChat == nil && result.nativeChat != nil { self.lastObservedRow = 0 }
+            self.pageBoundary = before
+            if before == 0 { self.previousBoundaries.removeAll() }
+            self.historyCursor = result.cursor
             self.nativeChat = result.nativeChat
             self.moreHistory = result.more == true
-            self.reconcile(result)
-            self.lastObservedRow = result.lastRow ?? 0
+            if before == 0 { self.reconcile(result) }
+            if before == 0 { self.lastObservedRow = result.lastRow ?? 0 }
             self.sharedHome = result.source == "photon"
             self.viaMessages = self.sharedHome && result.imessage == true
             self.session = result.session
@@ -401,8 +420,7 @@ final class Model: ObservableObject {
             self.completed = last != nil
             if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
-        if let service = reader as? Hermes { service.history(saved,limit:historyLimit,completion:apply) }
-        else { reader.history(saved,completion:apply) }
+        reader.history(saved,limit:historyLimit,before:before,completion:apply)
     }
 
     private func beginQuestion(_ text: String, continuing: Bool) {
@@ -1252,6 +1270,7 @@ final class Model: ObservableObject {
         }
         guard tool == nil, !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || !outgoingImages.isEmpty else { return }
         if viaMessages && control == nil && pendingReply == nil && !running {
+            if pageBoundary != 0 { newerMessages(latest:true) }
             sendMessage()
             return
         }
@@ -1630,7 +1649,7 @@ final class Model: ObservableObject {
 
 extension Model {
     var watchedSession: String? {
-        guard viaMessages, !hidden, !running, control == nil, !restoringHistory, !historyUnavailable,
+        guard viaMessages, pageBoundary == 0, !hidden, !running, control == nil, !restoringHistory, !historyUnavailable,
               inConversation || composingFirstMessage else { return nil }
         return session
     }
