@@ -640,12 +640,35 @@ extension Tests {
         replyCallback?(messages)
         check(m.replies?.items.count == 3 && m.watchedSession == nil,"open exact thread")
         check(m.height < 340 && m.watchingPast == 1,"short thread fits contents and watches incoming messages")
+        m.replyDraft = "This is just for this thread"
         try Proof.render(m,"inline-replies")
+        m.messagesApplication = { .current }
+        m.performMessageAction = { request in
+            guard request.action == .reply && request.draft == "This is just for this thread" &&
+                  request.item.id == 1 && request.target == 0 else { return .unknown }
+            return .occupied
+        }
+        m.continueReply()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(m.notice.contains("existing draft") && m.replyDraft == "This is just for this thread" &&
+              m.query.contains("five") && k.finn.homeSends.isEmpty,"occupied reply target preserves both drafts")
+        m.warning = ""
         m.enter()
         m.ask()
         check(k.finn.homeSends.isEmpty && m.query.contains("five"), "reading replies never sends a draft")
         m.back()
         check(m.replies == nil && m.answerOffset == 32 && m.query.contains("five"),"Escape returns to draft and scroll position")
+        m.showReplies(source)
+        replyCallback?(messages)
+        check(m.replyDraft == "This is just for this thread", "Escape preserves thread-specific draft")
+        m.acceptReplyDraft("wrong draft",for:1)
+        check(!m.replyDraft.isEmpty,"late acknowledgment must not clear a different draft")
+        m.performMessageAction = { _ in .invoked }
+        m.continueReply()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(m.replyDraft.isEmpty && m.query.contains("five") && k.finn.homeSends.isEmpty,
+              "successful handoff clears only the staged reply")
+        m.back()
         m.showReplies(source)
         let staleReply = replyCallback
         m.showReplies(m.transcript[1])

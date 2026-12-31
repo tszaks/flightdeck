@@ -295,7 +295,7 @@ final class Model: ObservableObject {
     private var previousBoundaries: [Int] = []
     private var recipient: String?
     var linkedAddress: String? { recipient }
-    var performingNativeAction = false
+    @Published var performingNativeAction = false
     var messagesApplication: () -> NSRunningApplication? = {
         NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.MobileSMS").first
     }
@@ -315,6 +315,30 @@ final class Model: ObservableObject {
         let height: CGFloat
     }
     @Published private(set) var replies: ReplyThread?
+    @Published private var replyDrafts = [Int:String]()
+    var replyDraft: String {
+        get {
+            guard let row = replies?.anchor else { return "" }
+            return replyDrafts[row] ?? ""
+        }
+        set {
+            guard let row = replies?.anchor, !performingNativeAction else { return }
+            replyDrafts[row] = newValue.isEmpty ? nil : newValue
+            resize()
+        }
+    }
+
+    func continueReply() {
+        guard let thread = replies, !performingNativeAction, !hidden, preview == nil,
+              !replyDraft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
+        nativeAction(.reply,turn:thread.source,draft:replyDraft)
+    }
+
+    func acceptReplyDraft(_ text:String,for row:Int) {
+        guard replyDrafts[row]?.utf8.elementsEqual(text.utf8) == true else { return }
+        replyDrafts[row] = nil
+    }
+
     private var replyLookup: UUID?
 
     func showReplies(_ turn: ConversationTurn) {
@@ -614,7 +638,10 @@ final class Model: ObservableObject {
         return min(5*line, max(0, ceil(size.height)-line))
     }
     var height: CGFloat {
-        if let replies { return preview == nil ? replies.height : 440 }
+        if let replies {
+            let draftHeight = max(44,min(124,bubbleHeight(replyDraft)))
+            return preview == nil ? min(440,replies.height + draftHeight + 12 + (notice.isEmpty ? 0 : 32)) : 440
+        }
         return (messageEditor ? min(440,contentHeight + editorGrowth) : contentHeight) + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32)
     }
     func apply(_ prefs: Preferences, warning message: String) {
@@ -1639,6 +1666,7 @@ final class Model: ObservableObject {
             search("")
         }
         followUpDraft = ""
+        replyDrafts.removeAll()
         searchDraft = ""
         // Expire temporary data, never detach an answer from its reply destination.
         if desk?.thread === self || (desk != nil && !question.isEmpty) { return }
@@ -1657,6 +1685,7 @@ final class Model: ObservableObject {
     func hide(at now: Date = Date(), switching:Bool = false) {
         replies = nil
         replyLookup = nil
+        replyDrafts = replyDrafts.filter { LocalState.eligible($0.value,types:[]) }
         voice?.cancel()
         if introducing { introducing = false }
         if !switching && tool?.key == "messages" && LocalState.eligible(query,types:[]) {

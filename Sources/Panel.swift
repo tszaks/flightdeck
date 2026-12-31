@@ -594,6 +594,14 @@ final class LauncherPanel: NSPanel {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.contains(.command) {
+            if model.replies != nil {
+                if event.charactersIgnoringModifiers == "m" { model.openMessages(); return true }
+                if let command = ["v":"paste:", "c":"copy:", "x":"cut:", "a":"selectAll:", "z":"undo:"][event.charactersIgnoringModifiers ?? ""] {
+                    if command == "paste:" && LocalState.privateTypes(NSPasteboard.general.types?.map(\.rawValue) ?? []) { return true }
+                    return NSApp.sendAction(Selector(command), to:nil, from:self)
+                }
+                return super.performKeyEquivalent(with:event)
+            }
             if event.isARepeat && ["n","j","o","b","k","f","r","s"].contains(event.charactersIgnoringModifiers?.lowercased() ?? "") { return true }
             if model.tool?.key == "messages" {
                 let key = event.charactersIgnoringModifiers?.lowercased() ?? ""

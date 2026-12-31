@@ -24,6 +24,21 @@ extension Tests {
         check(MessageAction.tapback("x").resolve(["Delete…"]) == nil, "ignore unrecognized actions")
         check(MessageAction.tapback("❤️").resolve(["Heart","Heart"]) == nil, "ambiguous actions refused")
         check(MessageAction.sendLater.resolve(["Send","Send now"]) == nil, "never substitute Send for Send Later")
+        let target = BubbleIdentity("a verified message",false,"4:20 PM")
+        func accepts(_ mode:String="Reply transcript",_ placeholder:String="Reply",_ value:String="",
+                     _ bubbles:[BubbleIdentity]?=nil)->Bool {
+            ReplyContext.matches(target, transcript:mode, placeholder:placeholder, draft:value, bubbles:bubbles ?? [target])
+        }
+        check(accepts(),"verified empty reply target")
+        check(ReplyContext.matches(target,transcript:"Reply transcript",placeholder:"Reply",draft:"café",
+                                   bubbles:[target],expected:"café"), "verify exact reply draft")
+        check(!ReplyContext.matches(target,transcript:"Reply transcript",placeholder:"Reply",draft:"cafe\u{301}",
+                                    bubbles:[target],expected:"café"), "do not clear the draft on changed readback")
+        check(!accepts("Messages","iMessage"),"main chat is never a reply target")
+        check(!accepts("Reply transcript","iMessage"),"wait for the real reply composer")
+        check(!accepts("Reply transcript","Reply","already typing"),"never replace a Messages draft")
+        check(!accepts("Reply transcript","Reply","",[target,target]),"ambiguous reply refused")
+        check(!accepts("Reply transcript","Reply","",[first]),"changed reply target refused")
         let time = Date(timeIntervalSince1970:2000)
         func message(_ seconds:Double, mine:Bool = true) -> NativeMessage {
             NativeMessage(id:Int(seconds)+10,outgoing:mine,date:2000-seconds,read:nil,delivery:"Sent",edited:false,

@@ -401,6 +401,9 @@ private struct BubbleText: View {
                     Button("Copy link") { model.copy(url.absoluteString) }
                 }
                 if canReact, let native = turn.native {
+                    if model.replies == nil {
+                        Button("Reply…") { model.showReplies(turn) }
+                    }
                     Button("Reply in Messages…") { model.nativeAction(.reply,turn:turn) }
                     if MessageAction.edit.allowed(on:native,now:Date()) {
                         Button("Edit in Messages…") { model.nativeAction(.edit,turn:turn) }
@@ -529,6 +532,28 @@ struct Conversation: View {
                     ForEach(thread.items) { item in exchange(item,current:false) }
                 }.padding(.horizontal,20).padding(.vertical,10)
             }
+            HStack(spacing:10) {
+                TextField("Reply",text:$model.replyDraft,axis:.vertical)
+                    .textFieldStyle(.plain).lineLimit(1...5)
+                    .font(.system(size:CGFloat(model.preferences.textSize)))
+                    .disabled(model.performingNativeAction)
+                    .accessibilityLabel("Draft reply to the selected message")
+                    .onSubmit { model.continueReply() }
+                if !model.replyDraft.isEmpty {
+                    Button {
+                        _ = model.copy(model.replyDraft)
+                    } label: {
+                        Image(systemName:"doc.on.doc").frame(width:24,height:24)
+                    }.buttonStyle(.plain).foregroundStyle(.secondary).help("Copy reply")
+                    Button("Continue in Messages") { model.continueReply() }
+                        .buttonStyle(.plain).foregroundStyle(.blue)
+                        .disabled(model.performingNativeAction)
+                        .help("Review the reply in Messages before sending")
+                }
+            }
+            .padding(.horizontal,14).padding(.vertical,10)
+            .background(.primary.opacity(0.065),in:RoundedRectangle(cornerRadius:16,style:.continuous))
+            .padding(.horizontal,12).padding(.bottom,12).layoutPriority(3)
         }
     }
 

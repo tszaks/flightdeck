@@ -72,7 +72,7 @@ enum MessageAction: Equatable {
 // Act only on the native control itself. No synthesized keys, clicks by
 // coordinate, clipboard writes or fallback actions on the newest message.
 enum MessagesAccessibility {
-    enum Outcome: Equatable { case invoked, permission, noTarget, unavailable, unknown }
+    enum Outcome: Equatable { case invoked, permission, noTarget, unavailable, unknown, readOnly, occupied }
     struct Target {
         let app: NSRunningApplication
         let target: Int
@@ -80,6 +80,7 @@ enum MessagesAccessibility {
         let action: MessageAction
         let item: NativeMessage
         let recipient: String
+        var draft: String? = nil
     }
     private static func string(_ element:AXUIElement,_ key:String) -> String? {
         Accessibility.value(element,key) as? String
@@ -116,9 +117,14 @@ enum MessagesAccessibility {
 
     private static func locate(_ request: Target) -> AXUIElement? {
         guard let window = linkedWindow(request), let title = string(window,kAXTitleAttribute) else { return nil }
-        let content = nodes(window)
+        let content = nodes(window,depth:10)
         let transcripts = content.filter { string($0,kAXIdentifierAttribute) == "TranscriptCollectionView" }
         guard transcripts.count == 1, let transcript = transcripts.first else { return nil }
+        let (rows,controls) = visible(transcript,title:title)
+        guard let index = BubbleIdentity.match(request.target,history:request.history,visible:rows) else { return nil }
+        return controls[index]
+    }
+    private static func visible(_ transcript:AXUIElement,title:String) -> (rows:[BubbleIdentity],controls:[AXUIElement]) {
         var rows = [BubbleIdentity](), controls = [AXUIElement]()
         for cell in children(transcript).prefix(100) {
             let subtree = nodes(cell,depth:5)
@@ -137,8 +143,7 @@ enum MessagesAccessibility {
             rows.append(BubbleIdentity(body,mine,time))
             controls.append(control)
         }
-        guard let index = BubbleIdentity.match(request.target,history:request.history,visible:rows) else { return nil }
-        return controls[index]
+        return (rows,controls)
     }
     private static func commands(_ target:AXUIElement) -> (names:[String],offered:[String]) {
         var actions:CFArray?
@@ -184,10 +189,91 @@ enum MessagesAccessibility {
         return .unavailable
     }
 
+    private static func editorValue(_ field: AXUIElement) -> String? {
+        var raw: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(field,kAXValueAttribute as CFString,&raw)
+        if status == .success { return (raw as? String) ?? (raw as? NSAttributedString)?.string }
+        let count = (Accessibility.value(field,kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue
+        return status == .noValue && count == 0 ? "" : nil
+    }
+
+    // A successful accessibility action alone does not prove that Messages
+    // entered the reply transcript. Never write to the ordinary composer.
+    private static func replyField(_ request: Target, expected: String) -> AXUIElement? {
+        guard request.history.indices.contains(request.target),
+              let window = linkedWindow(request), let title = string(window,kAXTitleAttribute) else { return nil }
+        let content = nodes(window,depth:10)
+        let transcripts = content.filter { string($0,kAXIdentifierAttribute) == "TranscriptCollectionView" }
+        let fields = content.filter { string($0,kAXIdentifierAttribute) == "messageBodyField" }
+        guard transcripts.count == 1, let transcript = transcripts.first,
+              fields.count == 1, let field = fields.first,
+              let mode = string(transcript,kAXDescriptionAttribute),
+              let placeholder = string(field,kAXPlaceholderValueAttribute),
+              let value = editorValue(field),
+              ReplyContext.matches(request.history[request.target], transcript:mode,
+                  placeholder:placeholder,draft:value,bubbles:visible(transcript,title:title).rows,
+                  expected:expected) else { return nil }
+        return field
+    }
+
+    private static func handoffReply(_ request: Target, field: AXUIElement) -> Outcome {
+        guard let draft = request.draft, !draft.isEmpty else { return .invoked }
+        var writable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(field,kAXValueAttribute as CFString,&writable) == .success,
+              writable.boolValue else { return .readOnly }
+        guard let checked = replyField(request,expected:""), CFEqual(field,checked),
+              editorValue(field) == "" else { return .noTarget }
+        // Set a draft only. Apple Messages owns the final user-initiated Send.
+        guard AXUIElementSetAttributeValue(field,kAXValueAttribute as CFString,draft as CFString) == .success
+        else { return .readOnly }
+        guard let staged = replyField(request,expected:draft), CFEqual(staged,field) else { return .unknown }
+        return .invoked
+    }
+
+    private static func beginReply(_ request:Target, control:AXUIElement) -> Outcome {
+        guard let window = linkedWindow(request) else { return .noTarget }
+        let content = nodes(window,depth:10)
+        let fields = content.filter { string($0,kAXIdentifierAttribute) == "messageBodyField" }
+        guard fields.count == 1, let field = fields.first,
+              string(field,kAXPlaceholderValueAttribute) == "iMessage",
+              editorValue(field) == "" else { return .occupied }
+        guard let target = locate(request), CFEqual(target,control) else { return .noTarget }
+        if AXUIElementPerformAction(target,kAXShowMenuAction as CFString) == .success {
+            for _ in 0..<12 {
+                Thread.sleep(forTimeInterval:0.04)
+                guard let current = linkedWindow(request), CFEqual(window,current) else { return .noTarget }
+                let entries = nodes(window,depth:9).filter {
+                    string($0,kAXRoleAttribute) == kAXMenuItemRole &&
+                    string($0,kAXIdentifierAttribute) == "reply…" &&
+                    string($0,kAXTitleAttribute) == "Reply…"
+                }
+                if entries.count == 1, let item = entries.first {
+                    guard let check = locate(request), CFEqual(check,target) else { return .noTarget }
+                    guard AXUIElementPerformAction(item,kAXPressAction as CFString) == .success else { return .unknown }
+                    break
+                }
+            }
+        } else {
+            let (names,labels) = commands(target)
+            guard let name = request.action.resolve(labels), let index = labels.firstIndex(of:name),
+                  !["AXPress","AXConfirm","AXDelete","AXCancel"].contains(names[index]),
+                  AXUIElementPerformAction(target,names[index] as CFString) == .success else { return .unavailable }
+        }
+        for _ in 0..<15 {
+            Thread.sleep(forTimeInterval:0.06)
+            if let field = replyField(request,expected:"") {
+                _ = AXUIElementPerformAction(window,kAXRaiseAction as CFString)
+                return handoffReply(request,field:field)
+            }
+        }
+        return .noTarget
+    }
+
     static func perform(_ request:Target) -> Outcome {
         guard AXIsProcessTrusted() else { return .permission }
-        guard request.app.bundleIdentifier == "com.apple.MobileSMS", !request.app.isTerminated,
-              let target = locate(request) else { return .noTarget }
+        guard request.app.bundleIdentifier == "com.apple.MobileSMS", !request.app.isTerminated else { return .noTarget }
+        guard let target = locate(request) else { return .noTarget }
+        if request.action == .reply { return beginReply(request,control:target) }
         if request.action == .sendLater { return openSchedule(request) }
         let (names,offered) = commands(target)
         guard let choice = request.action.resolve(offered), let i = offered.firstIndex(of:choice),
@@ -195,7 +281,7 @@ enum MessagesAccessibility {
         guard let current = locate(request), CFEqual(target,current), request.action.allowed(on:request.item,now:Date())
         else { return .noTarget }
         guard AXUIElementPerformAction(current,names[i] as CFString) == .success else { return .unknown }
-        if request.action == .reply || request.action == .edit || request.action == .emoji,
+        if request.action == .edit || request.action == .emoji,
            let window = linkedWindow(request) {
             _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         }
@@ -211,7 +297,7 @@ extension Model {
         nativeAction(.sendLater,turn:last)
     }
 
-    func nativeAction(_ action:MessageAction, turn:ConversationTurn) {
+    func nativeAction(_ action:MessageAction, turn:ConversationTurn, draft:String? = nil) {
         guard viaMessages, nativeChat != nil, let item = turn.native, let address = linkedAddress,
               !performingNativeAction else { return }
         guard action.allowed(on:item,now:Date()) else {
@@ -225,7 +311,7 @@ extension Model {
               let app = messagesApplication()
         else { attachmentError("Open Finn’s conversation in Messages first."); return }
         let target = MessagesAccessibility.Target(app:app,target:index,history:identities.map { $0.2 },
-            action:action,item:item,recipient:address)
+            action:action,item:item,recipient:address,draft:draft)
         performingNativeAction = true
         let perform = performMessageAction
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
@@ -235,10 +321,13 @@ extension Model {
                 self.performingNativeAction = false
                 switch result {
                 case .invoked:
+                    if let draft { self.acceptReplyDraft(draft,for:item.id) }
                     self.warning = self.settingsWarning
                     if action == .reply || action == .edit || action == .emoji || action == .sendLater {
                         self.finishNativeAction(app)
                     }
+                case .readOnly: self.attachmentError("Messages won’t accept the draft. Copy it and paste into Reply.")
+                case .occupied: self.attachmentError("Finish the existing draft in Messages first.")
                 case .permission: self.attachmentError("Allow Accessibility for Flightdeck in System Settings.")
                 case .noTarget: self.attachmentError("Can’t verify that bubble. Open Finn in Messages and scroll to it.")
                 case .unavailable: self.attachmentError("Messages doesn’t offer that action on this bubble.")
@@ -246,5 +335,13 @@ extension Model {
                 }
             }
         }
+    }
+}
+
+enum ReplyContext {
+    static func matches(_ target:BubbleIdentity,transcript:String,placeholder:String,
+                        draft:String,bubbles:[BubbleIdentity],expected:String = "") -> Bool {
+        transcript == "Reply transcript" && placeholder == "Reply" && draft.utf8.elementsEqual(expected.utf8) &&
+            bubbles.filter { $0 == target }.count == 1
     }
 }
