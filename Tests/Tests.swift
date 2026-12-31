@@ -37,6 +37,7 @@ final class FakeFinn: FinnBackend, ReactionBackend {
     var homeSends = [String]()
     var sentAsMessage = false
     var sentPhotos = [TrayAsset]()
+    var readReplies: ((Int, @escaping (ThreadHistory?) -> Void) -> Void)?
     var readPage: ((Int) -> ThreadHistory?)?
     var readHistory: ((String, @escaping (ThreadHistory?) -> Void) -> Void)?
     var pending: Control?
@@ -284,7 +285,8 @@ struct Tests {
 }
 
 extension FakeFinn: ThreadReader, HomeSender {
-    func history(_ session: String, limit: Int, before: Int, completion: @escaping (ThreadHistory?) -> Void) {
+    func history(_ session: String, limit: Int, before: Int, thread: Int, completion: @escaping (ThreadHistory?) -> Void) {
+        if thread != 0 { if let readReplies { readReplies(thread,completion) } else { completion(nil) }; return }
         if before != 0 { completion(readPage?(before)); return }
         if let readHistory { readHistory(session,completion); return }
         guard !unavailable, let rows = reactionRows[session] else { completion(nil); return }

@@ -288,6 +288,7 @@ final class Model: ObservableObject {
     private var lastObservedRow = 0
     @Published private(set) var nativeChat: Int?
     @Published private(set) var moreHistory = false
+    @Published private(set) var hasNewMessages = false
     private let historyLimit = 120
     private var historyCursor: Int?
     @Published private(set) var pageBoundary = 0
@@ -307,10 +308,57 @@ final class Model: ObservableObject {
     private var nativeIDs = [Int:UUID]()
     @Published private(set) var latestNative: NativeMessage?
     private(set) var latestOutgoing: Int?
-    func jumpToReply(_ row:Int) {
-        guard let id = nativeIDs[row] else { return }
-        scrollToTurn = id
+    struct ReplyThread {
+        let anchor: Int
+        let source: ConversationTurn
+        let items: [ConversationTurn]
+        let height: CGFloat
     }
+    @Published private(set) var replies: ReplyThread?
+    private var replyLookup: UUID?
+
+    func showReplies(_ turn: ConversationTurn) {
+        guard let reader = backend as? ThreadReader, let session, let chat = nativeChat,
+              let anchor = turn.native?.id, anchor > 0, !hidden, voice == nil else { return }
+        let token = UUID()
+        replyLookup = token
+        reader.history(session, limit:historyLimit, before:0, thread:anchor) { [weak self] result in
+            guard let self, self.replyLookup == token, !self.hidden, self.session == session, self.nativeChat == chat else { return }
+            self.replyLookup = nil
+            guard let result, result.session == session, result.nativeChat == chat, result.thread == anchor,
+                  result.recipient == self.recipient, result.turns.contains(where: { $0.native?.id == anchor }),
+                  result.turns.first?.native?.replyRow == nil else {
+                self.attachmentError("Couldn’t load these replies. Open Messages to check the thread.")
+                return
+            }
+            let rows = result.turns.map { item in
+                ConversationTurn(id:item.native.flatMap { self.nativeIDs[$0.id] } ?? UUID(),question:item.question,answer:item.answer,displayText:item.answer,
+                    card:nil,checked:[],links:[],height:0,
+                    images:(item.images ?? []).map { $0.map { URL(fileURLWithPath:$0) } },native:item.native)
+            }
+            var height: CGFloat = 78
+            for row in rows {
+                height += self.bubbleHeight(row.question) + self.bubbleHeight(row.answer) + 16
+                height += CGFloat(row.images.count) * 190 + CGFloat(row.native?.files.count ?? 0) * 52
+                if row.native?.badges.isEmpty == false { height += 12 }
+                if row.native?.id == self.latestOutgoing { height += 20 }
+                if height >= 440 { break }
+            }
+            self.replies = ReplyThread(anchor:anchor,source:turn,items:rows,height:min(440,height))
+            self.resize()
+        }
+    }
+
+    func closeReplies() {
+        replyLookup = nil
+        replies = nil
+        resize()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.hidden, self.desk?.active === self else { return }
+            NotificationCenter.default.post(name:.focusSearch,object:nil)
+        }
+    }
+
     var canOpenMessages: Bool { recipient != nil && viaMessages }
 
     func openMessages() {
@@ -379,7 +427,7 @@ final class Model: ObservableObject {
             self.recipient = result.recipient
             if self.nativeChat == nil && result.nativeChat != nil { self.lastObservedRow = 0 }
             self.pageBoundary = before
-            if before == 0 { self.previousBoundaries.removeAll() }
+            if before == 0 { self.previousBoundaries.removeAll(); self.hasNewMessages = false }
             self.historyCursor = result.cursor
             self.nativeChat = result.nativeChat
             self.moreHistory = result.more == true
@@ -431,7 +479,7 @@ final class Model: ObservableObject {
             self.completed = last != nil
             if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
-        reader.history(saved,limit:historyLimit,before:before,completion:apply)
+        reader.history(saved,limit:historyLimit,before:before,thread:0,completion:apply)
     }
 
     private func beginQuestion(_ text: String, continuing: Bool) {
@@ -565,7 +613,10 @@ final class Model: ObservableObject {
             options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:font])
         return min(5*line, max(0, ceil(size.height)-line))
     }
-    var height: CGFloat { (messageEditor ? min(440,contentHeight + editorGrowth) : contentHeight) + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32) }
+    var height: CGFloat {
+        if let replies { return preview == nil ? replies.height : 440 }
+        return (messageEditor ? min(440,contentHeight + editorGrowth) : contentHeight) + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32)
+    }
     func apply(_ prefs: Preferences, warning message: String) {
         let old = preferences
         if old.include != prefs.include || old.skip != prefs.skip || old.results != prefs.results {
@@ -1137,6 +1188,7 @@ final class Model: ObservableObject {
     private static let discardPreview = "Press Escape again to discard your follow-up and close the preview."
 
     func back() {
+        if replies != nil && preview == nil { closeReplies(); return }
         if let voice { voice.cancel(); return }
         if shelf != nil { closeShelf(); return }
         if query.isEmpty && !rows.isEmpty && !showingAnswer && tool == nil && !actions && preview == nil && !hasAttachment {
@@ -1164,6 +1216,7 @@ final class Model: ObservableObject {
     }
 
     func enter(reveal: Bool = false) {
+        guard replies == nil else { return }
         if let shelf { if !reveal { attachCaptures(shelf.selection) }; return }
         if selectionLost { return }
         if tool?.key == "messages" { return }
@@ -1242,6 +1295,7 @@ final class Model: ObservableObject {
     }
 
     func ask() {
+        guard replies == nil else { return }
         guard voice == nil else { return }
         guard (!restoringHistory || (viaMessages && session != nil)) && !historyUnavailable else { return }
         if replying && session == nil && !running && status == "Saved result" {
@@ -1601,6 +1655,8 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        replies = nil
+        replyLookup = nil
         voice?.cancel()
         if introducing { introducing = false }
         if !switching && tool?.key == "messages" && LocalState.eligible(query,types:[]) {
@@ -1659,8 +1715,27 @@ final class Model: ObservableObject {
 }
 
 extension Model {
+    var watchingPast: Int? {
+        guard viaMessages, !hidden, inConversation, !historyUnavailable, !restoringHistory,
+              pageBoundary != 0 || replies != nil else { return nil }
+        return nativeChat
+    }
+
+    @MainActor func watchPast() async {
+        guard backend is Hermes, let chat = watchingPast else { return }
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
+        var last = lastObservedRow
+        while !Task.isCancelled {
+            guard let next = await Hermes.nextNativeText(in:url,chat:chat,after:last),
+                  !Task.isCancelled, watchingPast == chat else { return }
+            last = next
+            hasNewMessages = true
+            if let thread = replies { showReplies(thread.source) }
+        }
+    }
+
     var watchedSession: String? {
-        guard viaMessages, pageBoundary == 0, !hidden, !running, control == nil, !restoringHistory, !historyUnavailable,
+        guard viaMessages, pageBoundary == 0, replies == nil, !hidden, !running, control == nil, !restoringHistory, !historyUnavailable,
               inConversation || composingFirstMessage else { return nil }
         return session
     }

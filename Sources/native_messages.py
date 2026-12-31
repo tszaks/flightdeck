@@ -42,7 +42,74 @@ def media(db, row_id):
                    name=path.name if path else "Attachment")
 
 
-def history(db, guid, limit=120, before=0):
+def message_text(text, blob, retracted):
+    return "Message unsent" if retracted else (text or plain_body(blob)).replace("\ufffc","").strip("\n")
+
+
+def resolve_thread(db, chat, anchor):
+    """Follow a row ID only within the selected DM, including the parent lookup."""
+    row = db.execute("""
+        SELECT coalesce(nullif(m.thread_originator_guid,''),m.guid)
+        FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
+        WHERE j.chat_id=? AND m.rowid=? AND m.item_type=0 AND m.is_system_message=0
+          AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
+        """,(chat,anchor)).fetchone()
+    if not row or not row[0]:
+        return None
+    parent = db.execute("""
+        SELECT m.rowid FROM message m JOIN chat_message_join j ON m.rowid=j.message_id
+        WHERE j.chat_id=? AND m.guid=? AND m.item_type=0 AND m.is_system_message=0
+          AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
+        """,(chat,row[0])).fetchall()
+    return row[0] if len(parent)==1 else None
+
+
+def related(db, chat, rows):
+    """A page boundary is not a boundary for message relationships."""
+    keys = {r[1] for r in rows if not 2000 <= (r[9] or 0) < 4000}
+    parents = {r[12] for r in rows if r[12]} - keys
+    quotes, counts, reactions = {}, {}, {}
+    if parents:
+        marks = ",".join("?" for _ in parents)
+        for rid,key,text,blob,retracted in db.execute(f"""
+            SELECT m.rowid,m.guid,m.text,substr(m.attributedBody,1,263168),m.date_retracted
+            FROM message m JOIN chat_message_join j ON m.rowid=j.message_id
+            WHERE j.chat_id=? AND m.guid IN ({marks}) AND m.item_type=0 AND m.is_system_message=0
+              AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
+            """,(chat,*parents)):
+            quotes[key] = (rid,(message_text(text,blob,retracted) or "Attachment")[:120])
+    if keys:
+        marks = ",".join("?" for _ in keys)
+        counts = dict(db.execute(f"""
+            SELECT m.thread_originator_guid,count(*) FROM message m
+            JOIN chat_message_join j ON m.rowid=j.message_id
+            WHERE j.chat_id=? AND m.thread_originator_guid IN ({marks}) AND m.guid<>m.thread_originator_guid
+              AND m.item_type=0 AND m.is_system_message=0
+              AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
+            GROUP BY m.thread_originator_guid""",(chat,*keys)))
+        # A Tapback may have been added or removed much later than its target.
+        # Use the part identifier as well as sender when applying removals.
+        for target,mine,kind,emoji in db.execute(f"""
+            SELECT m.associated_message_guid,m.is_from_me,m.associated_message_type,m.associated_message_emoji
+            FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
+            WHERE j.chat_id=? AND m.associated_message_type BETWEEN 2000 AND 3999
+              AND substr(m.associated_message_guid,instr(m.associated_message_guid,'/')+1) IN ({marks})
+            ORDER BY j.message_date,j.message_id""",(chat,*keys)):
+            code = kind % 1000
+            glyph = TAPBACKS[code] if code < len(TAPBACKS) else emoji
+            ident = (target,mine)
+            if kind < 3000 and glyph:
+                reactions[ident] = glyph
+            elif not glyph or reactions.get(ident) == glyph:
+                reactions.pop(ident,None)
+    badges = {}
+    for (target,_),glyph in reactions.items():
+        key = target.split("/")[-1]
+        badges[key] = badges.get(key,"") + glyph
+    return quotes,counts,badges
+
+
+def history(db, guid, limit=120, before=0, thread=0):
     match = PHONE.fullmatch(guid)
     if not match:
         return None
@@ -54,6 +121,13 @@ def history(db, guid, limit=120, before=0):
     limit = max(1,min(limit,2000))
     args = [chat]
     boundary = ""
+    if thread:
+        root = resolve_thread(db,chat,thread)
+        if not root or before:
+            return None
+        boundary = "AND (m.guid=? OR m.thread_originator_guid=?)"
+        args.extend([root,root])
+        limit = 2000
     if before:
         point = db.execute("SELECT message_date FROM chat_message_join WHERE chat_id=? AND message_id=?",
                            (chat,before)).fetchone()
@@ -70,19 +144,16 @@ def history(db, guid, limit=120, before=0):
         {boundary}
         ORDER BY j.message_date DESC,j.message_id DESC LIMIT ?
         """,(*args,limit+1)).fetchall()
-    reactions, by_id, turns = {}, {}, []
+    if thread and len(rows)>limit:
+        return None
+    by_id, counts, badges = related(db,chat,rows[:limit])
+    turns = []
     for row in reversed(rows[:limit]):
         rid,key,text,blob,mine,date,read,delivered,error,kind,target,emoji,parent,edited,retracted,files,sent = row
         if kind and 2000 <= kind < 4000:
-            target = (target or "").split("/")[-1]
-            code = kind % 1000
-            glyph = TAPBACKS[code] if code < len(TAPBACKS) else emoji
-            reactions[(target,mine)] = glyph if kind<3000 and glyph else ""
             continue
-        body = (text or plain_body(blob)).replace("\ufffc","").strip("\n")
+        body = message_text(text,blob,retracted)
         items = list(media(db,rid)) if files and not retracted else []
-        if retracted:
-            body = "Message unsent"
         if not body and not items:
             continue
         photos = [f["path"] for f in items if f["mime"].startswith("image/")]
@@ -94,19 +165,17 @@ def history(db, guid, limit=120, before=0):
         quoted = by_id.get(parent) if parent and parent != key else None
         native = dict(id=rid, outgoing=bool(mine), date=stamp(date), read=stamp(read) if mine else None,
                       delivery=delivery, edited=bool(edited and not retracted), files=others,
-                      reply=quoted[1] if quoted else ("Earlier message" if parent and parent!=key else None),
-                      replyRow=quoted[0] if quoted else None, badges="")
+                      reply=quoted[1] if quoted else ("Original unavailable" if parent and parent!=key else None),
+                      replyRow=quoted[0] if quoted else None, badges=badges.get(key,""),replies=counts.get(key,0))
         by_id[key] = (rid, (body or "Attachment")[:120])
-        turns.append((key,dict(question=body if mine else "",answer="" if mine else body,images=photos,
-                               native=native,userRow=rid if mine else None)))
-    for key,turn in turns:
-        turn["native"]["badges"] = "".join(reactions.get((key,i),"") for i in (0,1))
-    return dict(turns=[t for _,t in turns],lastRow=max((row[0] for row in rows),default=0),
+        turns.append(dict(question=body if mine else "",answer="" if mine else body,images=photos,
+                               native=native,userRow=rid if mine else None))
+    return dict(turns=turns,thread=thread,lastRow=max((row[0] for row in rows),default=0),
                 nativeChat=chat,recipient=match[1],more=len(rows)>limit,
                 cursor=rows[limit-1][0] if len(rows)>limit else None)
 
 
-def linked_history(link, home, limit, before=0):
+def linked_history(link, home, limit, before=0, thread=0):
     if not link or link.get("home") != home:
         return None
     path = Path.home()/"Library/Messages/chat.db"
@@ -114,6 +183,6 @@ def linked_history(link, home, limit, before=0):
         with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=0.25)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            return history(db,link["chat"],limit,before)
+            return history(db,link["chat"],limit,before,thread)
     except (OSError,sqlite3.Error,ValueError):
         return None

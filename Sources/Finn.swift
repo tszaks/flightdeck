@@ -264,6 +264,7 @@ struct NativeMessage: Decodable, Equatable {
     let badges: String
     let files: [File]
     var replyRow: Int? = nil
+    var replies: Int? = nil
 }
 
 struct ThreadHistory: Decodable {
@@ -287,6 +288,7 @@ struct ThreadHistory: Decodable {
     var recipient: String? = nil
     var more: Bool? = nil
     var cursor: Int? = nil
+    var thread: Int? = nil
 }
 
 protocol HomeSender {
@@ -327,7 +329,7 @@ extension Hermes: HomeSender {
 }
 
 protocol ThreadReader {
-    func history(_ session: String, limit: Int, before: Int, completion: @escaping (ThreadHistory?) -> Void)
+    func history(_ session: String, limit: Int, before: Int, thread: Int, completion: @escaping (ThreadHistory?) -> Void)
 }
 
 extension Hermes: ThreadReader {
@@ -335,9 +337,9 @@ extension Hermes: ThreadReader {
         history(session, limit:120, completion:completion)
     }
 
-    func history(_ session: String, limit: Int, before: Int = 0, completion: @escaping (ThreadHistory?) -> Void) {
+    func history(_ session: String, limit: Int, before: Int = 0, thread: Int = 0, completion: @escaping (ThreadHistory?) -> Void) {
         guard let script = Bundle.main.url(forResource:"controls", withExtension:"py"),
-              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session,"limit":String(limit),"before":String(before)])
+              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session,"limit":String(limit),"before":String(before),"thread":String(thread)])
         else { completion(nil); return }
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         var finished = false
@@ -447,5 +449,34 @@ extension Hermes {
             if last != working { last = working; await receive(working) }
             do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
         }
+    }
+}
+
+extension Hermes {
+    // An older page stays in place when a new message arrives. Ignore Tapbacks
+    // and delivery updates so they don't incorrectly signal unread messages.
+    static func nextNativeText(in database:URL,chat:Int,after:Int) async -> Int? {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return nil }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = """
+            SELECT m.rowid FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
+            WHERE j.chat_id=? AND j.message_id>? AND m.is_system_message=0 AND m.item_type=0
+            AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
+            ORDER BY j.message_id DESC LIMIT 1
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
+              sqlite3_bind_int64(statement,1,Int64(chat)) == SQLITE_OK,
+              sqlite3_bind_int64(statement,2,Int64(after)) == SQLITE_OK else { return nil }
+        while !Task.isCancelled {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_ROW { return Int(sqlite3_column_int64(statement,0)) }
+            sqlite3_reset(statement)
+            guard result == SQLITE_DONE || result == SQLITE_BUSY || result == SQLITE_LOCKED else { return nil }
+            do { try await Task.sleep(for:.milliseconds(150)) } catch { return nil }
+        }
+        return nil
     }
 }

@@ -115,6 +115,7 @@ struct LauncherView: View {
                 MessagesPreview(exchange:exchange,id:tool.id,model:model)
             } else if model.inConversation { Conversation(model: model).id(model.pageBoundary) }
             else if composing { Spacer(minLength: 0) }
+            if model.replies == nil {
             HStack(spacing: chat ? 8 : 18) {
                 if waiting {
                     FinnAvatar(image:model.local.chatAvatar)
@@ -182,6 +183,7 @@ struct LauncherView: View {
             }
             .padding(.horizontal,chat && !waiting ? 12 : 0).padding(.bottom,chat ? 12 : 0)
             .fixedSize(horizontal:false,vertical:true).layoutPriority(3)
+            }
             if !chat && (!model.fieldOnly || model.showsFirstLaunchHints) && !model.hasAttachment {
                 Divider().padding(.horizontal, 20)
             }
@@ -261,6 +263,7 @@ struct LauncherView: View {
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .task(id: model.watchingPast) { await model.watchPast() }
             .task(id: model.watchedSession) { await model.watchReplies() }
             .task(id: model.watchedSession) { await model.watchActivity() }
             .overlay { if dragActive && model.canAttach { RoundedRectangle(cornerRadius:25).strokeBorder(model.preferences.color,lineWidth:2).allowsHitTesting(false) } }
@@ -542,6 +545,12 @@ final class LauncherPanel: NSPanel {
         if event.type == .keyDown, model.voice != nil {
             if Int(event.keyCode) == kVK_Escape { model.voice?.cancel() }
             else if Int(event.keyCode) == kVK_Return { model.voice?.finish() }
+            return
+        }
+        if event.type == .keyDown && model.replies != nil {
+            if Int(event.keyCode) == kVK_Escape { model.back() }
+            else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "m" { model.openMessages() }
+            else { super.sendEvent(event) }
             return
         }
         if event.type == .keyDown && pickingFile {

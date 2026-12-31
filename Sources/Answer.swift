@@ -507,7 +507,37 @@ struct Conversation: View {
         position.scrollTo(edge: .bottom)
     }
 
+    private func replyView(_ thread:Model.ReplyThread) -> some View {
+        VStack(spacing:8) {
+            HStack {
+                Button { model.closeReplies() } label: { Label("Conversation",systemImage:"chevron.left") }
+                Spacer()
+                Text("Replies").fontWeight(.medium)
+                Spacer()
+                if model.hasNewMessages {
+                    Button("Latest") {
+                        model.closeReplies()
+                        model.newerMessages(latest:true)
+                    }
+                } else {
+                    Button("Open Messages") { model.openMessages() }
+                }
+            }.foregroundStyle(.secondary).buttonStyle(.plain).padding(.horizontal,20).padding(.top,16)
+            Divider().padding(.horizontal,18)
+            ScrollView {
+                LazyVStack(spacing:10) {
+                    ForEach(thread.items) { item in exchange(item,current:false) }
+                }.padding(.horizontal,20).padding(.vertical,10)
+            }
+        }
+    }
+
     var body: some View {
+        if let thread = model.replies { replyView(thread) }
+        else { conversationBody }
+    }
+
+    private var conversationBody: some View {
         ScrollView {
             // The live exchange changes height while streaming. Keep it out of
             // lazy layout estimation and virtualize only completed history.
@@ -614,7 +644,12 @@ struct Conversation: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if !following && bottomFade {
+            if model.pageBoundary != 0 && model.hasNewMessages {
+                Button { model.newerMessages(latest:true) } label: {
+                    Label("New messages",systemImage:"arrow.down").padding(.horizontal,12).padding(.vertical,7)
+                        .background(.regularMaterial,in:Capsule())
+                }.buttonStyle(.plain).padding(.bottom,6)
+            } else if !following && bottomFade {
                 Button {
                     withAnimation(reduced ? nil : .easeOut(duration: 0.18)) { goToEnd() }
                 } label: {
@@ -629,9 +664,9 @@ struct Conversation: View {
         let incoming = turn.native?.outgoing == false
         let side: Alignment = incoming ? .leading : .trailing
         return VStack(alignment: .leading, spacing: turn.native == nil ? 10 : 4) {
-            if let reply = turn.native?.reply {
+            if model.replies == nil, let reply = turn.native?.reply {
                 Button {
-                    if let row = turn.native?.replyRow { model.jumpToReply(row) }
+                    if turn.native?.replyRow != nil { model.showReplies(turn) }
                     else { model.openMessages() }
                 } label: {
                     Text(verbatim:reply).font(.callout).lineLimit(2)
@@ -739,6 +774,10 @@ struct Conversation: View {
             }
             if let native = turn.native {
                 HStack(spacing:5) {
+                    if model.replies == nil, let count = native.replies, count > 0 {
+                        Button(count == 1 ? "1 Reply" : "\(count) Replies") { model.showReplies(turn) }
+                            .buttonStyle(.link)
+                    }
                     if native.edited { Text("Edited") }
                     if native.delivery == "Not delivered" {
                         Text("Not delivered").foregroundStyle(.red)

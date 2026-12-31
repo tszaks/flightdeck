@@ -101,6 +101,18 @@ extension Tests {
         exec("UPDATE sessions SET turn_started_at=NULL")
         RunLoop.main.run(until:Date().addingTimeInterval(0.4))
         check(activity == [false,true,false], "work indicator clears when Finn finishes")
+        exec("ALTER TABLE message ADD COLUMN associated_message_type INTEGER DEFAULT 0")
+        var received: Int?
+        let reader = Task { @MainActor in
+            received = await Hermes.nextNativeText(in:file,chat:1,after:1)
+        }
+        defer { reader.cancel() }
+        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,2006); INSERT INTO chat_message_join VALUES(1,3,30)")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        check(received == nil,"history indicator ignores reactions and another chat")
+        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0); INSERT INTO chat_message_join VALUES(1,4,40)")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        check(received == 4,"a new message is detected without changing pages")
         check(Results.messageLinks("Read https://example.org and file:///secret").count == 1, "web-only native links")
         let k = Keyboard()
         let desk = Desk(k.model)
@@ -597,7 +609,7 @@ extension Tests {
         desk.local.messagesReader = { _ in }
         func item(_ n: Int, _ text: String, outgoing:Bool, reply:String? = nil) -> ThreadHistory.Turn {
             let data = NativeMessage(id:n,outgoing:outgoing,date:Double(n),read:outgoing ? 1800000000 : nil,
-                delivery:outgoing ? "Read" : nil,edited:false,reply:reply,badges:n==1 ? "👋" : "",files:[])
+                delivery:outgoing ? "Read" : nil,edited:false,reply:reply,badges:n==1 ? "👋" : "",files:[],replyRow:reply == nil ? nil : 1,replies:n==1 ? 2 : nil)
             return .init(question:outgoing ? text : "",answer:outgoing ? "" : text,pair:nil,
                          userRow:outgoing ? n : nil,native:data)
         }
@@ -616,6 +628,32 @@ extension Tests {
         m.restoreThread("dm")
         check(m.answerID == id && m.query.contains("\n"),"refresh keeps bubble identity and multiline draft")
         try Proof.render(m,"native-conversation",height:440)
+        var replyCallback: ((ThreadHistory?) -> Void)?
+        k.finn.readReplies = { _, callback in replyCallback = callback }
+        let source = m.transcript[0]
+        let messages = ThreadHistory(session:"dm",source:"photon",
+            turns:[item(1,"Ready?",outgoing:true),item(2,"Yep",outgoing:false),
+                   item(6,"On my way.",outgoing:true)],imessage:true,nativeChat:1,
+                   recipient:"+10000000001",thread:1)
+        m.answerOffset = 32
+        m.showReplies(source)
+        replyCallback?(messages)
+        check(m.replies?.items.count == 3 && m.watchedSession == nil,"open exact thread")
+        check(m.height < 340 && m.watchingPast == 1,"short thread fits contents and watches incoming messages")
+        try Proof.render(m,"inline-replies")
+        m.enter()
+        m.ask()
+        check(k.finn.homeSends.isEmpty && m.query.contains("five"), "reading replies never sends a draft")
+        m.back()
+        check(m.replies == nil && m.answerOffset == 32 && m.query.contains("five"),"Escape returns to draft and scroll position")
+        m.showReplies(source)
+        let staleReply = replyCallback
+        m.showReplies(m.transcript[1])
+        staleReply?(messages)
+        check(m.replies == nil,"ignore stale reply lookup")
+        replyCallback?(messages)
+        check(m.replies == nil,"ignore reply from wrong anchor")
+        m.warning = ""
         k.finn.readPage = { boundary in
             guard boundary == 1 else { return nil }
             return ThreadHistory(session:"dm",source:"photon",turns:[item(0,"Earlier",outgoing:false)],

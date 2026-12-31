@@ -70,3 +70,37 @@ class NativeHistory(unittest.TestCase):
         self.assertEqual([r['question'] for r in earlier['turns']],['hi'])
         self.assertFalse(earlier['more'])
         self.assertIsNone(history(self.db,guid,2,3))
+
+    def test_reply_and_tapback_cross_pages(self):
+        from native_messages import history
+        guid = 'any;-;+10000000001'
+        recent = history(self.db,guid,2)
+        self.assertEqual(recent['turns'][0]['native']['reply'],'hi')
+        self.assertEqual(recent['turns'][0]['native']['replyRow'],1)
+        previous = history(self.db,guid,2,recent['cursor'])
+        self.assertEqual(previous['turns'][0]['native']['badges'],'👋')
+        self.assertEqual(previous['turns'][0]['native']['replies'],1)
+        self.db.execute("UPDATE message SET associated_message_type=3006 WHERE guid='d'")
+        self.assertEqual(history(self.db,guid,2,recent['cursor'])['turns'][0]['native']['badges'],'')
+
+    def test_thread_shows_root_and_replies_only(self):
+        from native_messages import history
+        guid = 'any;-;+10000000001'
+        self.db.execute("UPDATE message SET thread_originator_guid='a' WHERE guid='c'")
+        self.db.execute("INSERT INTO message VALUES ('e','second',NULL,1,500,0,1,0,0,NULL,NULL,'a',0,0,0,0,0,1)")
+        self.db.execute('INSERT INTO chat_message_join VALUES (1,5,500)')
+        for anchor in (1,2,5):
+            rows = history(self.db,guid,thread=anchor)['turns']
+            self.assertEqual([r['native']['id'] for r in rows],[1,2,5])
+            self.assertEqual(rows[0]['native']['replies'],2)
+        self.assertIsNone(history(self.db,guid,thread=3))
+        self.assertIsNone(history(self.db,guid,thread=4))
+        self.db.execute("UPDATE message SET date_retracted=600 WHERE guid='a'")
+        self.assertEqual(history(self.db,guid,2)['turns'][-1]['native']['reply'],'Message unsent')
+        self.assertNotIn("'hi'",str(history(self.db,guid,thread=2)))
+
+    def test_cross_chat_parent_never_disclosed(self):
+        from native_messages import history
+        self.db.execute("UPDATE message SET thread_originator_guid='c' WHERE guid='b'")
+        self.assertNotIn("private",str(self.history()))
+        self.assertIsNone(history(self.db,'any;-;+10000000001',thread=2))

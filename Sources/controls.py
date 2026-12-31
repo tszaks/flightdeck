@@ -627,7 +627,7 @@ def send_imessage(request):
         message_exchange(db, request, link, configured_home(), apple_send)
 
 
-def read_thread(sid, limit=120, before=0):
+def read_thread(sid, limit=120, before=0, thread=0):
     import sqlite3
     from contextlib import closing
     path = Path.home() / ".hermes/profiles/finn/state.db"
@@ -642,10 +642,10 @@ def read_thread(sid, limit=120, before=0):
             if active and link and link.get("home") == home:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 from native_messages import linked_history
-                data = linked_history(link, home, int(limit), int(before))
+                data = linked_history(link, home, int(limit), int(before), int(thread))
                 if data:
                     data.update(session=active,source="photon")
-            if not data:
+            if not data and not int(thread):
                 data = thread_history(db, active, home, recent_messages(), native_only=bool(link))
             if data:
                 data["imessage"] = bool(link)
@@ -685,7 +685,7 @@ async def main():
             emit(type="result", exit_code=4, text="Couldn’t confirm delivery. Check Messages before retrying.")
         return
     if request.get("operation") == "thread-history":
-        read_thread(request["session"],request.get("limit",120),request.get("before",0))
+        read_thread(request["session"],request.get("limit",120),request.get("before",0),request.get("thread",0))
         return
     if request.get("operation") == "messages-preview":
         read_messages()
