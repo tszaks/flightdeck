@@ -5,6 +5,7 @@ struct BubbleIdentity: Equatable {
     let body: String
     let outgoing: Bool
     let minute: String
+    var attachment = false
 
     init(_ body:String, _ outgoing:Bool, _ minute:String) {
         self.body = body
@@ -20,6 +21,16 @@ struct BubbleIdentity: Equatable {
         self.init(text, message.outgoing, Date(timeIntervalSince1970:stamp).formatted(date:.omitted,time:.shortened))
     }
 
+    init?(attachment url:URL, turn:ConversationTurn) {
+        guard let message = turn.native, message.id > 0, message.retracted != true,
+              message.delivery != "Scheduled", let stamp = message.date,
+              url.isFileURL, !url.pathExtension.isEmpty,
+              turn.attachmentURLs.contains(url) else { return nil }
+        self.init(url.lastPathComponent,message.outgoing,
+                  Date(timeIntervalSince1970:stamp).formatted(date:.omitted,time:.shortened))
+        attachment = true
+    }
+
     static func match(_ target:Int, history:[Self], visible:[Self]) -> Int? {
         guard history.indices.contains(target) else { return nil }
         let wanted = history[target]
@@ -30,7 +41,7 @@ struct BubbleIdentity: Equatable {
             let a = target + direction, b = index + direction
             guard history.indices.contains(a), visible.indices.contains(b) else { continue }
             let neighbor = history[a]
-            if neighbor == visible[b], neighbor.body.count >= 12,
+            if neighbor == visible[b], !neighbor.attachment, neighbor.body.count >= 12,
                history.filter({$0 == neighbor}).count == 1, visible.filter({$0 == neighbor}).count == 1 {
                 return index
             }
@@ -39,7 +50,45 @@ struct BubbleIdentity: Equatable {
     }
 }
 
+extension ConversationTurn {
+    func attachmentURL(_ part:NativeMessage.Part) -> URL? {
+        if let i = part.photo, images.indices.contains(i) { return images[i] }
+        if let i = part.file, let files = native?.files, files.indices.contains(i),
+           let path = files[i].path { return URL(fileURLWithPath:path) }
+        return nil
+    }
+    var attachmentURLs: [URL] { mediaParts.compactMap(attachmentURL) }
+}
+
+struct AttachmentTarget {
+    let url: URL
+    let standalone: Bool
+
+    func describedFilename(_ description:String?,sender:String,time:String) -> String? {
+        guard standalone, let description else { return nil }
+        let name = url.lastPathComponent
+        let head = sender + ", " + name + ", "
+        guard description.hasPrefix(head) else { return nil }
+        let detail = String(description.dropFirst(head.count))
+        return [time,"1 image, " + time,"1 file, " + time,"1 attachment, " + time].contains(detail) ? name : nil
+    }
+
+    // A web preview can also expose an image and a Tapback command. A link
+    // requires the exact local URL, never just a title that looks like a file.
+    func matches(location:URL?, filename:String?, link:Bool) -> Bool {
+        if let location {
+            guard location.isFileURL, location.host?.isEmpty != false,
+                  location.standardizedFileURL.path == url.standardizedFileURL.path else { return false }
+            return filename == nil || filename == url.lastPathComponent || filename == url.path
+        }
+        return standalone && !link && (filename == url.lastPathComponent || filename == url.path)
+    }
+}
+
 enum MessageAction: Equatable {
+    var isReaction: Bool {
+        switch self { case .tapback, .emoji: return true; default: return false }
+    }
     case tapback(String), reply, edit, undoSend, emoji, sendLater
     static let native = ["❤️":"Heart","👍":"Thumbs up","👎":"Thumbs down","😂":"Ha ha!","‼️":"Exclamation mark","❓":"Question mark"]
     func resolve(_ offered:[String]) -> String? {
@@ -82,6 +131,7 @@ enum MessagesAccessibility {
         let recipient: String
         var draft: String? = nil
         var submitReply = false
+        var attachment: AttachmentTarget? = nil
     }
     private static func string(_ element:AXUIElement,_ key:String) -> String? {
         Accessibility.value(element,key) as? String
@@ -121,11 +171,11 @@ enum MessagesAccessibility {
         let content = nodes(window,depth:10)
         let transcripts = content.filter { string($0,kAXIdentifierAttribute) == "TranscriptCollectionView" }
         guard transcripts.count == 1, let transcript = transcripts.first else { return nil }
-        let (rows,controls) = visible(transcript,title:title)
+        let (rows,controls) = visible(transcript,title:title,attachment:request.attachment)
         guard let index = BubbleIdentity.match(request.target,history:request.history,visible:rows) else { return nil }
         return controls[index]
     }
-    private static func visible(_ transcript:AXUIElement,title:String) -> (rows:[BubbleIdentity],controls:[AXUIElement]) {
+    private static func visible(_ transcript:AXUIElement,title:String,attachment:AttachmentTarget? = nil) -> (rows:[BubbleIdentity],controls:[AXUIElement]) {
         var rows = [BubbleIdentity](), controls = [AXUIElement]()
         for cell in children(transcript).prefix(100) {
             let subtree = nodes(cell,depth:5)
@@ -139,6 +189,29 @@ enum MessagesAccessibility {
             guard senders.count == 1, let mine = senders.first,
                   times.count == 1, let time = times.first else { continue }
             let texts = subtree.filter { string($0,kAXIdentifierAttribute) == "CKBalloonTextView" }
+            if let attachment {
+                let requiresURL = !texts.isEmpty || subtree.contains { string($0,kAXRoleAttribute) == "AXLink" }
+                let matches = subtree.filter { node in
+                    let role = string(node,kAXRoleAttribute)
+                    guard role == kAXImageRole || string(node,kAXIdentifierAttribute) == "Sticker" else { return false }
+                    let raw = Accessibility.value(node,kAXURLAttribute)
+                    let url = (raw as? URL) ?? (raw as? String).flatMap { URL(string:$0) }
+                    guard raw == nil || url != nil else { return false }
+                    let name = string(node,"AXFilename") ?? attachment.describedFilename(
+                        string(node,kAXDescriptionAttribute),sender:mine ? "Your iMessage" : title,time:time)
+                    guard attachment.matches(location:url,filename:name,link:requiresURL) else { return false }
+                    let actions = commands(node).offered
+                    return actions.contains("Add Emoji as Tapback") || actions.contains("Heart")
+                }
+                if matches.count > 1 { return ([],[]) }
+                if let match = matches.first {
+                    var identity = BubbleIdentity(attachment.url.lastPathComponent,mine,time)
+                    identity.attachment = true
+                    rows.append(identity)
+                    controls.append(match)
+                    continue
+                }
+            }
             guard texts.count == 1, let control = texts.first,
                   let body = string(control,kAXValueAttribute), !body.isEmpty else { continue }
             rows.append(BubbleIdentity(body,mine,time))
@@ -405,6 +478,9 @@ enum MessagesAccessibility {
               !["AXPress","AXShowMenu","AXCancel","AXConfirm","AXDelete"].contains(names[i]) else { return .unavailable }
         guard let current = locate(request), CFEqual(target,current), request.action.allowed(on:request.item,now:Date())
         else { return .noTarget }
+        let verified = commands(current)
+        guard request.action.resolve(verified.offered) == choice,
+              let j = verified.offered.firstIndex(of:choice), verified.names[j] == names[i] else { return .unavailable }
         guard AXUIElementPerformAction(current,names[i] as CFString) == .success else { return .unknown }
         if request.action == .edit || request.action == .emoji,
            let window = linkedWindow(request) {
@@ -430,19 +506,41 @@ extension Model {
         nativeAction(.sendLater,turn:last,draft:draft)
     }
 
-    func nativeAction(_ action:MessageAction, turn:ConversationTurn, draft:String? = nil, submitReply:Bool = false) {
+    func nativeAction(_ action:MessageAction, turn:ConversationTurn, draft:String? = nil, submitReply:Bool = false,
+                      attachmentURL:URL? = nil) {
         guard viaMessages, nativeChat != nil, let item = turn.native, let address = linkedAddress,
               !performingNativeAction else { return }
         guard action.allowed(on:item,now:Date()) else {
             attachmentError("This message is no longer eligible for that action.")
             return
         }
-        let identities = (transcript + [currentExchange]).compactMap { entry in
-            BubbleIdentity(entry).map { (entry.id, entry.native?.id, $0) }
+        let standalone = turn.mediaParts.count == 1 && turn.question.isEmpty && turn.answer.isEmpty
+        let selected = attachmentURL ?? (action.isReaction && standalone ? turn.attachmentURLs.first : nil)
+        let attachment = selected.map { AttachmentTarget(url:$0,standalone:standalone) }
+        if let selected {
+            guard action.isReaction, BubbleIdentity(attachment:selected,turn:turn) != nil else { return }
+        }
+        let timeline = transcript + [currentExchange]
+        let identities = timeline.compactMap { entry -> (UUID,Int?,BubbleIdentity)? in
+            if let selected, let url = entry.attachmentURLs.first(where:{ $0.lastPathComponent == selected.lastPathComponent }),
+               let identity = BubbleIdentity(attachment:url,turn:entry) {
+                return (entry.id,entry.native?.id,identity)
+            }
+            return BubbleIdentity(entry).map { (entry.id,entry.native?.id,$0) }
         }
         guard let index = identities.firstIndex(where:{ $0.0 == turn.id && $0.1 == item.id }),
               let app = messagesApplication()
         else { attachmentError("Open Finn’s conversation in Messages first."); return }
+        if let selected {
+            guard let current = timeline.first(where:{ $0.id == turn.id && $0.native?.id == item.id }),
+                  current.mediaParts == turn.mediaParts,
+                  current.attachmentURLs.filter({ $0 == selected }).count == 1,
+                  identities[index].2 == BubbleIdentity(attachment:selected,turn:turn),
+                  identities.filter({ $0.2 == identities[index].2 }).count == 1 else {
+                attachmentError("Can’t verify this attachment. Check it in Messages.")
+                return
+            }
+        }
         let receipt = action == .reply ? replyAttempt(for:turn,draft:draft) : nil
         if action == .reply, draft != nil {
             guard receipt != nil, identities[index].2 == BubbleIdentity(turn) else {
@@ -451,7 +549,8 @@ extension Model {
             }
         }
         let target = MessagesAccessibility.Target(app:app,target:index,history:identities.map { $0.2 },
-            action:action,item:item,recipient:address,draft:draft,submitReply:submitReply && receipt != nil)
+            action:action,item:item,recipient:address,draft:draft,submitReply:submitReply && receipt != nil,
+            attachment:attachment)
         transferringSchedule = action == .sendLater
         performingNativeAction = true
         let nativeChatID = nativeChat
@@ -491,7 +590,9 @@ extension Model {
                 case .readOnly: self.attachmentError("Messages won’t accept the draft. Finish in Messages.")
                 case .occupied: self.attachmentError("Finish the existing draft in Messages first.")
                 case .permission: self.attachmentError("Allow Accessibility for Flightdeck in System Settings.")
-                case .noTarget: self.attachmentError("Can’t verify that bubble. Open Finn in Messages and scroll to it.")
+                case .noTarget:
+                    self.attachmentError(attachment == nil ? "Can’t verify that bubble. Open Finn in Messages and scroll to it."
+                        : "Can’t verify this attachment. Press ⌘M to react in Messages.")
                 case .unavailable: self.attachmentError("Messages doesn’t offer that action on this bubble.")
                 case .unknown:
                     if action == .edit && draft != nil { self.editUnconfirmed() }

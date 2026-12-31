@@ -290,6 +290,95 @@ private struct TapbackBadge: View {
     }
 }
 
+private struct MessageAttachment: View {
+    @ObservedObject var model: Model
+    let turn: ConversationTurn
+    let part: NativeMessage.Part
+    @State private var choosing = false
+
+    private var url: URL? { turn.attachmentURL(part) }
+    private var canReact: Bool {
+        guard let url, model.canOpenMessages, !model.performingNativeAction else { return false }
+        return BubbleIdentity(attachment:url,turn:turn) != nil
+    }
+    private func preview() {
+        guard let url else { return }
+        model.preview = url
+        model.resize()
+    }
+    private func react(_ action:MessageAction) {
+        choosing = false
+        guard canReact, let url else { return }
+        model.nativeAction(action,turn:turn,attachmentURL:url)
+    }
+
+    @ViewBuilder private var thumbnail: some View {
+        if part.photo != nil {
+            if let url { Thumbnail(url:url,fit:true,radius:16).accessibilityLabel("Photo") }
+            else { Label("Photo unavailable",systemImage:"photo").foregroundStyle(.secondary) }
+        } else if let index = part.file, let files = turn.native?.files, files.indices.contains(index) {
+            let file = files[index]
+            Label(file.name,systemImage:file.mime.hasPrefix("video/") ? "play.circle" :
+                  file.mime.hasPrefix("audio/") ? "waveform" : "doc")
+                .lineLimit(1).truncationMode(.middle).padding(12)
+                .background(.primary.opacity(0.09),in:RoundedRectangle(cornerRadius:15))
+        }
+    }
+
+    var body: some View {
+        let incoming = turn.native?.outgoing == false
+        Group {
+            if canReact {
+                thumbnail.contentShape(Rectangle())
+                    .gesture(TapGesture(count:2).exclusively(before:TapGesture()).onEnded { tap in
+                        switch tap {
+                        case .first: choosing = true
+                        case .second: preview()
+                        }
+                    })
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { preview() }
+                    .accessibilityAction(named:"Tapback") { choosing = true }
+            } else {
+                Button(action:preview) { thumbnail }.buttonStyle(.plain).disabled(url == nil)
+            }
+        }
+        .overlay(alignment:incoming ? .topTrailing : .topLeading) {
+            if !part.badges.isEmpty {
+                Button {
+                    if canReact { choosing = true } else { model.openMessages() }
+                } label: { TapbackBadge(glyphs:part.badges) }
+                .buttonStyle(.plain).offset(x:incoming ? 6 : -6,y:-12)
+                .help(canReact ? "Tapback" : "View reactions in Messages")
+            }
+        }
+        .contextMenu {
+            if url != nil { Button("Quick Look",action:preview) }
+            if canReact {
+                Menu("Tapback") {
+                    ForEach(Model.tapbacks,id:\.self) { glyph in
+                        Button(glyph) { react(.tapback(glyph)) }
+                    }
+                    Button("More Emoji in Messages…") { react(.emoji) }
+                }
+            }
+            if model.canOpenMessages { Button("Open Conversation in Messages") { model.openMessages() } }
+        }
+        .popover(isPresented:$choosing,arrowEdge:.top) {
+            HStack(spacing:3) {
+                ForEach(Model.tapbacks,id:\.self) { glyph in
+                    Button { react(.tapback(glyph)) } label: {
+                        Text(glyph).font(.system(size:20)).frame(width:36,height:36)
+                    }.buttonStyle(.plain).help("React")
+                }
+                Button { react(.emoji) } label: {
+                    Image(systemName:"face.smiling").frame(width:32,height:36)
+                }.buttonStyle(.plain).help("More Emoji in Messages")
+            }.padding(6)
+        }
+    }
+}
+
 private struct BubbleText: View {
     let turn: ConversationTurn
     let outgoing: Bool
@@ -730,37 +819,8 @@ struct Conversation: View {
                     FinnAvatar(image:model.local.chatAvatar).opacity(visible ? 1 : 0)
                         .accessibilityHidden(!visible)
                 }
-                Group {
-                    if let index = part.photo, turn.images.indices.contains(index) {
-                        if let url = turn.images[index] {
-                            Button {
-                                model.preview = url
-                                model.resize()
-                            } label: {
-                                Thumbnail(url:url,fit:true,radius:16)
-                            }.buttonStyle(.plain).accessibilityLabel("Preview photo")
-                        } else {
-                            Label("Photo unavailable",systemImage:"photo").foregroundStyle(.secondary)
-                        }
-                    } else if let index = part.file, let files = turn.native?.files, files.indices.contains(index) {
-                        let file = files[index]
-                        Button {
-                            if let path = file.path { model.preview = URL(fileURLWithPath:path); model.resize() }
-                        } label: {
-                            Label(file.name,systemImage:file.mime.hasPrefix("video/") ? "play.circle" :
-                                  file.mime.hasPrefix("audio/") ? "waveform" : "doc")
-                                .lineLimit(1).truncationMode(.middle).padding(12)
-                                .background(.primary.opacity(0.09),in:RoundedRectangle(cornerRadius:15))
-                        }.buttonStyle(.plain).disabled(file.path == nil)
-                    }
-                }
-                .overlay(alignment:incoming ? .topTrailing : .topLeading) {
-                    if !part.badges.isEmpty {
-                        Button { model.openMessages() } label: { TapbackBadge(glyphs:part.badges) }
-                            .buttonStyle(.plain).offset(x:incoming ? 6 : -6,y:-12)
-                            .help("View reactions in Messages")
-                    }
-                }
+                MessageAttachment(model:model,turn:turn,part:part)
+                    .id(turn.attachmentURL(part))
                 .frame(width:part.photo == nil ? nil : min(310,model.bubbleWidth),
                        height:part.photo == nil ? nil : 180,alignment:side)
                 .padding(.top,part.badges.isEmpty ? 0 : 12)

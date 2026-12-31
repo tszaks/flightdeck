@@ -87,6 +87,59 @@ extension Tests {
         check(thread.notice.contains("verify that bubble") && !thread.performingNativeAction,
               "unverified target reports failure, never sends to the conversation")
         check(fake.questions.isEmpty && fake.homeSends.isEmpty && fake.replies.isEmpty,"no fallback message on refusal")
+        let photo = "/fixture/one/Example.jpg"
+        fake.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                .init(question:"Here is the photo",answer:"",pair:nil,native:message(30)),
+                .init(question:"",answer:"",pair:nil,images:[photo],native:message(20))
+            ],imessage:true,nativeChat:2,recipient:"+10000000001"))
+        }
+        thread.restoreThread("dm")
+        thread.performMessageAction = { request in
+            guard request.action == .tapback("👍"), request.target == 1,
+                  request.history.last?.body == "Example.jpg" else { return .unknown }
+            return .invoked
+        }
+        thread.warning = ""
+        thread.nativeAction(.tapback("👍"),turn:thread.currentExchange)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(thread.notice.isEmpty,"uncaptioned photo reaches the native Tapback action")
+        check(fake.homeSends.isEmpty,"photo reaction never sends a text")
+        let fileURL = URL(fileURLWithPath:photo)
+        let targetPhoto = AttachmentTarget(url:fileURL,standalone:true)
+        check(targetPhoto.matches(location:nil,filename:"Example.jpg",link:false),"standalone filename match")
+        check(!targetPhoto.matches(location:nil,filename:"Example.jpg",link:true),"exclude web preview with matching filename")
+        check(!targetPhoto.matches(location:URL(fileURLWithPath:"/fixture/two/Example.jpg"),filename:"Example.jpg",link:false),
+              "different path wins over matching name")
+        check(!targetPhoto.matches(location:URL(string:"https://example.org/Example.jpg"),filename:"Example.jpg",link:true),
+              "remote link with matching name is not the attachment")
+        check(targetPhoto.describedFilename("Finn, Example.jpg, 1 image, 4:20 PM",sender:"Finn",time:"4:20 PM") == "Example.jpg",
+              "exact file descriptor")
+        check(targetPhoto.describedFilename("Finn, Example.jpg, example.org, 1 image, 4:20 PM",sender:"Finn",time:"4:20 PM") == nil,
+              "web preview with filename title rejected")
+        check(targetPhoto.describedFilename("Finn, 1 image, 4:20 PM",sender:"Finn",time:"4:20 PM") == nil,
+              "generic image label never authorizes a reaction")
+        let album = AttachmentTarget(url:fileURL,standalone:false)
+        check(!album.matches(location:nil,filename:"Example.jpg",link:false) &&
+              album.matches(location:fileURL,filename:nil,link:true),"album item requires exact file URL")
+        let photoIdentity = BubbleIdentity(attachment:fileURL,turn:thread.currentExchange)!
+        let anchorPhoto = [anchor,photoIdentity]
+        check(BubbleIdentity.match(1,history:anchorPhoto,visible:anchorPhoto) == 1,"verified adjacent text authorizes media")
+        check(BubbleIdentity.match(1,history:anchorPhoto,visible:[anchor,photoIdentity,photoIdentity]) == nil,
+              "repeated photo refused")
+        check(BubbleIdentity.match(1,history:anchorPhoto,visible:[anchor,.init("Example.jpg",true,photoIdentity.minute)]) == nil,
+              "a text filename cannot receive a photo reaction")
+        let oldPhoto = thread.currentExchange
+        fake.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                .init(question:"Here is the photo",answer:"",pair:nil,native:message(30)),
+                .init(question:"",answer:"",pair:nil,images:["/fixture/two/Example.jpg"],native:message(20))
+            ],imessage:true,nativeChat:2,recipient:"+10000000001"))
+        }
+        thread.restoreThread("dm")
+        thread.nativeAction(.tapback("👍"),turn:oldPhoto,attachmentURL:fileURL)
+        check(!thread.performingNativeAction && thread.notice.contains("verify this attachment"),
+              "changed attachment with identical filename cannot receive an old action")
         let later = "Tomorrow morning 🌤️\nSecond line"
         func schedule(_ value:String?, _ placeholder:String = "Send Later", close:Bool = true, pickers:Int = 2) -> Bool {
             ScheduleContext.matches(placeholder:placeholder,close:close,pickers:pickers,value:value,expected:later)
