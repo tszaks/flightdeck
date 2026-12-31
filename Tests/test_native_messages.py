@@ -38,6 +38,37 @@ class NativeHistory(unittest.TestCase):
         from native_messages import history
         self.assertIsNone(history(self.db,'any;-;+10000000001',before=2).get("nativeSnapshot"))
 
+    def test_deferred_photo_and_missing_join(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        self.db.executescript("""
+            CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            UPDATE message SET cache_has_attachments=1,text=NULL WHERE rowid=2;
+        """)
+        with TemporaryDirectory(dir=".build") as folder, patch.object(Path,"home",return_value=Path(folder).resolve()):
+            photo = Path.home() / "Library/Messages/Attachments/aa/sample.jpg"
+            photo.parent.mkdir(parents=True)
+            pending = self.history()
+            self.assertEqual(pending["mediaWatch"][0]["message"],2)
+            self.assertEqual(pending["mediaWatch"][0]["records"],[])
+            self.db.execute("INSERT INTO attachment VALUES(?, 'image/jpeg',0,1,3)",(str(photo),))
+            self.db.execute("INSERT INTO message_attachment_join VALUES(2,1)")
+            pending = self.history()
+            self.assertEqual(pending["turns"][-1]["images"],[None])
+            self.assertEqual(pending["mediaWatch"][0]["pending"],{str(photo):3})
+            photo.write_bytes(b"a")
+            self.assertEqual(self.history()["turns"][-1]["images"],[None])
+            photo.write_bytes(b"abc")
+            loaded = self.history()
+            self.assertEqual(loaded["turns"][-1]["images"],[str(photo)])
+            self.assertEqual(loaded["mediaWatch"][0]["pending"],{})
+            self.db.execute("UPDATE attachment SET filename='/outside/private.jpg'")
+            self.assertEqual(self.history()["mediaWatch"][0]["pending"],{})
+            self.db.execute("UPDATE message SET date_retracted=1 WHERE rowid=2")
+            self.assertEqual(self.history()["mediaWatch"],[])
+
     def test_read_only_identity_and_status(self):
         self.db.execute('pragma query_only=on')
         rows = self.history()['turns']

@@ -203,6 +203,44 @@ extension Tests {
         RunLoop.main.run(until:Date().addingTimeInterval(0.4))
         pageWatcher.cancel()
         check(olderEdited,"edits to visible bubbles beyond the newest 32 arrive live")
+        exec("""
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            CREATE TABLE attachment(transfer_state,total_bytes,filename,mime_type,hide_attachment);
+            INSERT INTO attachment VALUES(1,3,'a.jpg','image/jpeg',0);
+            """)
+        var mediaChanged = false
+        let joining = Task { @MainActor in
+            mediaChanged = await MediaWatch.changed(in:file,chat:1,watches:[.init(message:4,records:[],pending:[:])])
+        }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.15))
+        exec("INSERT INTO message_attachment_join VALUES(2,1)")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.4))
+        check(!mediaChanged,"ignore attachment activity in another chat")
+        exec("INSERT INTO message_attachment_join VALUES(4,1)")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.55))
+        joining.cancel()
+        check(mediaChanged,"attachment joined after the text arrives")
+        let folder = root.appendingPathComponent("Attachments")
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        let photo = folder.appendingPathComponent("a.jpg")
+        try Data().write(to:photo)
+        let other = root.appendingPathComponent("other.jpg")
+        try Data([1]).write(to:other)
+        mediaChanged = false
+        let download = Task { @MainActor in
+            mediaChanged = await MediaWatch.changed(in:file,chat:1,watches:[
+                .init(message:4,records:[1,1,3,5,10],pending:[photo.path:3,other.path:1])
+            ])
+        }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.42))
+        check(!mediaChanged,"ignore empty placeholders and files outside the attachment root")
+        try Data([1]).write(to:photo)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.42))
+        check(!mediaChanged,"a partial photo must not replace its placeholder")
+        try Data([1,2,3]).write(to:photo)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.55))
+        download.cancel()
+        check(mediaChanged,"photo available without another database commit")
         check(Results.messageLinks("Read https://example.org and file:///secret").count == 1, "web-only native links")
         let k = Keyboard()
         let desk = Desk(k.model)

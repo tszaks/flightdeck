@@ -286,6 +286,7 @@ struct ThreadHistory: Decodable {
     var pendingRow: Int? = nil
     var lastRow: Int? = nil
     var nativeSnapshot: [Int64]? = nil
+    var mediaWatch: [MediaWatch]? = nil
     var nativeChat: Int? = nil
     var recipient: String? = nil
     var more: Bool? = nil
@@ -543,5 +544,66 @@ extension Hermes: VersionReader {
                 receive(code == 0 ? try? JSONDecoder().decode(MessageVersions.self,from:Data(value.utf8)) : nil)
             }
         } catch { receive(nil) }
+    }
+}
+
+// Only watch attachments that the linked history reader identified on this page.
+struct MediaWatch: Decodable, Equatable {
+    let message: Int64
+    let records: [Int64]
+    let pending: [String:Int64]
+
+    static func changed(in database:URL, chat:Int, watches:[Self]) async -> Bool {
+        guard !watches.isEmpty else { return false }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return false }
+        sqlite3_busy_timeout(db,100)
+        var version: OpaquePointer?, statement: OpaquePointer?
+        defer { sqlite3_finalize(version); sqlite3_finalize(statement) }
+        let sql = """
+            SELECT a.rowid,a.transfer_state,a.total_bytes,length(a.filename),length(a.mime_type)
+            FROM message_attachment_join j JOIN attachment a ON a.rowid=j.attachment_id
+            WHERE j.message_id=? AND a.hide_attachment=0
+              AND EXISTS (SELECT 1 FROM chat_message_join WHERE chat_id=? AND message_id=j.message_id)
+            ORDER BY a.rowid
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db,"PRAGMA data_version",-1,&version,nil) == SQLITE_OK,
+              sqlite3_bind_int64(statement,2,Int64(chat)) == SQLITE_OK else { return false }
+        let root = database.deletingLastPathComponent().appendingPathComponent("Attachments")
+            .resolvingSymlinksInPath().path + "/"
+        let pending = watches.flatMap { $0.pending }
+        var previous: Int64?
+        while !Task.isCancelled {
+            guard sqlite3_step(version) == SQLITE_ROW else { return false }
+            let current = sqlite3_column_int64(version,0)
+            sqlite3_reset(version)
+            if current != previous {
+                for watch in watches {
+                    guard !Task.isCancelled, sqlite3_bind_int64(statement,1,watch.message) == SQLITE_OK else { return false }
+                    var records = [Int64]()
+                    var status = sqlite3_step(statement)
+                    while status == SQLITE_ROW {
+                        for i:Int32 in 0..<5 { records.append(sqlite3_column_int64(statement,i)) }
+                        status = sqlite3_step(statement)
+                    }
+                    sqlite3_reset(statement)
+                    guard status == SQLITE_DONE else { return false }
+                    if records != watch.records { return true }
+                }
+                previous = current
+            }
+            // The file can arrive after the last database write.
+            for (path, minimum) in pending where path.hasPrefix(root) {
+                guard !Task.isCancelled else { return false }
+                let url = URL(fileURLWithPath:path).resolvingSymlinksInPath()
+                if url.path.hasPrefix(root),
+                   let file = try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]),
+                   file.isRegularFile == true, Int64(file.fileSize ?? 0) >= minimum { return true }
+            }
+            do { try await Task.sleep(for:.milliseconds(350)) } catch { return false }
+        }
+        return false
     }
 }

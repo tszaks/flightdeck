@@ -30,14 +30,29 @@ def plain_body(blob):
         return ""
 
 
-def media(db, row_id):
+def media(db, row_id, watches):
     root = (Path.home()/"Library/Messages/Attachments").resolve()
-    for filename, kind in db.execute("""
-        SELECT a.filename,a.mime_type FROM message_attachment_join j
+    # Record even an empty join. Messages can commit the attachment after its bubble.
+    watch = dict(message=row_id, records=[], pending={})
+    watches.append(watch)
+    for aid, filename, kind, state, size in db.execute("""
+        SELECT a.rowid,a.filename,a.mime_type,a.transfer_state,a.total_bytes FROM message_attachment_join j
         JOIN attachment a ON a.rowid=j.attachment_id WHERE j.message_id=? AND a.hide_attachment=0
+        ORDER BY a.rowid
     """, (row_id,)):
-        path = Path(filename).expanduser().resolve() if filename else None
-        available = path and path.is_relative_to(root) and path.is_file()
+        watch["records"].extend([aid, state or 0, size or 0, len(filename or ""), len(kind or "")])
+        path = None
+        available = False
+        try:
+            if filename:
+                path = (Path.home()/filename[2:] if filename.startswith("~/") else Path(filename)).resolve()
+            if path and path.is_relative_to(root) and path != root:
+                minimum = max(1, size or 0)
+                available = path.is_file() and path.stat().st_size >= minimum
+                if not available:
+                    watch["pending"][str(path)] = minimum
+        except (OSError, ValueError, RuntimeError):
+            path = None
         yield dict(path=str(path) if available else None, mime=kind or "application/octet-stream",
                    name=path.name if path else "Attachment")
 
@@ -215,14 +230,14 @@ def history(db, guid, limit=120, before=0, thread=0):
     if thread and len(rows)>limit:
         return None
     by_id, counts, badges = related(db,chat,rows[:limit])
-    turns = []
+    turns, watches = [], []
     for row in reversed(rows[:limit]):
         rid,key,text,blob,mine,date,read,delivered,error,kind,target,emoji,parent,edited,retracted,files,sent,scheduled = row
         if kind and 2000 <= kind < 4000:
             continue
         retracted = retracted or (edited and summary(db,chat,rid).get("rp"))
         body = message_text(text,blob,retracted)
-        items = list(media(db,rid)) if files and not retracted else []
+        items = list(media(db,rid,watches)) if files and not retracted else []
         if not body and not items:
             continue
         photos = [f["path"] for f in items if f["mime"].startswith("image/")]
@@ -246,7 +261,7 @@ def history(db, guid, limit=120, before=0, thread=0):
     if not before and not thread:
         snapshot = [int(row[i] or 0) for row in rows[:limit]
                     for i in (0,6,7,8,13,14,16,5,17,15,9)]
-    return dict(turns=turns,thread=thread,nativeSnapshot=snapshot,lastRow=max((row[0] for row in rows),default=0),
+    return dict(turns=turns,thread=thread,mediaWatch=watches,nativeSnapshot=snapshot,lastRow=max((row[0] for row in rows),default=0),
                 nativeChat=chat,recipient=guid.split(";")[-1],more=len(rows)>limit,
                 cursor=rows[limit-1][0] if len(rows)>limit else None)
 

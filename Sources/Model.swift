@@ -290,6 +290,7 @@ final class Model: ObservableObject {
     @Published private(set) var viaMessages = false
     private var lastObservedRow = 0
     private var nativeSnapshot: [Int64]?
+    private var pageMedia = [MediaWatch]()
     @Published private(set) var nativeChat: Int?
     @Published private(set) var moreHistory = false
     @Published private(set) var hasNewMessages = false
@@ -435,6 +436,7 @@ final class Model: ObservableObject {
         let anchor: Int
         let source: ConversationTurn
         let items: [ConversationTurn]
+        let media: [MediaWatch]
         let height: CGFloat
     }
     @Published private(set) var replies: ReplyThread?
@@ -493,7 +495,7 @@ final class Model: ObservableObject {
             }
             self.clearVersions()
             self.finnWorking = false
-            self.replies = ReplyThread(anchor:anchor,source:turn,items:rows,height:min(440,height))
+            self.replies = ReplyThread(anchor:anchor,source:turn,items:rows,media:result.mediaWatch ?? [],height:min(440,height))
             self.resize()
         }
     }
@@ -584,6 +586,7 @@ final class Model: ObservableObject {
             if before == 0 { self.previousBoundaries.removeAll(); self.hasNewMessages = false }
             self.historyCursor = result.cursor
             self.nativeChat = result.nativeChat
+            self.pageMedia = result.mediaWatch ?? []
             self.moreHistory = result.more == true
             if before == 0 { self.reconcile(result) }
             if before == 0 {
@@ -1891,6 +1894,39 @@ final class Model: ObservableObject {
 }
 
 extension Model {
+    struct MediaPage: Equatable {
+        let session: String
+        let chat: Int
+        let boundary: Int
+        let anchor: Int?
+        let watches: [MediaWatch]
+    }
+
+    var mediaPage: MediaPage? {
+        guard viaMessages, !hidden, !restoringHistory, !historyUnavailable,
+              inConversation || composingFirstMessage, let session, let chat = nativeChat else { return nil }
+        let watches = replies?.media ?? pageMedia
+        guard !watches.isEmpty else { return nil }
+        return MediaPage(session:session,chat:chat,boundary:pageBoundary,anchor:replies?.anchor,watches:watches)
+    }
+
+    @MainActor func watchMedia() async {
+        guard backend is Hermes, let page = mediaPage else { return }
+        let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
+        while !Task.isCancelled, page == mediaPage {
+            let changed = await MediaWatch.changed(in:db,chat:page.chat,watches:page.watches)
+            guard !Task.isCancelled, page == mediaPage else { return }
+            if changed {
+                if let thread = replies {
+                    if replyLookup == nil { showReplies(thread.source); return }
+                } else {
+                    restoreThread(page.session,before:page.boundary)
+                }
+            }
+            do { try await Task.sleep(for:.seconds(1)) } catch { return }
+        }
+    }
+
     var watchingPast: Int? {
         guard viaMessages, !hidden, inConversation, !historyUnavailable, !restoringHistory,
               pageBoundary != 0 || replies != nil else { return nil }
