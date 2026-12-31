@@ -1,4 +1,5 @@
 import Charts
+import LinkPresentation
 import SwiftUI
 
 struct ReadingPane<Content: View>: View {
@@ -248,9 +249,11 @@ struct FinnAvatar: View {
 
 private struct Bubble: Shape {
     let outgoing: Bool
+    var grouped = false
 
     func path(in rect: CGRect) -> Path {
         let r = min(18, min(rect.width, rect.height) / 2)
+        if grouped { return Path(roundedRect:rect, cornerRadius:r) }
         let w = rect.width
         let h = rect.height
         var p = Path()
@@ -301,13 +304,24 @@ private struct BubbleText: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var hovering = false
     @State private var choosing = false
+    @State private var previewLink: URL?
+    private var messageLinks: [(NSRange,URL)] { turn.native == nil ? [] : Results.messageLinks(text) }
+    private var formatted: AttributedString {
+        if turn.native == nil { return outgoing ? AttributedString(text) : turn.richAnswer }
+        let value = NSMutableAttributedString(string:text)
+        for (range, url) in messageLinks {
+            value.addAttribute(.link,value:url,range:range)
+            value.addAttribute(.underlineStyle,value:NSUnderlineStyle.single.rawValue,range:range)
+        }
+        return AttributedString(value)
+    }
     @State private var copied: UUID?
 
     private var text: String { outgoing ? turn.question : turn.displayText }
     private var original: String {
         outgoing ? turn.question : turn.answer + (turn.card.map { "\n" + $0.plain } ?? "")
     }
-    private var badges: String { [receipt?.agent, receipt?.user].compactMap { $0 }.joined() }
+    private var badges: String { turn.native?.badges ?? [receipt?.agent, receipt?.user].compactMap { $0 }.joined() }
 
     private func copy() {
         guard model.copy(original) else { return }
@@ -334,11 +348,14 @@ private struct BubbleText: View {
         .help("Copy message")
     }
     private var message: some View {
-        Text(outgoing ? AttributedString(text) : turn.richAnswer)
-            .tint(Color(nsColor: .linkColor))
+        Text(formatted)
+            .tint(outgoing ? .white : Color(nsColor: .linkColor))
             .environment(
                 \.openURL,
                 OpenURLAction { url in
+                    if messageLinks.contains(where: { $0.1 == url }) {
+                        return model.openDestination(url) ? .handled : .discarded
+                    }
                     guard !outgoing, let hit = turn.links.first(where: { $0.kind == .link && $0.url == url })
                     else { return .discarded }
                     model.choose(hit)
@@ -357,12 +374,13 @@ private struct BubbleText: View {
             .background(
                 outgoing
                     ? Color(red: 0.02, green: contrast == .increased ? 0.31 : 0.42, blue: 0.87)
-                    : Color.primary.opacity(scheme == .dark ? 0.13 : 0.085), in: Bubble(outgoing: outgoing)
+                    : Color.primary.opacity(scheme == .dark ? 0.13 : 0.085), in: Bubble(outgoing: outgoing, grouped:turn.grouped)
             )
             .overlay(alignment: outgoing ? .topLeading : .topTrailing) {
                 if !badges.isEmpty {
                     Button {
                         if canReact { choosing = true }
+                        else if turn.native != nil { model.openMessages() }
                     } label: {
                         Text(verbatim: badges).font(.system(size: 14)).padding(.horizontal, 5).frame(
                             height: 23
@@ -389,10 +407,23 @@ private struct BubbleText: View {
                 if outgoing && model.suggestSave && turn.id == model.answerID && model.query.isEmpty {
                     Button("Save shortcut") { model.search("save this as ") }
                 }
+                if let url = messageLinks.first?.1 {
+                    Button("Preview Link") { previewLink = url }
+                    Button("Copy Link") { _ = model.copy(url.absoluteString) }
+                }
+                if let stamp = turn.native?.date {
+                    Text(Date(timeIntervalSince1970:stamp).formatted(date:.abbreviated,time:.shortened))
+                }
+                if model.canOpenMessages {
+                    Button("Open Conversation in Messages") { model.openMessages() }
+                }
                 if model.desk != nil { Button("New search") { model.desk?.newTask() } }
             }
             .accessibilityLabel(Text(verbatim: (outgoing ? "You, " : "Finn, ") + text))
             .accessibilityAction(named: "Copy", copy)
+            .popover(isPresented: Binding(get: { previewLink != nil },set: { if !$0 { previewLink = nil } })) {
+                if let url = previewLink { MessageLinkPreview(url:url).frame(width:310,height:180).padding(8) }
+            }
             .popover(isPresented: $choosing, arrowEdge: .top) {
                 HStack(spacing: 3) {
                     ForEach(Model.tapbacks, id: \.self) { glyph in
@@ -451,15 +482,20 @@ struct Conversation: View {
         ScrollView {
             // The live exchange changes height while streaming. Keep it out of
             // lazy layout estimation and virtualize only completed history.
-            VStack(spacing: 16) {
+            VStack(spacing: model.viaMessages ? 5 : 16) {
+                if model.moreHistory {
+                    Button("Earlier messages") { model.olderMessages() }
+                        .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+                }
                 if !model.transcript.isEmpty {
-                    LazyVStack(spacing: 16) {
+                    LazyVStack(spacing: model.viaMessages ? 5 : 16) {
                         ForEach(model.transcript) { turn in
-                            exchange(turn, current: false).id(turn.id)
+                            exchange(turn, current: false)
+                                .padding(.bottom, model.viaMessages && !turn.grouped ? 7 : 0).id(turn.id)
                         }
                     }
                 }
-                if !model.question.isEmpty || !model.answer.isEmpty || model.card != nil {
+                if model.latestNative != nil || !model.question.isEmpty || !model.answer.isEmpty || model.card != nil {
                     exchange(model.currentExchange, current: true).id(model.answerID)
                 }
                 ForEach(model.outbox) { message in
@@ -505,7 +541,9 @@ struct Conversation: View {
             }
         }
         .onChange(of: model.outbox.last?.id) { _, id in if id != nil { goToEnd() } }
-        .onChange(of: model.answerID) { _, _ in goToEnd() }
+        .onChange(of: model.answerID) { _, _ in
+            if following || !model.viaMessages { goToEnd() }
+        }
         .onChange(of: model.linkIndex) { _, i in
             guard !model.replying, model.links.indices.contains(i) else { return }
             following = false
@@ -553,7 +591,22 @@ struct Conversation: View {
     }
 
     private func exchange(_ turn: ConversationTurn, current: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let incoming = turn.native?.outgoing == false
+        let side: Alignment = incoming ? .leading : .trailing
+        return VStack(alignment: .leading, spacing: turn.native == nil ? 10 : 4) {
+            if let reply = turn.native?.reply {
+                Button {
+                    if let row = turn.native?.replyRow { model.jumpToReply(row) }
+                    else { model.openMessages() }
+                } label: {
+                    Text(verbatim:reply).font(.callout).lineLimit(2)
+                    .foregroundStyle(.secondary).padding(.horizontal,12).padding(.vertical,7)
+                    .background(.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:14))
+                }.buttonStyle(.plain)
+                    .frame(maxWidth:model.bubbleWidth*0.8,alignment:side)
+                    .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
+                    .accessibilityLabel("Reply to " + reply)
+            }
             ForEach(turn.images.indices, id: \.self) { index in
                 Group {
                     if let url = turn.images[index] {
@@ -562,13 +615,27 @@ struct Conversation: View {
                             model.resize()
                         } label: {
                             Thumbnail(url:url, fit:true, radius:16)
-                                .frame(width:min(310,model.bubbleWidth),height:180,alignment:.trailing)
+                                .frame(width:min(310,model.bubbleWidth),height:180,alignment:side)
                         }
                         .buttonStyle(.plain).accessibilityLabel("Preview photo")
                     } else {
                         Label("Photo unavailable",systemImage:"photo").foregroundStyle(.secondary)
                     }
-                }.frame(maxWidth:.infinity,alignment:.trailing)
+                }.frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
+            }
+            if let native = turn.native {
+                ForEach(native.files.indices,id:\.self) { index in
+                    let file = native.files[index]
+                    Button {
+                        if let path = file.path { model.preview = URL(fileURLWithPath:path); model.resize() }
+                    } label: {
+                        Label(file.name,systemImage:file.mime.hasPrefix("video/") ? "play.circle" :
+                              file.mime.hasPrefix("audio/") ? "waveform" : "doc")
+                            .lineLimit(1).truncationMode(.middle).padding(12)
+                            .background(.primary.opacity(0.09),in:RoundedRectangle(cornerRadius:15))
+                    }.buttonStyle(.plain).disabled(file.path == nil)
+                        .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
+                }
             }
             if !turn.question.isEmpty && (turn.images.isEmpty || turn.question != "(attachment)") {
                 BubbleText(turn: turn, outgoing: true, model: model)
@@ -577,7 +644,8 @@ struct Conversation: View {
                 || (current && (model.composingDuringReply || (!model.viaMessages && !model.awaitingAnswer)))
             {
                 HStack(alignment: .bottom, spacing: 10) {
-                    FinnAvatar(image: model.local.chatAvatar)
+                    FinnAvatar(image: model.local.chatAvatar).opacity(turn.grouped ? 0 : 1)
+                        .accessibilityHidden(turn.grouped)
                     VStack(alignment: .leading, spacing: 6) {
                         if current && model.awaitingAnswer {
                             TypingBubble(active: !model.hidden).help(model.status)
@@ -634,6 +702,20 @@ struct Conversation: View {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            if let native = turn.native {
+                HStack(spacing:5) {
+                    if native.edited { Text("Edited") }
+                    if native.delivery == "Not delivered" {
+                        Text("Not delivered").foregroundStyle(.red)
+                    } else if native.id == model.latestOutgoing && model.outbox.isEmpty, let label = native.delivery {
+                        Text(label)
+                        if let time = native.read {
+                            Text(Date(timeIntervalSince1970:time),style:.time)
+                        }
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
+            }
         }
     }
 }
@@ -672,5 +754,24 @@ struct MessagesPreview: View {
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 10)
+    }
+}
+
+// Network previews are requested only from the message's context menu.
+private struct MessageLinkPreview: NSViewRepresentable {
+    let url: URL
+    func makeCoordinator() -> LPMetadataProvider { LPMetadataProvider() }
+    func makeNSView(context: Context) -> LPLinkView {
+        let view = LPLinkView(url:url)
+        context.coordinator.timeout = 8
+        context.coordinator.startFetchingMetadata(for:url) { [weak view] metadata,_ in
+            guard let metadata else { return }
+            DispatchQueue.main.async { view?.metadata = metadata }
+        }
+        return view
+    }
+    func updateNSView(_ nsView: LPLinkView, context: Context) {}
+    static func dismantleNSView(_ view: LPLinkView, coordinator: LPMetadataProvider) {
+        coordinator.cancel()
     }
 }

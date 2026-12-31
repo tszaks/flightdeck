@@ -110,6 +110,7 @@ final class Launcher: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--check-messages-link") {
             let service = Hermes()
             service.history("") { result in
+                print("Native Messages history available: \(result?.nativeChat != nil)")
                 print("Linked history available: \(result?.imessage == true)")
                 fflush(stdout)
                 if result?.imessage == true { service.checkMessagesLink() }

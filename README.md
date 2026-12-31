@@ -47,6 +47,8 @@ The screenshots use sample data. Actual results depend on the apps, permissions,
 | ↑ ↓ · Return | Select and open a result |
 | ⌘ K · ⌘ Y | File actions · Quick Look |
 | ⌘ R | Message Finn from search |
+| ⌘ M | Open the linked chat in Messages |
+| ⇧ Return | Insert a line break in the linked chat |
 | ⌘ F | Search apps, files, tabs and conversations |
 | ⌘ J | Choose context to share with Finn |
 | ⌘ N · ⌘ B | New task · Activity |
@@ -63,7 +65,7 @@ The screenshots use sample data. Actual results depend on the apps, permissions,
 
 ## Privacy
 
-Ordinary search requires no AI account. Weather and currency tools contact their providers when invoked. Asking Finn can send questions and selected context to your configured provider. Avoid secrets in prompts and saved shortcuts. Clipboard history is off by default and kept in memory when enabled. Read the [permissions guide](docs/Guide.md#permissions) before enabling integrations.
+Ordinary search requires no AI account. In [linked iMessage mode](docs/Guide.md), optional Full Disk Access lets Flightdeck read the verified chat from the Mac’s Messages database. It falls back to Hermes history without that permission. Microphone access is requested only when you choose Audio. Weather and currency tools contact their providers when invoked. Asking Finn can send questions and selected context to your configured provider. Avoid secrets in prompts and saved shortcuts. Clipboard history is off by default and kept in memory when enabled. Read the [permissions guide](docs/Guide.md#permissions) before enabling integrations.
 
 ## Development
 

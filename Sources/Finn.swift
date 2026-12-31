@@ -248,6 +248,24 @@ struct MessagesExchange: Codable, Equatable {
     }
 }
 
+struct NativeMessage: Decodable, Equatable {
+    struct File: Decodable, Equatable {
+        let name: String
+        let mime: String
+        let path: String?
+    }
+    let id: Int
+    let outgoing: Bool
+    let date: TimeInterval?
+    let read: TimeInterval?
+    let delivery: String?
+    let edited: Bool
+    let reply: String?
+    let badges: String
+    let files: [File]
+    var replyRow: Int? = nil
+}
+
 struct ThreadHistory: Decodable {
     struct Turn: Decodable {
         let question: String
@@ -255,6 +273,7 @@ struct ThreadHistory: Decodable {
         let pair: MessagePair?
         var images: [String?]? = nil
         var userRow: Int? = nil
+        var native: NativeMessage? = nil
     }
     let session: String
     let source: String
@@ -264,10 +283,13 @@ struct ThreadHistory: Decodable {
     var pendingImages: [String?]? = nil
     var pendingRow: Int? = nil
     var lastRow: Int? = nil
+    var nativeChat: Int? = nil
+    var recipient: String? = nil
+    var more: Bool? = nil
 }
 
 protocol HomeSender {
-    func sendHome(_ text: String, session: String, viaMessages: Bool, images: [TrayAsset], receive: @escaping (Event) -> Void) throws -> () -> Void
+    func sendHome(_ text: String, session: String, viaMessages: Bool, recipient: String?, native: Bool, images: [TrayAsset], receive: @escaping (Event) -> Void) throws -> () -> Void
 }
 
 extension Hermes: HomeSender {
@@ -284,7 +306,7 @@ extension Hermes: HomeSender {
         }
     }
 
-    func sendHome(_ text: String, session: String, viaMessages: Bool, images: [TrayAsset], receive: @escaping (Event) -> Void) throws -> () -> Void {
+    func sendHome(_ text: String, session: String, viaMessages: Bool, recipient: String?, native: Bool, images: [TrayAsset], receive: @escaping (Event) -> Void) throws -> () -> Void {
         guard let script = Bundle.main.url(forResource:"controls", withExtension:"py") else {
             throw CocoaError(.fileNoSuchFile)
         }
@@ -293,9 +315,11 @@ extension Hermes: HomeSender {
             let session: String
             let text: String
             let images: [TrayAsset]
+            let recipient: String?
+            let native: Bool
         }
         let input = try JSONEncoder().encode(Request(operation: viaMessages ? "post-imessage" : "send-home",
-                                                     session: session, text: text, images: images))
+                                                     session: session, text: text, images: images, recipient:recipient, native:native))
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         return try launch(python, ["-IB",script.path], input:input, receive:receive)
     }
@@ -307,8 +331,12 @@ protocol ThreadReader {
 
 extension Hermes: ThreadReader {
     func history(_ session: String, completion: @escaping (ThreadHistory?) -> Void) {
+        history(session, limit:120, completion:completion)
+    }
+
+    func history(_ session: String, limit: Int, completion: @escaping (ThreadHistory?) -> Void) {
         guard let script = Bundle.main.url(forResource:"controls", withExtension:"py"),
-              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session])
+              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session,"limit":String(limit)])
         else { completion(nil); return }
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         var finished = false
@@ -356,5 +384,67 @@ extension Hermes {
             do { try await Task.sleep(for:.milliseconds(150)) } catch { return nil }
         }
         return nil
+    }
+}
+
+extension Hermes {
+    // Hold a read-only connection, with no open transaction between checks.
+    static func nativeChange(in database: URL, chat: Int, after: Int) async -> Bool {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return false }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = """
+            SELECT m.ROWID,m.date_read,m.is_delivered,m.error,m.date_edited,m.date_retracted,m.is_sent
+            FROM chat_message_join j JOIN message m ON m.ROWID=j.message_id
+            WHERE j.chat_id=? AND m.is_system_message=0 AND m.item_type=0
+            ORDER BY j.message_date DESC,j.message_id DESC LIMIT 32
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
+              sqlite3_bind_int64(statement,1,Int64(chat)) == SQLITE_OK else { return false }
+        var baseline: [Int64]?
+        while !Task.isCancelled {
+            var values = [Int64]()
+            var result = sqlite3_step(statement)
+            while result == SQLITE_ROW {
+                for i:Int32 in 0..<7 { values.append(sqlite3_column_int64(statement,i)) }
+                result = sqlite3_step(statement)
+            }
+            sqlite3_reset(statement)
+            if result == SQLITE_DONE {
+                if let baseline, baseline != values { return true }
+                if let first = values.first, first > after { return true }
+                baseline = values
+            }
+            do { try await Task.sleep(for:.milliseconds(150)) } catch { return false }
+        }
+        return false
+    }
+}
+
+extension Hermes {
+    // A real in-progress Hermes turn is the only activity signal available here.
+    static func observingWork(in database: URL, session: String,
+                              receive: @escaping @MainActor (Bool) -> Void) async {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let sql = """
+            SELECT turn_started_at IS NOT NULL FROM sessions
+            WHERE id=? AND source='photon' AND profile_name='finn' AND chat_type='dm'
+            AND hidden=0 AND archived=0 AND end_reason IS NULL
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
+              sqlite3_bind_text(statement,1,session,-1,unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { return }
+        var last: Bool?
+        while !Task.isCancelled {
+            let working = sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_int(statement,0) == 1
+            sqlite3_reset(statement)
+            if last != working { last = working; await receive(working) }
+            do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
+        }
     }
 }

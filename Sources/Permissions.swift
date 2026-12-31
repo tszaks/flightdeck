@@ -47,6 +47,10 @@ final class AccessCenter: NSObject, ObservableObject {
     func refresh() {
         grants["Accessibility"] =
             AXIsProcessTrusted() ? .allowed : (grants["Accessibility"] == .settings ? .settings : .request)
+        let messages = try? FileHandle(forReadingFrom:FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Messages/chat.db"))
+        grants["Messages history"] = messages != nil ? .allowed : .settings
+        try? messages?.close()
         grants["Clipboard"] = Grant.paste(NSPasteboard.general.accessBehavior)
         switch EKEventStore.authorizationStatus(for: .event) {
         case .fullAccess: grants["Calendar"] = .allowed
@@ -165,6 +169,7 @@ struct PermissionView: View {
                     row("Bluetooth", "Paired devices and AirPods", "Bluetooth")
                 }
                 Section("Files and folders") {
+                    row("Messages history","Full Disk Access for Finn’s iMessage history and receipts","AllFiles")
                     row("Desktop", "Screenshots and Tray originals", "FilesAndFolders")
                     row("Downloads", "Downloaded files and AirDrops", "FilesAndFolders")
                     row("Documents", "Search and open protected files", "FilesAndFolders")

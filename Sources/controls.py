@@ -484,9 +484,20 @@ def prepare_photos(assets, directory):
             kind = "heic"
         elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
             kind = "webp"
+        elif data.startswith(b"%PDF-"):
+            kind = "pdf"
+        elif data[4:8] == b"ftyp" and path.suffix.lower() in (".m4a",".mov",".mp4",".m4v"):
+            kind = path.suffix[1:].lower()
+        elif data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+            kind = "wav"
+        elif data.startswith(b"ID3") or data[:2] in (b"\xff\xfb",b"\xff\xf3",b"\xff\xf2"):
+            kind = "mp3"
+        elif path.suffix.lower() in (".txt",".csv",".md") and b"\x00" not in data:
+            data.decode("utf-8")
+            kind = path.suffix[1:].lower()
         else:
             raise ValueError()
-        target = directory / f"Photo-{index+1}.{kind}"
+        target = directory / f"Attachment-{index+1}.{kind}"
         target.write_bytes(data)
         copies.append(str(target))
     return copies
@@ -519,13 +530,13 @@ def message_exchange(db, request, link, home, send, attempts=int(180 / POLL_SECO
     try:
         staging = tempfile.TemporaryDirectory(dir=Path.home() / "Pictures", prefix=".Flightdeck-")
     except OSError:
-        emit(type="result", exit_code=1, text="Can’t prepare the photo in Pictures. Nothing sent.")
+        emit(type="result", exit_code=1, text="Can’t prepare the attachment in Pictures. Nothing sent.")
         return
     with staging as temporary:
         try:
             photos = prepare_photos(assets, Path(temporary))
         except (ValueError, OSError, TypeError, KeyError):
-            emit(type="result", exit_code=1, text="Select an unchanged image under 50 MB. Nothing sent.")
+            emit(type="result", exit_code=1, text="Choose a supported, unchanged file up to 50 MB. Nothing sent.")
             return
         exchange_selected(db, request, link, home, send, attempts, photos)
 
@@ -549,6 +560,11 @@ def exchange_selected(db, request, link, home, send, attempts, photos):
         return
     if outcome == "accepted":
         emit(type="delivered")
+        if request.get("operation") == "post-imessage" and photos and request.get("native"):
+            # Messages imports files asynchronously. Delivery is tracked via chat.db.
+            time.sleep(15)
+            emit(type="result", exit_code=0, session_id=sid, text="")
+            return
         if request.get("operation") == "post-imessage" and not photos:
             # The panel's single conversation observer owns all incoming messages.
             emit(type="result", exit_code=0, session_id=sid, text="")
@@ -602,10 +618,16 @@ def send_imessage(request):
     path = Path.home() / ".hermes/profiles/finn/state.db"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
-        message_exchange(db, request, messages_link(), configured_home(), apple_send)
+        link = messages_link()
+        if (request.get("operation") == "post-imessage"
+                and (not link or not request.get("recipient") or
+                     request["recipient"] != link["chat"].split(";")[-1])):
+            emit(type="result", exit_code=1, text="The linked address changed. Nothing sent.")
+            return
+        message_exchange(db, request, link, configured_home(), apple_send)
 
 
-def read_thread(sid):
+def read_thread(sid, limit=120):
     import sqlite3
     from contextlib import closing
     path = Path.home() / ".hermes/profiles/finn/state.db"
@@ -614,10 +636,21 @@ def read_thread(sid):
         db.execute("BEGIN")
         home = configured_home()
         if home:
-            linked = messages_link() is not None
-            data = thread_history(db, home_session(db, home), home, recent_messages(), native_only=linked)
+            link = messages_link()
+            active = home_session(db, home)
+            data = None
+            if active and link and link.get("home") == home:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from native_messages import linked_history
+                data = linked_history(link, home, max(1,min(2000,int(limit))))
+                if data:
+                    data.update(session=active,source="photon")
+            if not data:
+                data = thread_history(db, active, home, recent_messages(), native_only=bool(link))
             if data:
-                data["imessage"] = linked
+                data["imessage"] = bool(link)
+                if link and link.get("home") == home and re.fullmatch(r"(?:any|iMessage);-;\+[1-9]\d{6,14}",link.get("chat","")):
+                    data["recipient"] = link["chat"].split(";")[-1]
         elif sid:
             data = thread_history(db, sid)
         else:
@@ -652,7 +685,7 @@ async def main():
             emit(type="result", exit_code=4, text="Couldn’t confirm delivery. Check Messages before retrying.")
         return
     if request.get("operation") == "thread-history":
-        read_thread(request["session"])
+        read_thread(request["session"],request.get("limit",120))
         return
     if request.get("operation") == "messages-preview":
         read_messages()

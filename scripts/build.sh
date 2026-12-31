@@ -15,7 +15,7 @@ fi
 [[ "$identifier" =~ ^[A-Za-z0-9.-]+$ ]] || exit 1
 mkdir -p "$app/Contents/MacOS"
 mkdir -p "$app/Contents/Resources"
-cp Sources/controls.py Sources/SendMessage.applescript Settings.md "$app/Contents/Resources/"
+cp Sources/controls.py Sources/native_messages.py Sources/SendMessage.applescript Settings.md "$app/Contents/Resources/"
 bash scripts/icon.sh "$app/Contents/Resources"
 build_arch() {
     swiftc -swift-version 5 -O -target "$1-apple-macosx26.0" Sources/*.swift -o "$2"
@@ -42,6 +42,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>NSDocumentsFolderUsageDescription</key><string>Find and open files in Documents.</string>
 <key>NSDownloadsFolderUsageDescription</key><string>Show downloaded files and AirDrops.</string>
 <key>NSCalendarsFullAccessUsageDescription</key><string>Show today’s events and meeting links when you open Calendar.</string>
+<key>NSMicrophoneUsageDescription</key><string>Record a voice message when you choose Audio in your linked chat.</string>
 <key>NSAppleEventsUsageDescription</key><string>Send texts to your linked Finn iMessage chat, switch tabs, or control music when you choose those actions.</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>See and connect your paired audio devices on request.</string>
 <key>NSLocationUsageDescription</key><string>Identify nearby Wi-Fi networks when you choose Wi-Fi.</string>

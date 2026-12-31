@@ -132,9 +132,16 @@ struct LauncherView: View {
                 }
                 SearchInput(model:model,placeholder:placeholder)
                     .frame(maxWidth: busy ? 1 : .infinity)
+                    .frame(height:model.messageEditor ? 23 + model.editorGrowth : nil)
                     .opacity(busy ? 0 : 1)
                     .accessibilityHidden(busy)
-                if model.tool?.exchange != nil {
+                if let voice = model.voice {
+                    if let start = model.recordingSince {
+                        Text(start,style:.timer).monospacedDigit().foregroundStyle(.red).fixedSize()
+                        Button("Done") { voice.finish() }
+                    }
+                    Button("Cancel") { voice.cancel() }
+                } else if model.tool?.exchange != nil {
                     Button { model.ask() } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size:23))
                             .foregroundStyle(Color.white, Color.blue).symbolRenderingMode(.palette)
@@ -169,7 +176,7 @@ struct LauncherView: View {
             }
             .padding(.leading,chat && !waiting ? (model.canAttach ? 6 : 14) : 22)
             .padding(.trailing,chat ? 14 : 22)
-            .frame(height: busy ? (waiting ? 34 : 0) : (chat ? 44 : 68))
+            .frame(height: busy ? (waiting ? 34 : 0) : (chat ? 44 + model.editorGrowth : 68))
             .background {
                 if chat && !composing && !busy { RoundedRectangle(cornerRadius: 16,style:.continuous).fill(.primary.opacity(0.065)) }
             }
@@ -255,6 +262,7 @@ struct LauncherView: View {
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .task(id: model.watchedSession) { await model.watchReplies() }
+            .task(id: model.watchedSession) { await model.watchActivity() }
             .overlay { if dragActive && model.canAttach { RoundedRectangle(cornerRadius:25).strokeBorder(model.preferences.color,lineWidth:2).allowsHitTesting(false) } }
             .onDrop(of:[UTType.fileURL],isTargeted:$dragActive,perform:model.dropFiles)
     }
@@ -531,6 +539,11 @@ final class LauncherPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, model.voice != nil {
+            if Int(event.keyCode) == kVK_Escape { model.voice?.cancel() }
+            else if Int(event.keyCode) == kVK_Return { model.voice?.finish() }
+            return
+        }
         if event.type == .keyDown && pickingFile {
             filePicker.cancel()
             if Int(event.keyCode) == kVK_Escape { return }
@@ -553,9 +566,16 @@ final class LauncherPanel: NSPanel {
             case kVK_Space where model.tool?.key == "tray" && model.query.isEmpty: model.markTray(model.toolIndex,range:event.modifierFlags.contains(.shift))
             case kVK_Escape: model.back()
             case kVK_Tab where !event.modifierFlags.contains(.shift): model.ask()
+            case kVK_UpArrow where model.messageEditor, kVK_DownArrow where model.messageEditor:
+                super.sendEvent(event)
             case kVK_UpArrow: model.move(-1)
             case kVK_DownArrow: model.move(1)
             case kVK_Return, kVK_ANSI_KeypadEnter:
+                if model.messageEditor && !event.modifierFlags.intersection([.option,.shift]).isEmpty,
+                   let editor = queryField?.currentEditor() as? NSTextView {
+                    editor.insertText("\n", replacementRange:editor.selectedRange())
+                    return
+                }
                 model.enter(reveal: event.modifierFlags.contains(.command))
                 if model.viaMessages { queryField?.sync(model) }
             default: super.sendEvent(event)
@@ -587,6 +607,7 @@ final class LauncherPanel: NSPanel {
             case "o" where model.canAttach: chooseFile(); return true
             case "v" where !event.modifierFlags.contains(.shift):
                 if model.handlePaste(.general) { return true }
+            case "m" where model.canOpenMessages: model.openMessages(); return true
             case "b": model.openTool("tasks"); return true
             case "r" where model.tool?.key == "messages": model.previewMessages(); return true
             case "r" where model.shelf != nil: model.reloadShelf(); return true

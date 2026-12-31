@@ -66,12 +66,70 @@ extension Tests {
         print("Committed reply to observer: \(Int(ms)) ms")
     }
 
+    static func nativeChecks(_ root: URL) throws {
+        let file = root.appendingPathComponent("messages.sqlite")
+        var db: OpaquePointer?
+        guard sqlite3_open(file.path,&db) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+        defer { sqlite3_close(db) }
+        func exec(_ sql:String) {
+            check(sqlite3_exec(db,sql,nil,nil,nil) == SQLITE_OK,"native watcher fixture write")
+        }
+        exec("""
+        CREATE TABLE message(date_read,is_delivered,error,date_edited,date_retracted,is_sent,is_system_message,item_type);
+        CREATE TABLE chat_message_join(chat_id,message_id,message_date);
+        INSERT INTO message VALUES(0,1,0,0,0,1,0,0),(0,1,0,0,0,1,0,0);
+        INSERT INTO chat_message_join VALUES(1,1,10),(2,2,20);
+        CREATE TABLE sessions(id,source,profile_name,chat_type,hidden,archived,end_reason,turn_started_at);
+        INSERT INTO sessions VALUES('dm','photon','finn','dm',0,0,NULL,NULL);
+        """)
+        var changed = false
+        var activity = [Bool]()
+        let watcher = Task { @MainActor in
+            changed = await Hermes.nativeChange(in:file,chat:1,after:1)
+        }
+        let progress = Task { @MainActor in
+            await Hermes.observingWork(in:file,session:"dm") { activity.append($0) }
+        }
+        defer { watcher.cancel(); progress.cancel() }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.10))
+        exec("UPDATE message SET date_read=100 WHERE ROWID=2")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.22))
+        check(!changed && activity == [false], "other conversations never trigger updates")
+        exec("UPDATE message SET date_read=200 WHERE ROWID=1; UPDATE sessions SET turn_started_at=42")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.42))
+        check(changed && activity.last == true, "read receipt without a new message and active work detected")
+        exec("UPDATE sessions SET turn_started_at=NULL")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.4))
+        check(activity == [false,true,false], "work indicator clears when Finn finishes")
+        check(Results.messageLinks("Read https://example.org and file:///secret").count == 1, "web-only native links")
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        k.finn.readHistory = { _, done in done(ThreadHistory(session:"dm",source:"photon",turns:[],imessage:true)) }
+        desk.messageFinn()
+        let model = desk.active
+        let pdf = root.appendingPathComponent("sample.pdf")
+        try Data("%PDF-1.7".utf8).write(to:pdf)
+        model.attachFiles([pdf])
+        model.enter()
+        check(k.finn.sentPhotos.first?.url == pdf && k.finn.homeSends == [""], "send selected PDF without its path in the body")
+        k.finn.events.last?(.delivered)
+        model.voice = VoiceDraft()
+        model.editField("never send while recording")
+        model.enter()
+        check(k.finn.homeSends.count == 1, "no sends while recording")
+        model.voice?.owner = model
+        model.hide()
+        check(model.voice == nil, "closing panel cancels voice recording")
+    }
+
     static func returnTests() throws {
         try watchLatency()
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try nativeChecks(root)
         linkAndReplyChecks()
         for i in 0..<3 {
             let t = 0.36 + Double(i) * 0.17
@@ -84,6 +142,8 @@ extension Tests {
         draftTransitions()
         try capturePrivacy(root)
         try photoMessages(root)
+        try nativeConversation()
+        messageEditor()
         try rapidMessages()
         sharedMessages()
         relaunchChat()
@@ -528,6 +588,63 @@ extension Tests {
         try Data([0]).write(to:path,options:.atomic)
         thread.enter()
         check(k.finn.homeSends.count == 2 && !thread.notice.isEmpty, "replaced photo not sent")
+    }
+
+    private static func nativeConversation() throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        func item(_ n: Int, _ text: String, outgoing:Bool, reply:String? = nil) -> ThreadHistory.Turn {
+            let data = NativeMessage(id:n,outgoing:outgoing,date:Double(n),read:outgoing ? 1800000000 : nil,
+                delivery:outgoing ? "Read" : nil,edited:false,reply:reply,badges:n==1 ? "👋" : "",files:[])
+            return .init(question:outgoing ? text : "",answer:outgoing ? "" : text,pair:nil,
+                         userRow:outgoing ? n : nil,native:data)
+        }
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                item(1,"Ready?",outgoing:true),item(2,"Yep",outgoing:false,reply:"Ready?"),
+                item(3,"Meet you at the cafe.",outgoing:false),item(4,"See you there!",outgoing:true)
+            ],imessage:true,lastRow:4,nativeChat:1,recipient:"+10000000001",more:true))
+        }
+        desk.messageFinn()
+        let m = desk.active
+        check(m.transcript.map(\.grouped) == [false,true,false], "group only adjacent bubbles by sender")
+        check(m.latestNative?.delivery == "Read" && m.transcript.first?.native?.badges == "👋","native receipt and reaction")
+        let id = m.answerID
+        m.editField("Sounds good.\nI’ll be there in five.")
+        m.restoreThread("dm")
+        check(m.answerID == id && m.query.contains("\n"),"refresh keeps bubble identity and multiline draft")
+        try Proof.render(m,"native-conversation",height:440)
+    }
+
+    private static func messageEditor() {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.display = { k.panel.bind($0) }
+        desk.local.messagesReader = { _ in }
+        k.finn.readHistory = { _, done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[],imessage:true))
+        }
+        desk.messageFinn()
+        let m = desk.active
+        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        let empty = m.height
+        m.editField("one")
+        k.panel.queryField?.sync(m)
+        let newline = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.shift,
+            timestamp:0,windowNumber:k.panel.windowNumber,context:nil,characters:"\r",
+            charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:UInt16(kVK_Return))!
+        k.panel.sendEvent(newline)
+        check(k.finn.homeSends.isEmpty && m.query == "one\n", "Shift Return adds a line without sending")
+        m.editField("one\ntwo\nthree")
+        check(m.height > empty + 20,"linked field grows for multiline text")
+        m.editField("https://example.org")
+        m.enter()
+        check(k.finn.homeSends == ["https://example.org"],"linked Return sends a URL")
+        k.finn.events.last?(.delivered)
+        m.editField("42")
+        m.enter()
+        check(k.finn.homeSends.last == "42","linked Return sends a numeric answer")
     }
 
     private static func rapidMessages() throws {

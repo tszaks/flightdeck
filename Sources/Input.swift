@@ -18,6 +18,21 @@ final class QueryField: NSTextField, NSTextFieldDelegate {
     func sync(_ source: Model) {
         let changed = model !== source
         model = source
+        let multiline = source.messageEditor
+        if usesSingleLineMode == multiline {
+            usesSingleLineMode = !multiline
+            maximumNumberOfLines = multiline ? 0 : 1
+            cell?.isScrollable = !multiline
+            cell?.wraps = multiline
+            cell?.lineBreakMode = multiline ? .byWordWrapping : .byClipping
+        }
+        if let editor = currentEditor() as? NSTextView, let container = editor.textContainer,
+           container.widthTracksTextView != multiline {
+            editor.isHorizontallyResizable = !multiline
+            container.widthTracksTextView = multiline
+            container.containerSize = NSSize(width:multiline ? max(1,editor.bounds.width) : CGFloat.greatestFiniteMagnitude,
+                                             height:CGFloat.greatestFiniteMagnitude)
+        }
         if let editor = currentEditor() as? NSTextView {
             guard changed || !editor.hasMarkedText() else { return }
             if changed || editor.string != source.query {

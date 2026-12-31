@@ -39,6 +39,12 @@ extension Tests {
         picker.start(executable:try fixture(#"printf '\001https://example.org'"#)) { results.append($0) }
         pump(1)
         check(results.last == .unavailable,"reject non-file response")
+        picker.start(executable:try fixture(#"printf '\001["file:///tmp/a.pdf","file:///tmp/b.mp4"]'"#), multiple:true) { results.append($0) }
+        pump(1)
+        check(results.last == .files([URL(fileURLWithPath:"/tmp/a.pdf"),URL(fileURLWithPath:"/tmp/b.mp4")]),"picker preserves file order")
+        picker.start(executable:try fixture(#"printf '\001["file:///tmp/a.pdf","https://example.com"]'"#), multiple:true) { results.append($0) }
+        pump(1)
+        check(results.last == .unavailable,"reject mixed file and network response")
         check(ThumbnailLoader.queue.maxConcurrentOperationCount == 2,"bounded thumbnail reads")
     }
 }

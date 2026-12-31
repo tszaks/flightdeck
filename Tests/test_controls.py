@@ -612,3 +612,27 @@ class PhotoTests(unittest.TestCase):
         self.assertEqual(self.sent,[self.req["text"]])
         self.assertEqual(result[0]["type"],"delivered")
         self.assertEqual(result[-1]["exit_code"],0)
+
+class FileTests(unittest.TestCase):
+    def test_media_and_document_snapshots(self):
+        from controls import prepare_photos
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory(dir=".build") as root:
+            folder = Path(root).resolve()
+            target = folder / "target"
+            target.mkdir()
+            for name,data in [("clip.mp4",b"\0\0\0\x18ftypisom"),("voice.m4a",b"\0\0\0\x18ftypM4A "),
+                              ("intro.txt",b"plain text"),("guide.pdf",b"%PDF-1.7\n")]:
+                file = folder/name
+                file.write_bytes(data)
+                st = file.stat()
+                asset = dict(url=file.as_uri(),inode=st.st_ino,size=st.st_size,
+                             seconds=st.st_mtime_ns//10**9,nanos=st.st_mtime_ns%10**9)
+                copy = Path(prepare_photos([asset],target)[0])
+                self.assertEqual(copy.read_bytes(),data)
+                self.assertEqual(copy.suffix,file.suffix)
+            (folder/"run.command").write_bytes(b"echo test")
+            asset.update(url=(folder/"run.command").as_uri())
+            with self.assertRaises(ValueError):
+                prepare_photos([asset],target)

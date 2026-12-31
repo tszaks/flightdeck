@@ -293,7 +293,7 @@ extension FakeFinn: ThreadReader, HomeSender {
         }.sorted { ($0.pair?.incoming.id ?? 0) < ($1.pair?.incoming.id ?? 0) }
         completion(ThreadHistory(session:session, source:"cli", turns:turns))
     }
-    func sendHome(_ text: String, session: String, viaMessages: Bool, images: [TrayAsset], receive: @escaping (Event) -> Void) throws -> () -> Void {
+    func sendHome(_ text: String, session: String, viaMessages: Bool, recipient: String?, native: Bool, images: [TrayAsset], receive: @escaping (Event) -> Void) throws -> () -> Void {
         guard !unavailable, session == "dm", pending == nil else { throw CocoaError(.fileReadUnknown) }
         guard images.allSatisfy(\.current) else { throw CocoaError(.fileReadUnknown) }
         sentPhotos = images

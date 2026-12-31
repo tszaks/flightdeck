@@ -34,12 +34,13 @@ struct FileTarget {
 
 extension Model {
     static let photoExtensions: Set<String> = ["png","jpg","jpeg","gif","heif","heic","webp"]
+    static let messageExtensions = photoExtensions.union(["mp4","m4v","mov","m4a","mp3","wav","pdf","txt","md","csv"])
     var outgoingImages: [TrayAsset] {
         guard viaMessages, let attachment else { return [] }
         if let photo = attachment.stagedImage { return [photo] }
         return attachment.chosenPhotos.isEmpty ? attachment.captures : attachment.chosenPhotos
     }
-    var canAttach: Bool { !running && control == nil && tool == nil && !actions && preview == nil }
+    var canAttach: Bool { voice == nil && !running && control == nil && tool == nil && !actions && preview == nil }
 
     func attachmentError(_ message: String) {
         warning = message
@@ -50,13 +51,16 @@ extension Model {
         guard canAttach else { return }
         if viaMessages {
             guard !urls.isEmpty, urls.count <= 12,
-                  urls.allSatisfy({ Self.photoExtensions.contains($0.pathExtension.lowercased()) }) else {
-                attachmentError("Choose up to 12 photos for iMessage.")
+                  urls.allSatisfy({ Self.messageExtensions.contains($0.pathExtension.lowercased()) }) else {
+                attachmentError("Choose up to 12 images, videos, audio files, PDFs or text files.")
                 return
             }
             let assets = urls.compactMap(TrayAsset.snapshot)
             guard assets.count == urls.count else { attachmentError("This photo isn’t available."); return }
-            attach(Attachment(label: assets.count == 1 ? "Photo" : "\(assets.count) photos",
+            let images = urls.allSatisfy { Self.photoExtensions.contains($0.pathExtension.lowercased()) }
+            let label = images ? (assets.count == 1 ? "Photo" : "\(assets.count) photos")
+                               : (assets.count == 1 ? urls[0].lastPathComponent : "\(assets.count) files")
+            attach(Attachment(label: label,
                               content:"", symbol:"photo", chosenPhotos:assets))
             return
         }
@@ -109,20 +113,30 @@ extension Model {
 
     func dropFiles(_ providers: [NSItemProvider]) -> Bool {
         guard canAttach else { return false }
-        guard providers.count == 1, let provider = providers.first else {
-            attachmentError("Drop one file or folder at a time.")
+        guard (1...(viaMessages ? 12 : 1)).contains(providers.count) else {
+            attachmentError(viaMessages ? "Drop up to 12 files." : "Drop one file or folder at a time.")
             return false
         }
         let revision = generation
-        provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { [weak self] data, _ in
-            DispatchQueue.main.async {
-                guard let self, self.generation == revision, self.canAttach else { return }
-                guard let data, let url = URL(dataRepresentation: data, relativeTo: nil) else {
-                    self.attachmentError("Couldn’t read the dropped file.")
-                    return
+        let group = DispatchGroup()
+        var selection = [URL?](repeating:nil,count:providers.count)
+        for (index,provider) in providers.enumerated() {
+            group.enter()
+            provider.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) { data,_ in
+                DispatchQueue.main.async {
+                    if let data { selection[index] = URL(dataRepresentation:data,relativeTo:nil) }
+                    group.leave()
                 }
-                self.attachFiles([url])
             }
+        }
+        group.notify(queue:.main) { [weak self] in
+            guard let self, self.generation == revision, self.canAttach else { return }
+            let urls = selection.compactMap { $0 }
+            guard urls.count == providers.count && urls.allSatisfy(\.isFileURL) else {
+                self.attachmentError("Couldn’t read every dropped file.")
+                return
+            }
+            self.attachFiles(urls)
         }
         return true
     }
@@ -136,7 +150,11 @@ struct AttachmentChip: View {
             if !captures.isEmpty {
                 HStack(spacing:-7) {
                     ForEach(Array(captures.prefix(3)),id:\.self) { asset in
-                        Thumbnail(url:asset.url).frame(width:30,height:22)
+                        Group {
+                            if Model.photoExtensions.contains(asset.url.pathExtension.lowercased()) {
+                                Thumbnail(url:asset.url)
+                            } else { Image(systemName:"doc.fill") }
+                        }.frame(width:30,height:22)
                             .clipShape(RoundedRectangle(cornerRadius:5))
                             .overlay { RoundedRectangle(cornerRadius:5).strokeBorder(.background,lineWidth:1) }
                     }
@@ -150,6 +168,10 @@ struct AttachmentChip: View {
                 }
             } else {
                 Image(systemName: model.attachment?.symbol ?? "rectangle.stack").foregroundStyle(.secondary)
+            }
+            if model.viaMessages, let file = captures.first {
+                Button("Preview") { model.preview = file.url; model.resize() }
+                    .buttonStyle(.link).font(.caption)
             }
             Text(verbatim: model.target?.lastPathComponent ?? model.attachment?.label ?? "")
                 .font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
@@ -171,10 +193,11 @@ extension LauncherPanel {
     func chooseFile() {
         guard model.canAttach, !pickingFile else { return }
         let revision = model.generation
-        filePicker.start { [weak self, weak owner = model] result in
+        filePicker.start(multiple:model.viaMessages) { [weak self, weak owner = model] result in
             guard let self, let owner, self.model === owner, self.isVisible, owner.generation == revision else { return }
             switch result {
             case .chosen(let url): owner.attachFiles([url])
+            case .files(let urls): owner.attachFiles(urls)
             case .unavailable: owner.attachmentError("The file picker didn’t open. Drop a file here or press ⌘O to retry.")
             case .cancelled: break
             }
@@ -188,5 +211,80 @@ extension LauncherPanel {
 extension Model {
     func pasteFromShelf() {
         if !pasteAttachment(.general) { attachmentError("Copy a file or image first, or choose one from Finder.") }
+    }
+}
+
+import AVFoundation
+
+// Record only after a click, with a two-minute hard stop. Sending is a
+// separate action and uses the same file identity checks as other attachments.
+final class VoiceDraft: NSObject, AVAudioRecorderDelegate {
+    private var recorder: AVAudioRecorder?
+    private var voiceURL: URL?
+    weak var owner: Model?
+
+    func start(_ owner:Model) {
+        self.owner = owner
+        AVCaptureDevice.requestAccess(for:.audio) { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self, let owner = self.owner, owner.voice === self, !owner.hidden else { return }
+                guard granted else {
+                    owner.voice = nil
+                    owner.attachmentError("Allow microphone access in Privacy & Security to record audio.")
+                    return
+                }
+                do {
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".m4a")
+                    guard FileManager.default.createFile(atPath:url.path,contents:nil,attributes:[.posixPermissions:0o600])
+                    else { throw CocoaError(.fileWriteUnknown) }
+                    self.voiceURL = url
+                    let recorder = try AVAudioRecorder(url:url,settings:[
+                        AVFormatIDKey:kAudioFormatMPEG4AAC, AVSampleRateKey:44100,
+                        AVNumberOfChannelsKey:1, AVEncoderAudioQualityKey:AVAudioQuality.high.rawValue])
+                    recorder.delegate = self
+                    self.recorder = recorder
+                    guard recorder.record(forDuration:120) else { throw CocoaError(.fileWriteUnknown) }
+                    owner.recordingSince = Date()
+                } catch {
+                    self.cancel()
+                    owner.attachmentError("Couldn’t start recording.")
+                }
+            }
+        }
+    }
+    func finish() {
+        guard let recorder else { cancel(); return }
+        recorder.stop()
+    }
+    func cancel() {
+        recorder?.delegate = nil
+        recorder?.stop()
+        recorder = nil
+        if let voiceURL { try? FileManager.default.removeItem(at:voiceURL) }
+        voiceURL = nil
+        if owner?.voice === self {
+            owner?.recordingSince = nil
+            owner?.voice = nil
+        }
+    }
+    func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        guard let owner, owner.voice === self, flag, !owner.hidden, let asset = TrayAsset.snapshot(recorder.url) else {
+            cancel()
+            return
+        }
+        voiceURL = nil
+        owner.recordingSince = nil
+        owner.voice = nil
+        owner.attach(Attachment(label:"Voice message",content:"",stagedImage:asset,symbol:"waveform"))
+    }
+}
+
+extension Model {
+    func beginVoice() {
+        guard viaMessages, canAttach, !hasAttachment, !hidden else { return }
+        closeShelf()
+        let draft = VoiceDraft()
+        voice = draft
+        draft.start(self)
     }
 }

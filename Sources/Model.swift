@@ -12,6 +12,8 @@ struct ConversationTurn: Identifiable {
 
     var verbatim = false
     var images: [URL?] = []
+    var native: NativeMessage? = nil
+    var grouped = false
 
     // Strip a shallow common margin, not the relative indentation of nested items.
     // Code blocks, tabs and protocol text are intentionally left alone.
@@ -176,18 +178,26 @@ final class Model: ObservableObject {
     }
     @Published private(set) var outbox: [Outgoing] = []
     private var handingOff: UUID?
-    var waitingBelowMessages: Bool { waitingOnPhone || outbox.contains { $0.issue == nil } }
+    @Published var voice: VoiceDraft?
+    @Published var recordingSince: Date?
+    @Published var finnWorking = false
+    var waitingBelowMessages: Bool { nativeChat != nil ? finnWorking : (waitingOnPhone || outbox.contains { $0.issue == nil }) }
 
     private func sendMessage() {
         guard let session, control == nil, pendingReply == nil, !running else { return }
         let photos = outgoingImages
-        if hasAttachment && (photos.isEmpty || !photos.allSatisfy({ $0.current && Self.photoExtensions.contains($0.url.pathExtension.lowercased()) })) {
-            attachmentError("Choose an available image for iMessage.")
+        if hasAttachment && (photos.isEmpty || !photos.allSatisfy({ $0.current && Self.messageExtensions.contains($0.url.pathExtension.lowercased()) })) {
+            attachmentError("Choose an available attachment for iMessage.")
             return
         }
         let id = UUID()
+        let images = photos.filter { Self.photoExtensions.contains($0.url.pathExtension.lowercased()) }
+        let files = photos.filter { !Self.photoExtensions.contains($0.url.pathExtension.lowercased()) }
         let bubble = ConversationTurn(id:id, question:query, answer:"", displayText:"", card:nil,
-            checked:[], links:[], height:bubbleHeight(query) + CGFloat(photos.count)*190, images:photos.map { $0.url })
+            checked:[], links:[], height:bubbleHeight(query) + CGFloat(images.count)*190 + CGFloat(files.count)*48,
+            images:images.map { $0.url },native:files.isEmpty ? nil :
+                NativeMessage(id:0,outgoing:true,date:nil,read:nil,delivery:nil,edited:false,reply:nil,badges:"",
+                    files:files.map { .init(name:$0.url.lastPathComponent,mime:"",path:$0.url.path) }))
         outbox.append(Outgoing(id:id, session:session, text:query, photos:photos, context:attachment, bubble:bubble))
         attachment = nil
         replying = true
@@ -207,7 +217,7 @@ final class Model: ObservableObject {
             return
         }
         do {
-            _ = try sender.sendHome(next.text, session:next.session, viaMessages:true, images:next.photos) { [weak self] event in
+            _ = try sender.sendHome(next.text, session:next.session, viaMessages:true, recipient:recipient, native:nativeChat != nil, images:next.photos) { [weak self] event in
                 guard let self else { return }
                 switch event {
                 case .delivered:
@@ -269,13 +279,41 @@ final class Model: ObservableObject {
                   }) else { return }
             outbox.remove(at:i).context?.remove()
         }
-        for turn in result.turns { echo(turn.userRow ?? turn.pair?.outgoing.id, turn.question, turn.images?.count ?? 0) }
+        for turn in result.turns { echo(turn.userRow ?? turn.pair?.outgoing.id, turn.question, (turn.images?.count ?? 0) + (turn.native?.files.count ?? 0)) }
         if let pending = result.pendingText { echo(result.pendingRow, pending, result.pendingImages?.count ?? 0) }
     }
 
     private(set) var sharedHome = false
     @Published private(set) var viaMessages = false
     private var lastObservedRow = 0
+    @Published private(set) var nativeChat: Int?
+    @Published private(set) var moreHistory = false
+    private var historyLimit = 120
+    private var recipient: String?
+    private var nativeIDs = [Int:UUID]()
+    @Published private(set) var latestNative: NativeMessage?
+    private(set) var latestOutgoing: Int?
+    func jumpToReply(_ row:Int) {
+        guard let id = nativeIDs[row] else { return }
+        scrollToTurn = id
+    }
+    var canOpenMessages: Bool { recipient != nil && viaMessages }
+
+    func openMessages() {
+        guard canOpenMessages, let recipient,
+              recipient.range(of: #"^\+[1-9]\d{6,14}$"#,options:.regularExpression) != nil,
+              let url = URL(string:"sms:"+recipient) else { return }
+        guard let app = NSWorkspace.shared.urlForApplication(toOpen:url),
+              Bundle(url:app)?.bundleIdentifier == "com.apple.MobileSMS" else { return }
+        if openDestination(url) { dismiss() }
+    }
+
+    func olderMessages() {
+        guard moreHistory, !restoringHistory, let session else { return }
+        historyLimit = min(2000, historyLimit+120)
+        scrollToTurn = transcript.first?.id
+        restoreThread(session)
+    }
     @Published private(set) var currentImages: [URL?] = []
     @Published private(set) var waitingOnPhone = false
     @Published private var restoringHistory = false
@@ -285,7 +323,7 @@ final class Model: ObservableObject {
         guard let reader = backend as? ThreadReader, !running, control == nil, !restoringHistory else { return }
         restoringHistory = true
         historyUnavailable = false
-        reader.history(saved) { [weak self] result in
+        let apply: (ThreadHistory?) -> Void = { [weak self] result in
             guard let self, let desk = self.desk, desk.thread === self else { return }
             defer { self.restoringHistory = false; self.resize() }
             guard let result, !self.running, self.control == nil,
@@ -303,6 +341,18 @@ final class Model: ObservableObject {
                 self.historyUnavailable = true
                 return
             }
+            if self.nativeChat != nil && result.nativeChat == nil {
+                self.historyUnavailable = true
+                return
+            }
+            guard self.recipient == nil || self.recipient == result.recipient else {
+                self.historyUnavailable = true
+                return
+            }
+            self.recipient = result.recipient
+            if self.nativeChat == nil && result.nativeChat != nil { self.lastObservedRow = 0 }
+            self.nativeChat = result.nativeChat
+            self.moreHistory = result.more == true
             self.reconcile(result)
             self.lastObservedRow = result.lastRow ?? 0
             self.sharedHome = result.source == "photon"
@@ -313,20 +363,30 @@ final class Model: ObservableObject {
             }
             var pairs: [UUID:MessagePair] = [:]
             var history = result.turns.map { item in
-                let id = UUID()
+                let id = item.native.map { self.nativeIDs[$0.id] ?? UUID() } ?? UUID()
                 pairs[id] = item.pair
-                let (answer, card) = Card.parse(item.answer)
-                var links = Results.rows(answer)
+                let (answer, card) = item.native == nil ? Card.parse(item.answer) : (item.answer, nil)
+                var links = item.native == nil ? Results.rows(answer) : []
                 for link in card?.links ?? [] where !links.contains(where: { $0.url == link.url }) {
                     links.append(link)
                 }
                 return ConversationTurn(id:id, question:item.question, answer:answer, displayText:answer,
                     card:card, checked:[], links:links, height:self.bubbleHeight(item.question) + self.bubbleHeight(answer) + 10 + CGFloat(item.images?.count ?? 0) * 190,
-                    images:photos(item.images))
+                    images:photos(item.images), native:item.native)
+            }
+            self.nativeIDs = Dictionary(history.compactMap { turn in
+                turn.native.map { ($0.id,turn.id) }
+            }, uniquingKeysWith: { first,_ in first })
+            for i in history.indices.dropLast() {
+                if let current = history[i].native, let next = history[i+1].native {
+                    history[i].grouped = current.outgoing == next.outgoing && (next.date ?? 0)-(current.date ?? 0) < 120
+                }
             }
             let pending = self.viaMessages ? result.pendingText : nil
             self.waitingOnPhone = pending != nil
             let last = pending == nil ? history.popLast() : nil
+            self.latestOutgoing = result.turns.last(where: { $0.native?.outgoing == true })?.native?.id
+            self.latestNative = last?.native
             self.receipts = pairs
             self.transcript = history
             self.answerID = last?.id ?? UUID()
@@ -341,6 +401,8 @@ final class Model: ObservableObject {
             self.completed = last != nil
             if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
+        if let service = reader as? Hermes { service.history(saved,limit:historyLimit,completion:apply) }
+        else { reader.history(saved,completion:apply) }
     }
 
     private func beginQuestion(_ text: String, continuing: Bool) {
@@ -385,6 +447,9 @@ final class Model: ObservableObject {
     var requiresExplicitAsk:Bool {
         guard control == nil, finnFallback || replying || hasAttachment else { return false }
         let q = query.trimmingCharacters(in:.whitespacesAndNewlines)
+        if viaMessages && (replying || inConversation || hasAttachment) && tool == nil {
+            return invalidNote || LocalState.sensitive(q, allowDates:true)
+        }
         return !q.isEmpty && (intent.blockedReturn || waitingForFiles || q.hasPrefix("/") || q.hasPrefix("~/") || q.contains("://") || q.contains("@") ||
             q.range(of:#"\.([A-Za-z0-9]{1,12})$"#,options:.regularExpression) != nil ||
             q.allSatisfy { $0.isNumber || " ()+-*/÷×.".contains($0) } ||
@@ -461,7 +526,17 @@ final class Model: ObservableObject {
     }
     var keyWarning = ""
     var rowHeight: CGFloat { 44 + CGFloat(max(0,preferences.textSize-16)) }
-    var height: CGFloat { contentHeight + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32) }
+    var messageEditor: Bool { viaMessages && (inConversation || composingFirstMessage) && control == nil }
+    var editorGrowth: CGFloat {
+        guard messageEditor, !query.isEmpty else { return 0 }
+        let font = NSFont.systemFont(ofSize:CGFloat(preferences.textSize))
+        let line = ceil(font.ascender - font.descender + font.leading)
+        let text = String(query.prefix(4096)) + (query.last == "\n" ? " " : "")
+        let size = (text as NSString).boundingRect(with:NSSize(width:max(100,CGFloat(preferences.width)-150),height:line*6),
+            options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:font])
+        return min(5*line, max(0, ceil(size.height)-line))
+    }
+    var height: CGFloat { (messageEditor ? min(440,contentHeight + editorGrowth) : contentHeight) + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32) }
     func apply(_ prefs: Preferences, warning message: String) {
         let old = preferences
         if old.include != prefs.include || old.skip != prefs.skip || old.results != prefs.results {
@@ -544,7 +619,7 @@ final class Model: ObservableObject {
         return rows.indices.contains(selection) ? rows[selection] : nil
     }
     var running: Bool { turn != nil }
-    var showingAnswer: Bool { (!question.isEmpty || !outbox.isEmpty || (sharedHome && !answer.isEmpty)) && (query.isEmpty || replying) && (viaMessages || (target == nil && attachment == nil)) && tool == nil }
+    var showingAnswer: Bool { (latestNative != nil || !question.isEmpty || !outbox.isEmpty || (sharedHome && !answer.isEmpty)) && (query.isEmpty || replying) && (viaMessages || (target == nil && attachment == nil)) && tool == nil }
     var composingFirstMessage: Bool {
         replying && question.isEmpty && !showingAnswer && tool == nil && (!hasAttachment || viaMessages) && shelf == nil
     }
@@ -553,8 +628,8 @@ final class Model: ObservableObject {
     var awaitingAnswer: Bool { inConversation && running && answer.isEmpty && card == nil }
     var showsProgressDots: Bool { running && !answer.isEmpty && status != "Writing…" }
     var currentExchange: ConversationTurn {
-        ConversationTurn(id:answerID,question:question,answer:answer,displayText:readingText,card:card,checked:checked,links:links,height:0,
-                         verbatim:control != nil || pendingReply != nil || status == "Input required", images: currentImages)
+        ConversationTurn(id:answerID,question:question,answer:answer,displayText:latestNative == nil ? readingText : answer,card:card,checked:checked,links:links,height:0,
+                         verbatim:control != nil || pendingReply != nil || status == "Input required", images: currentImages, native:latestNative)
     }
 
     var bubbleWidth: CGFloat { min(560, CGFloat(preferences.width) * 0.78) }
@@ -572,7 +647,7 @@ final class Model: ObservableObject {
     }
 
     private var exchangeHeight: CGFloat {
-        var result = bubbleHeight(question) + CGFloat(currentImages.count) * 190
+        var result = bubbleHeight(question) + CGFloat(latestNative?.files.count ?? 0)*48 + (latestNative?.reply == nil ? 0 : 44) + (latestNative?.delivery == nil ? 0 : 18) + CGFloat(currentImages.count) * 190
         if !answer.isEmpty {
             let turn = currentExchange
             let body = turn.webLinks.isEmpty && !turn.verbatim ? ConversationTurn.alignedProse(turn.displayText) : String(turn.richAnswer.characters)
@@ -749,7 +824,7 @@ final class Model: ObservableObject {
         files.cancel()
         query = text
         if !findMode { tabSnapshot.removeAll() }
-        definitions = tool == nil && target == nil && attachment == nil && control == nil && !text.isEmpty && Definition.parse(text) == nil && !preferences.terms.isEmpty ? Array(Definition.matches(text,terms:preferences.terms).filter { !intent.omitted.contains($0.term) }.prefix(3)) : []
+        definitions = !viaMessages && tool == nil && target == nil && attachment == nil && control == nil && !text.isEmpty && Definition.parse(text) == nil && !preferences.terms.isEmpty ? Array(Definition.matches(text,terms:preferences.terms).filter { !intent.omitted.contains($0.term) }.prefix(3)) : []
         actions = false
         preview = nil
         if tool != nil { toolIndex = 0; if findMode { updateFind(text) }; resize(); return }
@@ -1033,6 +1108,7 @@ final class Model: ObservableObject {
     private static let discardPreview = "Press Escape again to discard your follow-up and close the preview."
 
     func back() {
+        if let voice { voice.cancel(); return }
         if shelf != nil { closeShelf(); return }
         if query.isEmpty && !rows.isEmpty && !showingAnswer && tool == nil && !actions && preview == nil && !hasAttachment {
             search("")
@@ -1137,6 +1213,7 @@ final class Model: ObservableObject {
     }
 
     func ask() {
+        guard voice == nil else { return }
         guard (!restoringHistory || (viaMessages && session != nil)) && !historyUnavailable else { return }
         if replying && session == nil && !running && status == "Saved result" {
             warning = "This saved result has no active session. Double-press to message Finn."
@@ -1408,7 +1485,7 @@ final class Model: ObservableObject {
             } else if sharedHome, let text {
                 guard let service = backend as? HomeSender, let session else { throw CocoaError(.fileReadUnknown) }
                 guard !viaMessages else { throw CocoaError(.fileReadUnknown) }
-                stop = try service.sendHome(text, session:session, viaMessages:false, images:[], receive:receive)
+                stop = try service.sendHome(text, session:session, viaMessages:false, recipient:nil, native:false, images:[], receive:receive)
             } else if let text {
                 stop = try backend.run(text,session:session,receive:receive)
             } else { throw CocoaError(.fileNoSuchFile) }
@@ -1433,6 +1510,7 @@ final class Model: ObservableObject {
     }
 
     func removeContext() {
+        voice?.cancel()
         for item in outbox { item.context?.remove() }
         outbox.removeAll()
         releaseSubmission()
@@ -1493,6 +1571,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        voice?.cancel()
         if introducing { introducing = false }
         if !switching && tool?.key == "messages" && LocalState.eligible(query,types:[]) {
             scheduleExpiry(from:now)
@@ -1558,6 +1637,14 @@ extension Model {
 
     @MainActor func watchReplies() async {
         guard backend is Hermes, let id = watchedSession else { return }
+        if let chat = nativeChat {
+            let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
+            if await Hermes.nativeChange(in:url,chat:chat,after:lastObservedRow),
+               !Task.isCancelled, watchedSession == id, nativeChat == chat {
+                restoreThread(id)
+            }
+            return
+        }
         let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes/profiles/finn/state.db")
         let latest = max(lastObservedRow, receipts[answerID]?.incoming.id ?? 0)
         while !Task.isCancelled {
@@ -1567,6 +1654,18 @@ extension Model {
                 return
             }
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        }
+    }
+}
+
+extension Model {
+    @MainActor func watchActivity() async {
+        guard backend is Hermes, nativeChat != nil, let id = watchedSession else { return }
+        let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes/profiles/finn/state.db")
+        await Hermes.observingWork(in:db, session:id) { [weak self] working in
+            guard !Task.isCancelled, let self, self.watchedSession == id, self.finnWorking != working else { return }
+            self.finnWorking = working
+            self.resize()
         }
     }
 }

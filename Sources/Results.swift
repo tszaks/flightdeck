@@ -7,6 +7,16 @@ enum LocalAction: String, CaseIterable {
 
 enum Results {
     private static let detector = try? NSDataDetector(types:NSTextCheckingResult.CheckingType.link.rawValue)
+    static func messageLinks(_ text:String) -> [(NSRange, URL)] {
+        guard text.contains(".") else { return [] }
+        return detector?.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap { match in
+            guard let url = match.url, let host = url.host, !host.isEmpty,
+                  ["https","http"].contains(url.scheme?.lowercased()), url.user == nil, url.password == nil
+            else { return nil }
+            return (match.range,url)
+        } ?? []
+    }
+
     static func directLink(_ text:String) -> Hit? {
         let range = NSRange(text.startIndex..., in:text)
         let bare = !text.contains(":") && !text.contains("@") && text.contains(".") &&

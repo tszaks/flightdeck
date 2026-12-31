@@ -314,7 +314,13 @@ struct TrayShelfView: View {
                 } label: {
                     Label("Paste", systemImage: "doc.on.clipboard")
                 }
-                if shelf.offersSelection {
+                if model.viaMessages && !model.hasAttachment {
+                    Button { model.beginVoice() } label: { Label("Audio",systemImage:"mic") }
+                }
+                if model.canOpenMessages {
+                    Button { model.openMessages() } label: { Label("Messages",systemImage:"message") }
+                }
+                if shelf.offersSelection && !model.viaMessages {
                     Button {
                         model.attachSelection()
                     } label: {
