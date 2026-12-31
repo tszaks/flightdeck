@@ -13,7 +13,7 @@ struct BubbleIdentity: Equatable {
     }
 
     init?(_ turn:ConversationTurn) {
-        guard let message = turn.native, message.id > 0, let stamp = message.date,
+        guard let message = turn.native, message.id > 0, message.retracted != true, message.delivery != "Scheduled", let stamp = message.date,
               message.files.isEmpty, turn.images.isEmpty else { return nil }
         let text = message.outgoing ? turn.question : turn.answer
         guard !text.isEmpty else { return nil }
@@ -59,7 +59,7 @@ enum MessageAction: Equatable {
     }
 
     func allowed(on item: NativeMessage, now: Date) -> Bool {
-        guard item.id > 0, let date = item.date else { return false }
+        guard item.id > 0, item.retracted != true, item.delivery != "Scheduled", let date = item.date else { return false }
         let age = now.timeIntervalSince1970 - date
         switch self {
         case .edit: return item.outgoing && (0..<900).contains(age)

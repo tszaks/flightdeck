@@ -685,7 +685,16 @@ struct Conversation: View {
         }
     }
 
-    private func exchange(_ turn: ConversationTurn, current: Bool) -> some View {
+    @ViewBuilder private func exchange(_ turn: ConversationTurn, current: Bool) -> some View {
+        if let item = turn.native, item.retracted == true {
+            Label(item.outgoing ? "You unsent a message" : "Finn unsent a message",systemImage:"arrow.uturn.backward")
+                .font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity)
+        } else {
+            messageContent(turn,current:current)
+        }
+    }
+
+    private func messageContent(_ turn: ConversationTurn, current: Bool) -> some View {
         let incoming = turn.native?.outgoing == false
         let side: Alignment = incoming ? .leading : .trailing
         return VStack(alignment: .leading, spacing: turn.native == nil ? 10 : 4) {
@@ -803,8 +812,15 @@ struct Conversation: View {
                         Button(count == 1 ? "1 Reply" : "\(count) Replies") { model.showReplies(turn) }
                             .buttonStyle(.link)
                     }
-                    if native.edited { Text("Edited") }
-                    if native.delivery == "Not delivered" {
+                    if native.edited {
+                        Button(model.versions?.id == native.id ? "Hide Edits" : "Edited") { model.toggleVersions(turn) }
+                            .buttonStyle(.link)
+                        if model.versionRequest == native.id { DelayedSpinner() }
+                    }
+                    if native.delivery == "Scheduled", let date = native.date {
+                        Label("Scheduled " + Date(timeIntervalSince1970:date).formatted(date:.abbreviated,time:.shortened),
+                              systemImage:"clock")
+                    } else if native.delivery == "Not delivered" {
                         Text("Not delivered").foregroundStyle(.red)
                     } else if native.id == model.latestOutgoing && model.outbox.isEmpty, let label = native.delivery {
                         Text(label)
@@ -814,6 +830,19 @@ struct Conversation: View {
                     }
                 }.font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
+                if let history = model.versions, history.id == native.id {
+                    ForEach(history.versions.indices.dropLast(),id:\.self) { index in
+                        let older = history.versions[index]
+                        VStack(alignment:incoming ? .leading : .trailing, spacing:2) {
+                            Text(verbatim:older.body).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                                .font(.system(size:CGFloat(model.preferences.textSize))).foregroundStyle(.secondary)
+                                .padding(.horizontal,14).padding(.vertical,8)
+                                .background(.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:16))
+                            Text(Date(timeIntervalSince1970:older.date),style:.time).font(.caption2).foregroundStyle(.secondary)
+                        }.frame(maxWidth:model.bubbleWidth,alignment:side)
+                            .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
+                    }
+                }
             }
         }
     }

@@ -66,19 +66,70 @@ extension Tests {
         print("Committed reply to observer: \(Int(ms)) ms")
     }
 
+    static func versionChecks() throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        let edited = NativeMessage(id:7,outgoing:false,date:1,read:nil,delivery:nil,
+                                   edited:true,reply:nil,badges:"",files:[])
+        let unsent = NativeMessage(id:6,outgoing:true,date:1,read:nil,delivery:nil,
+                                   edited:false,reply:nil,badges:"",files:[],retracted:true)
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                .init(question:"Message unsent", answer:"",pair:nil,native:unsent),
+                .init(question:"",answer:"Let’s meet at seven.",pair:nil,native:edited)
+            ],imessage:true,nativeChat:1))
+        }
+        var complete: ((MessageVersions?) -> Void)?
+        k.finn.versionLookup = { row,chat,callback in
+            guard row == 7, chat == 1 else { callback(nil); return }
+            complete = callback
+        }
+        desk.messageFinn()
+        let model = desk.active
+        let answer = model.currentExchange
+        let list = [MessageVersions.Version(body:"Let’s meet at six.",date:1),
+                    MessageVersions.Version(body:answer.answer,date:2)]
+        let edits = MessageVersions(id:7,chat:1,outgoing:false,versions:list)
+        check(complete == nil && model.versions == nil,"revisions fetched only on explicit tap")
+        model.toggleVersions(model.transcript[0])
+        check(complete == nil && BubbleIdentity(model.transcript[0]) == nil,"unsent text has no actions or history")
+        model.toggleVersions(answer)
+        complete?(MessageVersions(id:7,chat:2,outgoing:false,versions:list))
+        check(model.versions == nil,"reject edits from another chat")
+        model.warning = ""
+        model.toggleVersions(answer)
+        complete?(edits)
+        check(model.versions == edits && model.answer == list.last?.body,"display original without replacing current text")
+        try Proof.render(model,"edited-message")
+        model.back()
+        check(model.versions == nil,"escape clears history")
+        model.toggleVersions(answer)
+        model.hide()
+        complete?(edits)
+        check(model.versions == nil && k.finn.questions.isEmpty && k.finn.homeSends.isEmpty,"late edits stay private")
+    }
+
     static func nativeChecks(_ root: URL) throws {
         let file = root.appendingPathComponent("messages.sqlite")
         var db: OpaquePointer?
         guard sqlite3_open(file.path,&db) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
         defer { sqlite3_close(db) }
-        func exec(_ sql:String) {
-            check(sqlite3_exec(db,sql,nil,nil,nil) == SQLITE_OK,"native watcher fixture write")
+        // Both databases use WAL. A concurrent reader must not reject a fixture write.
+        sqlite3_busy_timeout(db,500)
+        func exec(_ sql:String, line:Int = #line) {
+            let result = sqlite3_exec(db,sql,nil,nil,nil)
+            check(result == SQLITE_OK,"native watcher fixture write at \(line), SQLite code \(result)")
         }
         exec("""
+        PRAGMA journal_mode=WAL;
         CREATE TABLE message(date_read,is_delivered,error,date_edited,date_retracted,is_sent,is_system_message,item_type);
         CREATE TABLE chat_message_join(chat_id,message_id,message_date);
         INSERT INTO message VALUES(0,1,0,0,0,1,0,0),(0,1,0,0,0,1,0,0);
         INSERT INTO chat_message_join VALUES(1,1,10),(2,2,20);
+        ALTER TABLE message ADD COLUMN date INTEGER DEFAULT 0;
+        ALTER TABLE message ADD COLUMN schedule_state INTEGER DEFAULT 0;
+        ALTER TABLE message ADD COLUMN associated_message_type INTEGER DEFAULT 0;
         CREATE TABLE sessions(id,source,profile_name,chat_type,hidden,archived,end_reason,turn_started_at);
         INSERT INTO sessions VALUES('dm','photon','finn','dm',0,0,NULL,NULL);
         """)
@@ -101,16 +152,24 @@ extension Tests {
         exec("UPDATE sessions SET turn_started_at=NULL")
         RunLoop.main.run(until:Date().addingTimeInterval(0.4))
         check(activity == [false,true,false], "work indicator clears when Finn finishes")
-        exec("ALTER TABLE message ADD COLUMN associated_message_type INTEGER DEFAULT 0")
+        var rescheduled = false
+        let scheduled = Task { @MainActor in
+            rescheduled = await Hermes.nativeChange(in:file,chat:1,after:1)
+        }
+        defer { scheduled.cancel() }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.15))
+        exec("UPDATE message SET date=500, schedule_state=1 WHERE ROWID=1")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.4))
+        check(rescheduled,"rescheduling refreshes the bubble without a new row")
         var received: Int?
         let reader = Task { @MainActor in
             received = await Hermes.nextNativeText(in:file,chat:1,after:1)
         }
         defer { reader.cancel() }
-        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,2006); INSERT INTO chat_message_join VALUES(1,3,30)")
+        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,2006); INSERT INTO chat_message_join VALUES(1,3,30)")
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         check(received == nil,"history indicator ignores reactions and another chat")
-        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0); INSERT INTO chat_message_join VALUES(1,4,40)")
+        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,0); INSERT INTO chat_message_join VALUES(1,4,40)")
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         check(received == 4,"a new message is detected without changing pages")
         check(Results.messageLinks("Read https://example.org and file:///secret").count == 1, "web-only native links")
@@ -142,6 +201,7 @@ extension Tests {
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try versionChecks()
         try nativeChecks(root)
         linkAndReplyChecks()
         for i in 0..<3 {

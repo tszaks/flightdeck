@@ -671,6 +671,14 @@ def read_messages():
 
 async def main():
     request = json.load(sys.stdin)
+    if request.get("operation") == "message-versions":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from native_messages import linked_history
+        data = linked_history(messages_link(), configured_home(), 1, revision=int(request["row"]))
+        if data and data["chat"] != int(request["chat"]):
+            data = None
+        emit(type="result", exit_code=0 if data else 1, text=json.dumps(data) if data else "")
+        return
     if request.get("operation") == "check-link":
         link = messages_link()
         if not link or not current_home() or link["home"] != configured_home():

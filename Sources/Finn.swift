@@ -265,6 +265,7 @@ struct NativeMessage: Decodable, Equatable {
     let files: [File]
     var replyRow: Int? = nil
     var replies: Int? = nil
+    var retracted: Bool? = nil
 }
 
 struct ThreadHistory: Decodable {
@@ -398,8 +399,10 @@ extension Hermes {
         guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return false }
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
+        let scheduled = sqlite3_table_column_metadata(db,nil,"message","schedule_state",nil,nil,nil,nil,nil) == SQLITE_OK
+        let extra = scheduled ? ",m.date,m.schedule_state" : ""
         let sql = """
-            SELECT m.ROWID,m.date_read,m.is_delivered,m.error,m.date_edited,m.date_retracted,m.is_sent
+            SELECT m.ROWID,m.date_read,m.is_delivered,m.error,m.date_edited,m.date_retracted,m.is_sent\(extra)
             FROM chat_message_join j JOIN message m ON m.ROWID=j.message_id
             WHERE j.chat_id=? AND m.is_system_message=0 AND m.item_type=0
             ORDER BY j.message_date DESC,j.message_id DESC LIMIT 32
@@ -411,7 +414,7 @@ extension Hermes {
             var values = [Int64]()
             var result = sqlite3_step(statement)
             while result == SQLITE_ROW {
-                for i:Int32 in 0..<7 { values.append(sqlite3_column_int64(statement,i)) }
+                for i:Int32 in 0..<sqlite3_column_count(statement) { values.append(sqlite3_column_int64(statement,i)) }
                 result = sqlite3_step(statement)
             }
             sqlite3_reset(statement)
@@ -444,9 +447,10 @@ extension Hermes {
               sqlite3_bind_text(statement,1,session,-1,unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { return }
         var last: Bool?
         while !Task.isCancelled {
-            let working = sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_int(statement,0) == 1
+            let status = sqlite3_step(statement)
+            let working = status == SQLITE_ROW && sqlite3_column_int(statement,0) == 1
             sqlite3_reset(statement)
-            if last != working { last = working; await receive(working) }
+            if (status == SQLITE_ROW || status == SQLITE_DONE) && last != working { last = working; await receive(working) }
             do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
         }
     }
@@ -478,5 +482,46 @@ extension Hermes {
             do { try await Task.sleep(for:.milliseconds(150)) } catch { return nil }
         }
         return nil
+    }
+}
+
+struct MessageVersions: Decodable, Equatable {
+    struct Version: Decodable, Equatable {
+        let body: String
+        let date: TimeInterval
+    }
+    let id: Int
+    let chat: Int
+    let outgoing: Bool
+    let versions: [Version]
+
+    func verified(for turn: ConversationTurn, chatID: Int) -> Bool {
+        guard let message = turn.native, message.edited, message.retracted != true,
+              id == message.id, chat == chatID, outgoing == message.outgoing,
+              (2...6).contains(versions.count), let current = versions.last,
+              current.body.utf8.elementsEqual((outgoing ? turn.question : turn.answer).utf8) else { return false }
+        return versions.allSatisfy { !$0.body.isEmpty && $0.date.isFinite } &&
+            zip(versions,versions.dropFirst()).allSatisfy { $0.date <= $1.date }
+    }
+}
+
+protocol VersionReader {
+    func readVersions(_ row: Int, chat: Int, receive: @escaping (MessageVersions?) -> Void)
+}
+
+extension Hermes: VersionReader {
+    func readVersions(_ row: Int, chat: Int, receive: @escaping (MessageVersions?) -> Void) {
+        guard let script = Bundle.main.url(forResource:"controls",withExtension:"py"),
+              let input = try? JSONEncoder().encode(["operation":"message-versions","row":String(row),"chat":String(chat)])
+        else { receive(nil); return }
+        let python = URL(fileURLWithPath:NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
+        var done = false
+        do {
+            _ = try launch(python,["-IB",script.path],input:input) { event in
+                guard !done, case .result(let value,_,let code) = event else { return }
+                done = true
+                receive(code == 0 ? try? JSONDecoder().decode(MessageVersions.self,from:Data(value.utf8)) : nil)
+            }
+        } catch { receive(nil) }
     }
 }

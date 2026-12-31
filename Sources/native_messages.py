@@ -71,12 +71,13 @@ def related(db, chat, rows):
     quotes, counts, reactions = {}, {}, {}
     if parents:
         marks = ",".join("?" for _ in parents)
-        for rid,key,text,blob,retracted in db.execute(f"""
-            SELECT m.rowid,m.guid,m.text,substr(m.attributedBody,1,263168),m.date_retracted
+        for rid,key,text,blob,retracted,edited in db.execute(f"""
+            SELECT m.rowid,m.guid,m.text,substr(m.attributedBody,1,263168),m.date_retracted,m.date_edited
             FROM message m JOIN chat_message_join j ON m.rowid=j.message_id
             WHERE j.chat_id=? AND m.guid IN ({marks}) AND m.item_type=0 AND m.is_system_message=0
               AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
             """,(chat,*parents)):
+            retracted = retracted or (edited and summary(db,chat,rid).get("rp"))
             quotes[key] = (rid,(message_text(text,blob,retracted) or "Attachment")[:120])
     if keys:
         marks = ",".join("?" for _ in keys)
@@ -109,7 +110,7 @@ def related(db, chat, rows):
     return quotes,counts,badges
 
 
-def history(db, guid, limit=120, before=0, thread=0):
+def verified_chat(db, guid):
     match = PHONE.fullmatch(guid)
     if not match:
         return None
@@ -117,7 +118,71 @@ def history(db, guid, limit=120, before=0, thread=0):
         JOIN handle h ON h.rowid=j.handle_id WHERE c.guid=? LIMIT 2""",(guid,)).fetchall()
     if len(handles)!=1 or handles[0][1] != match[1]:
         return None
-    chat = handles[0][0]
+    return handles[0][0]
+
+
+def summary(db, chat, row_id):
+    # Only interpret the metadata of one verified row, never unarchive objects.
+    import plistlib
+    try:
+        result = db.execute("""
+            SELECT m.message_summary_info FROM message m
+            JOIN chat_message_join j ON m.rowid=j.message_id
+            WHERE j.chat_id=? AND m.rowid=? AND length(m.message_summary_info)<=1048576
+            """, (chat, row_id)).fetchone()
+        if not result or not isinstance(result[0], bytes) or not result[0].startswith(b"bplist00"):
+            return {}
+        info = plistlib.loads(result[0],fmt=plistlib.FMT_BINARY)
+        return info if isinstance(info,dict) else {}
+    except (sqlite3.OperationalError,ValueError,TypeError,OverflowError,RecursionError,plistlib.InvalidFileException):
+        return {}
+
+
+def revisions(db, guid, row_id):
+    """Fetch older versions only on the user's explicit request."""
+    import math
+    chat = verified_chat(db, guid)
+    if not chat or type(row_id) is not int or row_id <= 0:
+        return None
+    row = db.execute("""
+        SELECT m.text,substr(m.attributedBody,1,263168),m.date,m.date_edited,m.is_from_me
+        FROM message m JOIN chat_message_join j ON m.rowid=j.message_id
+        WHERE j.chat_id=? AND m.rowid=? AND m.date_edited>0 AND coalesce(m.date_retracted,0)=0
+          AND m.item_type=0 AND m.is_system_message=0
+          AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
+        """,(chat,row_id)).fetchone()
+    if not row:
+        return None
+    info = summary(db,chat,row_id)
+    edits = info.get("ec")
+    if info.get("rp") or not isinstance(edits,dict) or len(edits)!=1:
+        return None
+    entries = next(iter(edits.values()))
+    if not isinstance(entries,list) or not 2 <= len(entries) <= 6:
+        return None
+    versions = []
+    for item in entries:
+        if not isinstance(item,dict):
+            return None
+        text = plain_body(item.get("t")).replace("\ufffc","").strip("\n")
+        when = item.get("d")
+        if not text or type(when) not in (int,float) or not math.isfinite(when) or when < 0:
+            return None
+        date = when+978307200
+        if versions and date < versions[-1]["date"]:
+            return None
+        versions.append(dict(body=text,date=date))
+    if (versions[-1]["body"] != message_text(row[0],row[1],False) or
+            not row[2] or abs(entries[0]["d"]-row[2]/1e9) >= 1 or
+            abs(entries[-1]["d"]-row[3]/1e9) >= 1):
+        return None
+    return dict(id=row_id, chat=chat, outgoing=bool(row[4]), versions=versions)
+
+
+def history(db, guid, limit=120, before=0, thread=0):
+    chat = verified_chat(db, guid)
+    if not chat:
+        return None
     limit = max(1,min(limit,2000))
     args = [chat]
     boundary = ""
@@ -135,10 +200,13 @@ def history(db, guid, limit=120, before=0, thread=0):
             return None
         boundary = "AND (j.message_date,j.message_id) < (?,?)"
         args.extend((point[0],before))
+    columns = {column[1] for column in db.execute("PRAGMA table_info(message)")}
+    scheduling = ("(m.schedule_type>0 AND m.schedule_state>0)"
+                  if {"schedule_type", "schedule_state"} <= columns else "0")
     rows = db.execute(f"""
         SELECT m.rowid,m.guid,m.text,substr(m.attributedBody,1,263168),m.is_from_me,m.date,m.date_read,
             m.is_delivered,m.error,m.associated_message_type,m.associated_message_guid,m.associated_message_emoji,
-            m.thread_originator_guid,m.date_edited,m.date_retracted,m.cache_has_attachments,m.is_sent
+            m.thread_originator_guid,m.date_edited,m.date_retracted,m.cache_has_attachments,m.is_sent,{scheduling}
         FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
         WHERE j.chat_id=? AND m.is_system_message=0 AND m.item_type=0
         {boundary}
@@ -149,9 +217,10 @@ def history(db, guid, limit=120, before=0, thread=0):
     by_id, counts, badges = related(db,chat,rows[:limit])
     turns = []
     for row in reversed(rows[:limit]):
-        rid,key,text,blob,mine,date,read,delivered,error,kind,target,emoji,parent,edited,retracted,files,sent = row
+        rid,key,text,blob,mine,date,read,delivered,error,kind,target,emoji,parent,edited,retracted,files,sent,scheduled = row
         if kind and 2000 <= kind < 4000:
             continue
+        retracted = retracted or (edited and summary(db,chat,rid).get("rp"))
         body = message_text(text,blob,retracted)
         items = list(media(db,rid)) if files and not retracted else []
         if not body and not items:
@@ -160,22 +229,23 @@ def history(db, guid, limit=120, before=0, thread=0):
         others = [f for f in items if not f["mime"].startswith("image/")]
         delivery = None
         if mine and not retracted:
-            delivery = "Not delivered" if error else "Read" if read else "Delivered" if delivered else "Sent" if sent else "Sending…"
+            delivery = ("Not delivered" if error else "Read" if read else "Delivered" if delivered
+                        else "Sent" if sent else "Scheduled" if scheduled and date else "Sending…")
         stamp = lambda value: value/1e9+978307200 if value else None
         quoted = by_id.get(parent) if parent and parent != key else None
         native = dict(id=rid, outgoing=bool(mine), date=stamp(date), read=stamp(read) if mine else None,
-                      delivery=delivery, edited=bool(edited and not retracted), files=others,
+                      delivery=delivery, edited=bool(edited and not retracted), retracted=bool(retracted), files=others,
                       reply=quoted[1] if quoted else ("Original unavailable" if parent and parent!=key else None),
                       replyRow=quoted[0] if quoted else None, badges=badges.get(key,""),replies=counts.get(key,0))
         by_id[key] = (rid, (body or "Attachment")[:120])
         turns.append(dict(question=body if mine else "",answer="" if mine else body,images=photos,
                                native=native,userRow=rid if mine else None))
     return dict(turns=turns,thread=thread,lastRow=max((row[0] for row in rows),default=0),
-                nativeChat=chat,recipient=match[1],more=len(rows)>limit,
+                nativeChat=chat,recipient=guid.split(";")[-1],more=len(rows)>limit,
                 cursor=rows[limit-1][0] if len(rows)>limit else None)
 
 
-def linked_history(link, home, limit, before=0, thread=0):
+def linked_history(link, home, limit, before=0, thread=0, revision=None):
     if not link or link.get("home") != home:
         return None
     path = Path.home()/"Library/Messages/chat.db"
@@ -183,6 +253,8 @@ def linked_history(link, home, limit, before=0, thread=0):
         with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=0.25)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
+            if revision is not None:
+                return revisions(db,link["chat"],revision)
             return history(db,link["chat"],limit,before,thread)
     except (OSError,sqlite3.Error,ValueError):
         return None

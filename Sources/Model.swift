@@ -308,6 +308,42 @@ final class Model: ObservableObject {
     private var nativeIDs = [Int:UUID]()
     @Published private(set) var latestNative: NativeMessage?
     private(set) var latestOutgoing: Int?
+    @Published private(set) var versions: MessageVersions?
+    @Published private(set) var versionRequest: Int?
+    private var versionToken: UUID?
+
+    func clearVersions() {
+        versionToken = nil
+        versionRequest = nil
+        versions = nil
+    }
+
+    func toggleVersions(_ turn:ConversationTurn) {
+        guard let item = turn.native, item.edited, item.retracted != true, let chat = nativeChat,
+              !hidden, let reader = backend as? VersionReader else { return }
+        if versions?.id == item.id || versionRequest == item.id {
+            clearVersions()
+            resize()
+            return
+        }
+        clearVersions()
+        let token = UUID()
+        versionToken = token
+        versionRequest = item.id
+        reader.readVersions(item.id,chat:chat) { [weak self] result in
+            guard let self, !self.hidden, self.nativeChat == chat, self.versionToken == token else { return }
+            self.clearVersions()
+            let visible = self.replies?.items ?? (self.transcript + [self.currentExchange])
+            guard let result, let current = visible.first(where: { $0.id == turn.id }),
+                  result.verified(for:current,chatID:chat) else {
+                self.attachmentError("Edit history is unavailable for this message.")
+                return
+            }
+            self.versions = result
+            self.resize()
+        }
+    }
+
     struct ReplyThread {
         let anchor: Int
         let source: ConversationTurn
@@ -368,12 +404,14 @@ final class Model: ObservableObject {
                 if row.native?.id == self.latestOutgoing { height += 20 }
                 if height >= 440 { break }
             }
+            self.clearVersions()
             self.replies = ReplyThread(anchor:anchor,source:turn,items:rows,height:min(440,height))
             self.resize()
         }
     }
 
     func closeReplies() {
+        clearVersions()
         replyLookup = nil
         replies = nil
         resize()
@@ -448,6 +486,7 @@ final class Model: ObservableObject {
                 self.historyUnavailable = true
                 return
             }
+            self.clearVersions()
             self.recipient = result.recipient
             if self.nativeChat == nil && result.nativeChat != nil { self.lastObservedRow = 0 }
             self.pageBoundary = before
@@ -487,7 +526,9 @@ final class Model: ObservableObject {
             let pending = self.viaMessages ? result.pendingText : nil
             self.waitingOnPhone = pending != nil
             let last = pending == nil ? history.popLast() : nil
-            self.latestOutgoing = result.turns.last(where: { $0.native?.outgoing == true })?.native?.id
+            self.latestOutgoing = result.turns.last(where: {
+                $0.native?.outgoing == true && $0.native?.delivery != "Scheduled" && $0.native?.retracted != true
+            })?.native?.id
             self.latestNative = last?.native
             self.receipts = pairs
             self.transcript = history
@@ -638,11 +679,14 @@ final class Model: ObservableObject {
         return min(5*line, max(0, ceil(size.height)-line))
     }
     var height: CGFloat {
+        let previousHeight = versions?.versions.dropLast().reduce(CGFloat.zero) {
+            $0 + bubbleHeight($1.body) + 24
+        } ?? 0
         if let replies {
             let draftHeight = max(44,min(124,bubbleHeight(replyDraft)))
-            return preview == nil ? min(440,replies.height + draftHeight + 12 + (notice.isEmpty ? 0 : 32)) : 440
+            return preview == nil ? min(440,replies.height + previousHeight + draftHeight + 12 + (notice.isEmpty ? 0 : 32)) : 440
         }
-        return (messageEditor ? min(440,contentHeight + editorGrowth) : contentHeight) + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32)
+        return (messageEditor ? min(440,contentHeight + previousHeight + editorGrowth) : contentHeight) + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32)
     }
     func apply(_ prefs: Preferences, warning message: String) {
         let old = preferences
@@ -1215,6 +1259,7 @@ final class Model: ObservableObject {
     private static let discardPreview = "Press Escape again to discard your follow-up and close the preview."
 
     func back() {
+        if versions != nil || versionRequest != nil { clearVersions(); resize(); return }
         if replies != nil && preview == nil { closeReplies(); return }
         if let voice { voice.cancel(); return }
         if shelf != nil { closeShelf(); return }
@@ -1683,6 +1728,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        clearVersions()
         replies = nil
         replyLookup = nil
         replyDrafts = replyDrafts.filter { LocalState.eligible($0.value,types:[]) }

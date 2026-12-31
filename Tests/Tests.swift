@@ -37,6 +37,7 @@ final class FakeFinn: FinnBackend, ReactionBackend {
     var homeSends = [String]()
     var sentAsMessage = false
     var sentPhotos = [TrayAsset]()
+    var versionLookup: ((Int,Int,@escaping (MessageVersions?)->Void)->Void)?
     var readReplies: ((Int, @escaping (ThreadHistory?) -> Void) -> Void)?
     var readPage: ((Int) -> ThreadHistory?)?
     var readHistory: ((String, @escaping (ThreadHistory?) -> Void) -> Void)?
@@ -305,5 +306,12 @@ extension FakeFinn: ThreadReader, HomeSender {
         homeSends.append(text)
         events.append(receive)
         return { self.stops += 1 }
+    }
+}
+
+extension FakeFinn: VersionReader {
+    func readVersions(_ row:Int,chat:Int,receive:@escaping (MessageVersions?)->Void) {
+        guard let versionLookup,!unavailable else { receive(nil);return }
+        versionLookup(row,chat,receive)
     }
 }

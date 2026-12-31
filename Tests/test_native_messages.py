@@ -104,3 +104,75 @@ class NativeHistory(unittest.TestCase):
         self.db.execute("UPDATE message SET thread_originator_guid='c' WHERE guid='b'")
         self.assertNotIn("private",str(self.history()))
         self.assertIsNone(history(self.db,'any;-;+10000000001',thread=2))
+
+class EditHistory(unittest.TestCase):
+    history = NativeHistory.history
+    def setUp(self):
+        NativeHistory.setUp(self)
+        self.db.execute('ALTER TABLE message ADD COLUMN message_summary_info BLOB')
+        self.db.execute("UPDATE message SET date=1000000000,date_edited=4000000000 WHERE guid='b'")
+        self.set_summary({'ec':{'0':[self.entry("Earlier",1),self.entry("Hi again",4)]}})
+
+    def entry(self,text,stamp):
+        return {'t':b'streamtyped\x01+' + bytes([len(text.encode())]) + text.encode(),'d':stamp}
+
+    def set_summary(self,value):
+        import plistlib
+        self.db.execute("UPDATE message SET message_summary_info=? WHERE guid='b'",
+                        (plistlib.dumps(value,fmt=plistlib.FMT_BINARY),))
+
+    def revisions(self):
+        from native_messages import revisions
+        return revisions(self.db,'any;-;+10000000001',2)
+
+    def test_history_only_on_demand(self):
+        page = self.history()
+        self.assertNotIn('Earlier',str(page))
+        self.assertTrue(page['turns'][1]['native']['edited'])
+        self.assertEqual(self.revisions()['versions'],[
+            dict(body="Earlier",date=978307201),dict(body="Hi again",date=978307204)])
+        self.set_summary({'ec':{'1':[self.entry("Original",1),self.entry("Hi again",4)]}})
+        self.assertEqual(self.revisions()['versions'][0]['body'],'Original')
+
+    def test_retracted_parts_never_disclosed(self):
+        self.set_summary({'rp':[0],'ec':{'0':[self.entry("hidden",1),self.entry("Hi again",4)]}})
+        self.assertIsNone(self.revisions())
+        self.assertNotIn('Hi again',str(self.history()))
+        self.db.execute("UPDATE message SET text=NULL WHERE guid='b'")
+        self.assertEqual(self.history()['turns'][1]['answer'],'Message unsent')
+
+    def test_bad_revision_refused(self):
+        from native_messages import revisions
+        self.assertIsNone(revisions(self.db,'any;-;+10000000002',2))
+        for versions in [[self.entry("Earlier",1),self.entry("different",4)],
+                         [self.entry("Earlier",1),self.entry("Hi again",3),self.entry("Hi again",2)],
+                         [dict(t=b'not a string',d=1),self.entry("Hi again",4)]]:
+            self.set_summary({'ec':{'0':versions}})
+            self.assertIsNone(self.revisions())
+        self.db.execute("UPDATE message SET message_summary_info=x'ffff' WHERE guid='b'")
+        self.assertIsNone(self.revisions())
+
+class ScheduledHistory(unittest.TestCase):
+    history = NativeHistory.history
+
+    def setUp(self):
+        NativeHistory.setUp(self)
+        self.db.executescript("""
+            ALTER TABLE message ADD COLUMN schedule_type INTEGER DEFAULT 0;
+            ALTER TABLE message ADD COLUMN schedule_state INTEGER DEFAULT 0;
+            UPDATE message SET is_sent=0, is_delivered=0, schedule_type=1, schedule_state=1,
+              date=4000000000000000000 WHERE guid='a';
+        """)
+
+    def test_future_outgoing_is_not_delivered(self):
+        native = self.history()['turns'][0]['native']
+        self.assertEqual(native['delivery'],'Scheduled')
+        self.assertIsNotNone(native['date'])
+        self.db.execute("UPDATE message SET is_sent=1,is_delivered=1 WHERE guid='a'")
+        self.assertEqual(self.history()['turns'][0]['native']['delivery'],'Delivered')
+        self.db.execute("UPDATE message SET error=25 WHERE guid='a'")
+        self.assertEqual(self.history()['turns'][0]['native']['delivery'],'Not delivered')
+
+    def test_time_alone_is_not_a_schedule(self):
+        self.db.execute("UPDATE message SET schedule_type=0,schedule_state=0")
+        self.assertEqual(self.history()['turns'][0]['native']['delivery'],'Sending…')
