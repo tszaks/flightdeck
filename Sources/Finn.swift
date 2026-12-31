@@ -361,7 +361,7 @@ extension Hermes: HomeSender {
 }
 
 protocol ThreadReader {
-    func history(_ session: String, limit: Int, before: Int, thread: Int, newer: Int, completion: @escaping (ThreadHistory?) -> Void)
+    func history(_ session: String, limit: Int, before: Int, thread: Int, newer: Int, hold: Int, completion: @escaping (ThreadHistory?) -> Void)
 }
 
 extension Hermes: ThreadReader {
@@ -369,9 +369,9 @@ extension Hermes: ThreadReader {
         history(session, limit:120, completion:completion)
     }
 
-    func history(_ session: String, limit: Int, before: Int = 0, thread: Int = 0, newer: Int = 0, completion: @escaping (ThreadHistory?) -> Void) {
+    func history(_ session: String, limit: Int, before: Int = 0, thread: Int = 0, newer: Int = 0, hold: Int = 0, completion: @escaping (ThreadHistory?) -> Void) {
         guard let script = Bundle.main.url(forResource:"controls", withExtension:"py"),
-              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session,"limit":String(limit),"before":String(before),"thread":String(thread),"newer":String(newer)])
+              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session,"limit":String(limit),"before":String(before),"thread":String(thread),"newer":String(newer),"hold":String(hold)])
         else { completion(nil); return }
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         var finished = false
@@ -509,29 +509,41 @@ extension Hermes {
 extension Hermes {
     // An older page stays in place when a new message arrives. Ignore Tapbacks
     // and delivery updates so they don't incorrectly signal unread messages.
-    static func nextNativeText(in database:URL,chat:Int,after:Int) async -> Int? {
+    static func observeArrivals(in database:URL,chat:Int,after:Int,
+                                receive:@escaping @MainActor (Int?) -> Void) async {
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return nil }
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
+        guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return }
+        var statement: OpaquePointer?, version: OpaquePointer?
+        defer { sqlite3_finalize(statement); sqlite3_finalize(version) }
         let sql = """
             SELECT m.rowid FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
             WHERE j.chat_id=? AND j.message_id>? AND m.is_system_message=0 AND m.item_type=0
+            AND m.is_from_me=0 AND coalesce(m.date_retracted,0)=0
             AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
-            ORDER BY j.message_id DESC LIMIT 1
+            ORDER BY j.message_date,j.message_id LIMIT 1
             """
         guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
               sqlite3_bind_int64(statement,1,Int64(chat)) == SQLITE_OK,
-              sqlite3_bind_int64(statement,2,Int64(after)) == SQLITE_OK else { return nil }
+              sqlite3_bind_int64(statement,2,Int64(after)) == SQLITE_OK,
+              sqlite3_prepare_v2(db,"PRAGMA data_version",-1,&version,nil) == SQLITE_OK else { return }
+        var previous: Int64?
+        var last: Int?
         while !Task.isCancelled {
-            let result = sqlite3_step(statement)
-            if result == SQLITE_ROW { return Int(sqlite3_column_int64(statement,0)) }
-            sqlite3_reset(statement)
-            guard result == SQLITE_DONE || result == SQLITE_BUSY || result == SQLITE_LOCKED else { return nil }
-            do { try await Task.sleep(for:.milliseconds(150)) } catch { return nil }
+            guard sqlite3_step(version) == SQLITE_ROW else { return }
+            let current = sqlite3_column_int64(version,0)
+            sqlite3_reset(version)
+            if current != previous {
+                let result = sqlite3_step(statement)
+                let first = result == SQLITE_ROW ? Int(sqlite3_column_int64(statement,0)) : nil
+                sqlite3_reset(statement)
+                guard result == SQLITE_ROW || result == SQLITE_DONE else { return }
+                if previous == nil || first != last { await receive(first) }
+                previous = current
+                last = first
+            }
+            do { try await Task.sleep(for:.milliseconds(150)) } catch { return }
         }
-        return nil
     }
 }
 

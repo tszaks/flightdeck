@@ -124,9 +124,17 @@ struct LauncherView: View {
         return VStack(spacing: 0) {
             if let tool = model.tool, let exchange = tool.exchange {
                 MessagesPreview(exchange:exchange,id:tool.id,model:model)
-            } else if model.inConversation { Conversation(model: model).id(model.pageBoundary) }
+            } else if model.inConversation { Conversation(model: model).id(model.historyViewport) }
             else if composing { Spacer(minLength: 0) }
             if model.replies == nil {
+            if model.inConversation && model.hasNewMessages {
+                Button { model.showNewMessages() } label: {
+                    Label("New messages",systemImage:"arrow.down")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal,12).padding(.vertical,5)
+                        .background(.primary.opacity(0.07),in:Capsule())
+                }.buttonStyle(.plain).padding(.bottom,6).fixedSize()
+            }
             if model.viaMessages && model.hasAttachment { MessageFiles(model:model) }
             HStack(spacing: chat ? 8 : 18) {
                 if waiting {
@@ -278,7 +286,7 @@ struct LauncherView: View {
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .task(id: model.observedPage) { await model.watchPage() }
-            .task(id: model.watchingPast) { await model.watchPast() }
+            .task(id: model.arrivalWatch) { await model.watchPast() }
             .task(id: model.watchedSession) { await model.watchReplies() }
             .task(id: model.activitySession) { await model.watchActivity() }
             .overlay { if dragActive && model.canAttach { RoundedRectangle(cornerRadius:25).strokeBorder(model.preferences.color,lineWidth:2).allowsHitTesting(false) } }

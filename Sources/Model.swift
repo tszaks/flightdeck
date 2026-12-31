@@ -436,7 +436,10 @@ final class Model: ObservableObject {
     private var pageHistory: HistoryWatch?
     @Published private(set) var nativeChat: Int?
     @Published private(set) var moreHistory = false
-    @Published private(set) var hasNewMessages = false
+    @Published private(set) var firstArrival: Int?
+    var hasNewMessages: Bool { firstArrival != nil }
+    @Published private(set) var historyViewport = UUID()
+    private var arrivalFloor = 0
     private let historyLimit = 120
     private var historyCursor: Int?
     @Published private(set) var pageBoundary = 0
@@ -671,7 +674,7 @@ final class Model: ObservableObject {
               let anchor = turn.native?.id, anchor > 0, !hidden, voice == nil else { return }
         let token = UUID()
         replyLookup = token
-        reader.history(session, limit:historyLimit, before:0, thread:anchor, newer:0) { [weak self] result in
+        reader.history(session, limit:historyLimit, before:0, thread:anchor, newer:0, hold:0) { [weak self] result in
             guard let self, self.replyLookup == token, !self.hidden, self.session == session, self.nativeChat == chat else { return }
             self.replyLookup = nil
             guard let result, result.session == session, result.nativeChat == chat, result.thread == anchor,
@@ -758,7 +761,7 @@ final class Model: ObservableObject {
         let token = UUID()
         let source = pageBoundary
         scrollFetch = token
-        reader.history(session,limit:historyLimit,before:older ? pivot : 0,thread:0,newer:newer ? pivot : 0) { [weak self] page in
+        reader.history(session,limit:historyLimit,before:older ? pivot : 0,thread:0,newer:newer ? pivot : 0,hold:0) { [weak self] page in
             guard let self, self.scrollFetch == token else { return }
             self.scrollFetch = nil
             guard self.pageBoundary == source, self.inConversation, !self.hidden, !self.restoringHistory,
@@ -777,6 +780,12 @@ final class Model: ObservableObject {
                 self.resumeAt = edgeID
             }
         }
+    }
+
+    func showNewMessages() {
+        guard let first = firstArrival, !restoringHistory, let session else { return }
+        if replies != nil { closeReplies() }
+        restoreThread(session,newer:first,jumpToArrival:true)
     }
 
     func olderMessages() {
@@ -894,9 +903,12 @@ final class Model: ObservableObject {
         restoreThread(session,before:match.before,match:match,token:state.token)
     }
 
-    func restoreThread(_ saved: String, before requested: Int = 0, newer:Int = 0, match:MessageMatches.Match? = nil, token:UUID? = nil, window:ThreadHistory? = nil) {
+    func restoreThread(_ saved: String, before requested: Int = 0, newer:Int = 0, match:MessageMatches.Match? = nil, token:UUID? = nil, window:ThreadHistory? = nil,
+                       refresh:Bool = false, jumpToArrival:Bool = false) {
         guard let reader = backend as? ThreadReader, !running, control == nil, !restoringHistory else { return }
         cancelScrollHistory()
+        let hold = refresh && pageBoundary == 0 && requested == 0 && nativeChat != nil &&
+            outbox.isEmpty && (answerOffset != nil || scrollToTurn != nil || resumeAt != nil) ? lastObservedRow : 0
         restoringHistory = true
         historyUnavailable = false
         let apply: (ThreadHistory?) -> Void = { [weak self] result in
@@ -927,9 +939,15 @@ final class Model: ObservableObject {
             }
             guard !result.session.isEmpty else { return }
             let before = result.pageBoundary ?? requested
-            if newer != 0 {
+            let pinned = hold > 0 && before > hold && self.pageBoundary == 0
+            if pinned {
+                guard result.session == saved, result.nativeChat == self.nativeChat,
+                      self.outbox.isEmpty, !self.hidden,
+                      self.answerOffset != nil || self.scrollToTurn != nil || self.resumeAt != nil else { return }
+            } else if newer != 0 {
                 guard let boundary = result.pageBoundary, boundary >= 0, boundary != newer,
-                      self.pageBoundary == newer, result.session == saved,
+                      (jumpToArrival ? (self.firstArrival == newer && result.resumeRow == newer) : self.pageBoundary == newer),
+                      result.session == saved,
                       result.nativeChat == self.nativeChat, result.imessage == true,
                       result.resumeRow.map({ id in result.turns.contains(where:{ $0.native?.id == id }) }) ?? (boundary == 0)
                 else {
@@ -970,14 +988,19 @@ final class Model: ObservableObject {
             if self.warning == "Couldn’t load newer messages. Try Latest." || self.warning == "No more messages here." {
                 self.warning = self.settingsWarning
             }
-            if before != self.pageBoundary || match != nil {
+            if !pinned && (before != self.pageBoundary || match != nil || jumpToArrival) {
+                self.historyViewport = UUID()
                 self.answerOffset = nil
                 self.scrollToTurn = nil
                 self.resumeAt = nil
                 self.resumeAnchor = .top
             }
             self.pageBoundary = before
-            if before == 0 { self.hasNewMessages = false }
+            if pinned { self.firstArrival = before }
+            if before == 0 || jumpToArrival {
+                self.firstArrival = nil
+                self.arrivalFloor = result.turns.compactMap { $0.native?.id }.max() ?? 0
+            }
             self.historyCursor = result.cursor
             self.nativeChat = result.nativeChat
             self.pageMedia = result.mediaWatch ?? []
@@ -1037,7 +1060,8 @@ final class Model: ObservableObject {
             self.checked = []
             self.completed = last != nil
             self.reconcileEdit()
-            if newer != 0, let resume = result.resumeRow {
+            if newer != 0, let resume = result.resumeRow,
+               before != 0 || self.latestNative?.id != resume {
                 self.resumeAt = self.nativeIDs[resume]
             }
             if let match {
@@ -1048,7 +1072,7 @@ final class Model: ObservableObject {
             if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
         if let window { apply(window) }
-        else { reader.history(saved,limit:historyLimit,before:requested,thread:0,newer:newer,completion:apply) }
+        else { reader.history(saved,limit:historyLimit,before:requested,thread:0,newer:newer,hold:hold,completion:apply) }
     }
 
     private func beginQuestion(_ text: String, continuing: Bool) {
@@ -2348,7 +2372,7 @@ extension Model {
                 if let thread = replies {
                     if replyLookup == nil { showReplies(thread.source); return }
                 } else {
-                    restoreThread(page.session,before:page.boundary)
+                    restoreThread(page.session,before:page.boundary,refresh:true)
                 }
             }
             do { try await Task.sleep(for:.seconds(1)) } catch { return }
@@ -2361,20 +2385,24 @@ extension Model {
         return nativeChat
     }
 
+    struct ArrivalWatch: Equatable {
+        let chat: Int
+        let floor: Int
+    }
+
+    var arrivalWatch: ArrivalWatch? {
+        watchingPast.map { ArrivalWatch(chat:$0,floor:max(lastObservedRow,arrivalFloor)) }
+    }
+
     @MainActor func watchPast() async {
-        guard backend is Hermes, let chat = watchingPast else { return }
+        guard backend is Hermes, let watch = arrivalWatch else { return }
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
-        var last = lastObservedRow
-        while !Task.isCancelled {
-            let next = await Hermes.nextNativeText(in:url,chat:chat,after:last)
-            guard !Task.isCancelled, watchingPast == chat else { return }
-            guard let next else {
-                do { try await Task.sleep(for:.seconds(1)) } catch { return }
-                continue
+        while !Task.isCancelled, arrivalWatch == watch {
+            await Hermes.observeArrivals(in:url,chat:watch.chat,after:watch.floor) { [weak self] first in
+                guard !Task.isCancelled, let self, self.arrivalWatch == watch else { return }
+                self.firstArrival = first
             }
-            last = next
-            hasNewMessages = true
-            if let thread = replies, thread.history == nil { showReplies(thread.source) }
+            do { try await Task.sleep(for:.seconds(1)) } catch { return }
         }
     }
 
@@ -2392,7 +2420,7 @@ extension Model {
                 let changed = await Hermes.nativeChange(in:url,chat:chat,after:lastObservedRow,
                                                         snapshot:nativeSnapshot,limit:historyLimit)
                 guard !Task.isCancelled, watchedSession == id, nativeChat == chat else { return }
-                if changed { restoreThread(id); return }
+                if changed { restoreThread(id,refresh:true); return }
                 // A transient open or prepare failure must not end live sync.
                 do { try await Task.sleep(for:.milliseconds(500)) } catch { return }
             }

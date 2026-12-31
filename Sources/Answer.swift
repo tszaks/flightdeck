@@ -650,10 +650,7 @@ struct Conversation: View {
                 Text("Replies").fontWeight(.medium)
                 Spacer()
                 if model.hasNewMessages {
-                    Button("Latest") {
-                        model.closeReplies()
-                        model.newerMessages(latest:true)
-                    }
+                    Button("New messages") { model.showNewMessages() }
                 } else {
                     Button("Open Messages") { model.openMessages() }
                 }
@@ -855,12 +852,7 @@ struct Conversation: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if model.pageBoundary != 0 && model.hasNewMessages {
-                Button { model.newerMessages(latest:true) } label: {
-                    Label("New messages",systemImage:"arrow.down").padding(.horizontal,12).padding(.vertical,7)
-                        .background(.regularMaterial,in:Capsule())
-                }.buttonStyle(.plain).padding(.bottom,6)
-            } else if !following && bottomFade && model.scrollToTurn == nil && model.resumeAt == nil {
+            if !model.hasNewMessages && !following && bottomFade && model.scrollToTurn == nil && model.resumeAt == nil {
                 Button {
                     if model.pageBoundary != 0 { model.newerMessages(latest:true) }
                     else { withAnimation(reduced ? nil : .easeOut(duration: 0.18)) { goToEnd() } }

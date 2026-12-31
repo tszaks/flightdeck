@@ -273,11 +273,24 @@ def forward_window(db, chat, start, limit):
     return 0, ids
 
 
-def history(db, guid, limit=120, before=0, thread=0, newer=0):
+def history(db, guid, limit=120, before=0, thread=0, newer=0, hold=0):
     chat = verified_chat(db, guid)
     if not chat:
         return None
     limit = max(1,min(limit,2000))
+    # A refresh while reading the live page can race a whole batch of texts.
+    # Freeze at the first arrival, retaining the prior window and its edits.
+    if hold:
+        if before or thread or newer or hold < 0:
+            return None
+        first = db.execute("""
+            SELECT m.rowid FROM message m JOIN chat_message_join j ON j.message_id=m.rowid
+            WHERE j.chat_id=? AND j.message_id>? AND m.is_system_message=0 AND m.item_type=0
+              AND m.is_from_me=0 AND coalesce(m.date_retracted,0)=0
+              AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999
+            ORDER BY j.message_date,j.message_id LIMIT 1""",(chat,hold)).fetchone()
+        if first:
+            before = first[0]
     forward_ids = set()
     if newer:
         if before or thread:
@@ -433,7 +446,7 @@ def search_history(db, guid, query, before=0):
     return dict(chat=chat,hits=hits,more=False)
 
 
-def linked_history(link, home, limit, before=0, thread=0, revision=None, search=None, newer=0):
+def linked_history(link, home, limit, before=0, thread=0, revision=None, search=None, newer=0, hold=0):
     if not link or link.get("home") != home:
         return None
     path = Path.home()/"Library/Messages/chat.db"
@@ -445,6 +458,6 @@ def linked_history(link, home, limit, before=0, thread=0, revision=None, search=
                 return search_history(db,link["chat"],search,before)
             if revision is not None:
                 return revisions(db,link["chat"],revision)
-            return history(db,link["chat"],limit,before,thread,newer)
+            return history(db,link["chat"],limit,before,thread,newer,hold)
     except (OSError,sqlite3.Error,ValueError):
         return None

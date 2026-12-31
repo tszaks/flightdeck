@@ -169,16 +169,20 @@ extension Tests {
         exec("UPDATE message SET date=500, schedule_state=1 WHERE ROWID=1")
         RunLoop.main.run(until:Date().addingTimeInterval(0.4))
         check(rescheduled,"rescheduling refreshes the bubble without a new row")
+        exec("ALTER TABLE message ADD COLUMN is_from_me INTEGER DEFAULT 0")
         var received: Int?
         let reader = Task { @MainActor in
-            received = await Hermes.nextNativeText(in:file,chat:1,after:1)
+            await Hermes.observeArrivals(in:file,chat:1,after:1) { received = $0 }
         }
         defer { reader.cancel() }
-        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,2006,0); INSERT INTO chat_message_join VALUES(1,3,30)")
+        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,2006,0,0); INSERT INTO chat_message_join VALUES(1,3,30)")
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         check(received == nil,"history indicator ignores reactions and another chat")
-        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,0,0); INSERT INTO chat_message_join VALUES(1,4,40)")
+        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,0,0,1); INSERT INTO chat_message_join VALUES(1,4,40)")
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        check(received == nil,"outgoing message is not a new incoming text")
+        exec("UPDATE message SET is_from_me=0 WHERE rowid=4")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.35))
         check(received == 4,"a new message is detected without changing pages")
         // A scheduled bubble sorts ahead of an incoming text committed during panel loading.
         exec("UPDATE chat_message_join SET message_date=99999 WHERE message_id=1")
@@ -191,9 +195,16 @@ extension Tests {
         check(caughtUp,"new text behind a future scheduled message refreshes on first observation")
         exec("""
             WITH RECURSIVE numbers(n) AS (VALUES(5) UNION ALL SELECT n+1 FROM numbers WHERE n<50)
-            INSERT INTO message SELECT 0,1,0,0,0,1,0,0,n,0,0,0 FROM numbers;
+            INSERT INTO message SELECT 0,1,0,0,0,1,0,0,n,0,0,0,0 FROM numbers;
             INSERT INTO chat_message_join SELECT 1,rowid,rowid+100 FROM message WHERE rowid>=5;
             """)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.35))
+        check(received == 4,"new arrivals keep the first incoming anchor")
+        exec("UPDATE message SET date_retracted=200 WHERE rowid=4")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.35))
+        check(received == 5,"retraction moves the marker to the next incoming message")
+        reader.cancel()
+        exec("UPDATE message SET date_retracted=0 WHERE rowid=4")
         var olderEdited = false
         let pageWatcher = Task { @MainActor in
             olderEdited = await Hermes.nativeChange(in:file,chat:1,after:50)
@@ -250,7 +261,7 @@ extension Tests {
                 VALUES(0,0,2000,'p:0/original'),(0,0,2000,'p:0/other');
             INSERT INTO chat_message_join VALUES(2,51,501),(1,52,502);
             """)
-        exec("ALTER TABLE message ADD COLUMN is_from_me INTEGER DEFAULT 0; UPDATE message SET is_from_me=1 WHERE rowid=51")
+        exec("UPDATE message SET is_from_me=1 WHERE rowid=51")
         func currentReaction(_ revision:Int64) -> Bool {
             MessagesAccessibility.reactionIsCurrent(in:file,chat:1,row:4,revision:revision)
         }
@@ -335,6 +346,7 @@ extension Tests {
         messageEditor()
         try messageFindChecks()
         try scrollHistoryChecks()
+        try arrivalChecks()
         try rapidMessages()
         try partialEchoes(root)
         try attachmentDraft(root)
@@ -2481,5 +2493,51 @@ extension Tests {
         model.hide()
         requests.last?.2(page(first.0-120,boundary:first.0))
         check(model.pageBoundary == 0 && k.finn.homeSends.isEmpty,"closing cancels a pending scroll without sending")
+    }
+}
+
+extension Tests {
+    private static func arrivalChecks() throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        func page(_ start:Int,_ end:Int,boundary:Int,resume:Int? = nil) -> ThreadHistory {
+            let turns = (start...end).map { i -> ThreadHistory.Turn in
+                let item = NativeMessage(id:i,outgoing:false,date:Double(i),read:nil,delivery:nil,
+                                         edited:false,reply:nil,badges:"",files:[])
+                return .init(question:"",answer:"Example message \(i)",pair:nil,native:item)
+            }
+            return ThreadHistory(session:"dm",source:"photon",turns:turns,imessage:true,lastRow:end,
+                                 nativeChat:1,recipient:"+10000000001",pageBoundary:boundary,resumeRow:resume)
+        }
+        k.finn.readHistory = { _,done in done(page(1,120,boundary:0)) }
+        desk.messageFinn()
+        let m = desk.active
+        let view = m.historyViewport
+        let original = m.transcript.map(\.id)
+        m.answerOffset = 320
+        m.editField("Keep my draft")
+        k.finn.readHeld = { row in
+            check(row == 120,"freeze after the last observed row")
+            return page(1,120,boundary:121)
+        }
+        m.restoreThread("dm",refresh:true)
+        check(m.historyViewport == view && m.answerOffset == 320 && m.transcript.map(\.id) == original,
+              "arrival leaves view, offset and bubble identities intact")
+        check(m.firstArrival == 121 && m.watchingPast == 1 && m.watchedSession == nil,"arrival marker watches the held page")
+        try Proof.render(m,"new-messages",height:320)
+        k.finn.readNewer = { first in
+            check(first == 121,"jump begins at first new message")
+            return page(121,240,boundary:241,resume:121)
+        }
+        m.showNewMessages()
+        check(m.resumeAt == m.transcript.first?.id && m.transcript.first?.native?.id == 121 && !m.hasNewMessages,
+              "jump opens at first new text even for bursts longer than a page")
+        check(m.query == "Keep my draft" && k.finn.homeSends.isEmpty,"jump never sends a draft")
+        check(m.arrivalWatch?.floor == 240,"next notice starts after the page just opened")
+        k.finn.readHistory = { _,done in done(page(131,250,boundary:0)) }
+        m.newerMessages(latest:true)
+        check(m.answer == "Example message 250" && m.watchedSession == "dm" && m.answerOffset == nil,
+              "latest follows live messages again")
     }
 }

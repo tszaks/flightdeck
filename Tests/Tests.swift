@@ -40,6 +40,7 @@ final class FakeFinn: FinnBackend, ReactionBackend {
     var versionLookup: ((Int,Int,@escaping (MessageVersions?)->Void)->Void)?
     var onFind: ((String,@escaping (MessageMatches?) -> Void) -> Void)?
     var readReplies: ((Int, @escaping (ThreadHistory?) -> Void) -> Void)?
+    var readHeld: ((Int) -> ThreadHistory?)?
     var deferredPage: ((Int, Int, @escaping (ThreadHistory?) -> Void) -> Void)?
     var readNewer: ((Int) -> ThreadHistory?)?
     var readPage: ((Int) -> ThreadHistory?)?
@@ -289,7 +290,8 @@ struct Tests {
 }
 
 extension FakeFinn: ThreadReader, HomeSender {
-    func history(_ session: String, limit: Int, before: Int, thread: Int, newer: Int, completion: @escaping (ThreadHistory?) -> Void) {
+    func history(_ session: String, limit: Int, before: Int, thread: Int, newer: Int, hold: Int, completion: @escaping (ThreadHistory?) -> Void) {
+        if hold != 0, let readHeld { completion(readHeld(hold)); return }
         if (before != 0 || newer != 0), let deferredPage { deferredPage(before,newer,completion); return }
         if newer != 0, let readNewer { completion(readNewer(newer)); return }
         if thread != 0 { if let readReplies { readReplies(thread,completion) } else { completion(nil) }; return }

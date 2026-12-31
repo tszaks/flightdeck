@@ -200,6 +200,25 @@ class NativeHistory(unittest.TestCase):
         self.assertEqual(history(self.db,guid,3,before=16)["turns"],live["turns"])
         self.assertEqual(history(self.db,guid,3,newer=5)["turns"],live["turns"])
 
+    def test_hold_reading_position_during_incoming_burst(self):
+        from native_messages import history
+        guid = "any;-;+10000000001"
+        initial = history(self.db,guid,3)
+        self.db.execute("UPDATE message SET date_read=123 WHERE rowid=1")
+        self.assertEqual(history(self.db,guid,3,hold=4)["pageBoundary"],0)
+        self.db.execute("INSERT INTO message(guid,is_from_me,text,date,item_type,is_system_message) VALUES('other',0,'Other',405,0,0)")
+        self.db.execute("INSERT INTO chat_message_join VALUES(2,5,405)")
+        for n in range(6,256):
+            self.db.execute("INSERT INTO message(guid,is_from_me,text,date,item_type,is_system_message) VALUES(?,?,?,?,0,0)",
+                            (str(n),0,str(n),n*100))
+            self.db.execute("INSERT INTO chat_message_join VALUES(1,?,?)",(n,n*100))
+        held = history(self.db,guid,3,hold=initial["lastRow"])
+        self.assertEqual(held["pageBoundary"],6)
+        self.assertEqual([row["native"]["id"] for row in held["turns"]],[1,2])
+        self.assertEqual(held["turns"][0]["native"]["delivery"],"Read")
+        self.assertEqual(history(self.db,guid,3,newer=6)["resumeRow"],6)
+        self.assertIsNone(history(self.db,guid,3,before=6,hold=4))
+
     def test_read_only_identity_and_status(self):
         self.db.execute('pragma query_only=on')
         rows = self.history()['turns']
