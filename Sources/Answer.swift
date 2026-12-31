@@ -328,19 +328,50 @@ private struct TapbackBadge: View {
     }
 }
 
+private struct AttachmentExport: ViewModifier {
+    let model: Model
+    let turn: ConversationTurn
+    let part: NativeMessage.Part
+    let copyLabel: String
+    let copy: () -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if part.asset != nil {
+            content.onDrag { model.dragMessageAsset(turn,part:part) }
+                .accessibilityAction(named:Text(copyLabel),copy)
+        } else { content }
+    }
+}
+
 private struct MessageAttachment: View {
     @ObservedObject var model: Model
     let turn: ConversationTurn
     let part: NativeMessage.Part
     @State private var choosing = false
 
+    @State private var copied: UUID?
     private var url: URL? { turn.attachmentURL(part) }
+    private var copyLabel: String { part.photo == nil ? "Copy File" : "Copy Image" }
+    private func copyMedia() {
+        model.copyMessageAsset(turn,part:part) { success in
+            guard success else { return }
+            let token = UUID()
+            copied = token
+            DispatchQueue.main.asyncAfter(deadline:.now()+1.2) {
+                if copied == token { copied = nil }
+            }
+        }
+    }
     private var canReact: Bool {
         guard let url, model.canOpenMessages, !model.sendingReaction.contains(turn.id), !model.performingNativeAction else { return false }
         return BubbleIdentity(attachment:url,turn:turn) != nil
     }
     private func preview() {
         guard let url else { return }
+        if part.asset != nil && model.messageAsset(turn,part:part) == nil {
+            model.attachmentError("This attachment changed or is no longer available.")
+            return
+        }
         model.preview = url
         model.resize()
     }
@@ -390,7 +421,16 @@ private struct MessageAttachment: View {
                 .help(canReact ? "Tapback" : "View reactions in Messages")
             }
         }
+        .overlay(alignment:.bottomTrailing) {
+            if copied != nil {
+                Image(systemName:"checkmark").font(.caption.bold()).padding(5)
+                    .background(.regularMaterial,in:Circle()).padding(5)
+                    .accessibilityLabel("Copied").allowsHitTesting(false)
+            }
+        }
+        .modifier(AttachmentExport(model:model,turn:turn,part:part,copyLabel:copyLabel,copy:copyMedia))
         .contextMenu {
+            if part.asset != nil { Button(copyLabel,action:copyMedia) }
             if url != nil { Button("Quick Look",action:preview) }
             if canReact {
                 Menu("Tapback") {

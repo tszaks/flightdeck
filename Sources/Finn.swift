@@ -267,6 +267,7 @@ struct NativeMessage: Decodable, Equatable {
         var file: Int? = nil
         var badges: String = ""
         var myTapback: String? = nil
+        var asset: TrayAsset? = nil
     }
     struct StagedFile: Decodable, Equatable {
         let number: Int

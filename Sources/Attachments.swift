@@ -439,3 +439,71 @@ extension Model {
         draft.start(self)
     }
 }
+
+// A menu can outlive its message. Recheck the visible row and the selected
+// attachment before handing a file to another app.
+extension Model {
+    func messageAsset(_ turn:ConversationTurn, part:NativeMessage.Part) -> TrayAsset? {
+        guard !hidden, viaMessages, nativeChat != nil,
+              let row = turn.native, row.id > 0, row.retracted != true,
+              let asset = part.asset, asset.url.isFileURL, (asset.url.host ?? "").isEmpty,
+              let location = turn.attachmentURL(part), location.isFileURL,
+              location.path.utf8.elementsEqual(asset.url.path.utf8) else { return nil }
+        let visible = replies?.items ?? (transcript + [currentExchange])
+        guard let current = visible.first(where:{ $0.id == turn.id && $0.native?.id == row.id }),
+              current.native?.retracted != true,
+              current.mediaParts.contains(where:{ candidate in
+                  candidate.photo == part.photo && candidate.file == part.file && candidate.asset == asset &&
+                      current.attachmentURL(candidate) == location
+              }), asset.current else { return nil }
+        return asset
+    }
+
+    func copyMessageAsset(_ turn:ConversationTurn, part:NativeMessage.Part,
+                          to board:NSPasteboard = .general, completion:@escaping (Bool)->Void) {
+        guard let asset = messageAsset(turn,part:part) else {
+            attachmentError("This attachment changed or is no longer available.")
+            completion(false)
+            return
+        }
+        let count = board.changeCount
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+            let item: NSPasteboardItem?
+            if part.photo != nil {
+                item = try? TrayBridge.prepare([asset]).first
+            } else {
+                let file = NSPasteboardItem()
+                item = file.setString(asset.url.absoluteString,forType:.fileURL) ? file : nil
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.messageAsset(turn,part:part) == asset, board.changeCount == count else {
+                    completion(false)
+                    return
+                }
+                guard let item else {
+                    self.attachmentError("Couldn’t copy this attachment.")
+                    completion(false)
+                    return
+                }
+                board.clearContents()
+                let success = board.writeObjects([item])
+                if !success { self.attachmentError("Couldn’t copy this attachment.") }
+                completion(success)
+            }
+        }
+    }
+
+    func dragMessageAsset(_ turn:ConversationTurn, part:NativeMessage.Part) -> NSItemProvider {
+        let provider = NSItemProvider()
+        guard let asset = messageAsset(turn,part:part) else { return provider }
+        let type = UTType(filenameExtension:asset.url.pathExtension) ?? .data
+        provider.suggestedName = asset.url.lastPathComponent
+        // No open-in-place access. The destination receives a copy.
+        provider.registerFileRepresentation(forTypeIdentifier:type.identifier,fileOptions:[],visibility:.all) { complete in
+            if asset.current { complete(asset.url,false,nil) }
+            else { complete(nil,false,CocoaError(.fileReadNoSuchFile)) }
+            return nil
+        }
+        return provider
+    }
+}

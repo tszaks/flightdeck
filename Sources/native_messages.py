@@ -1,6 +1,7 @@
 """Read-only view of one previously linked, one-participant iMessage conversation."""
 import re
 import sqlite3
+import stat
 from contextlib import closing
 from pathlib import Path
 
@@ -47,20 +48,25 @@ def media(db, row_id, watches, staged, has_transfer_name):
             match = re.fullmatch(r"Attachment-([1-9]|1[0-2])\.([a-z0-9]+)", name or Path(filename or "").name)
             if match:
                 staged.append(dict(number=int(match[1]),kind=match[2],size=size))
-        path = None
-        available = False
+        path = asset = None
         try:
             if filename:
-                path = (Path.home()/filename[2:] if filename.startswith("~/") else Path(filename)).resolve()
-            if path and path.is_relative_to(root) and path != root:
-                minimum = max(1, size or 0)
-                available = path.is_file() and path.stat().st_size >= minimum
-                if not available:
-                    watch["pending"][str(path)] = minimum
+                candidate = (Path.home()/filename[2:] if filename.startswith("~/") else Path(filename)).resolve()
+                if candidate.is_relative_to(root) and candidate != root:
+                    path = candidate
+                    minimum = max(1, size or 0)
+                    if path.is_file():
+                        info = path.lstat()
+                        if stat.S_ISREG(info.st_mode) and info.st_size >= minimum:
+                            seconds, nanos = divmod(info.st_mtime_ns, 10**9)
+                            asset = dict(url=path.as_uri(),inode=info.st_ino,size=info.st_size,
+                                         seconds=seconds,nanos=nanos)
+                    if not asset:
+                        watch["pending"][str(path)] = minimum
         except (OSError, ValueError, RuntimeError):
-            path = None
-        yield dict(path=str(path) if available else None, mime=kind or "application/octet-stream",
-                   name=path.name if path else "Attachment")
+            path = asset = None
+        yield dict(path=str(path) if asset else None, mime=kind or "application/octet-stream",
+                   name=path.name if path else "Attachment",asset=asset)
 
 
 def message_text(text, blob, retracted):
@@ -140,7 +146,10 @@ def message_parts(raw, items, reactions):
     indices = {"photo": 0, "file": 0}
     for item in items:
         kind = "photo" if item["mime"].startswith("image/") else "file"
-        parts.append({kind: indices[kind], "badges": ""})
+        part = {kind: indices[kind], "badges": ""}
+        if item.get("asset"):
+            part["asset"] = item["asset"]
+        parts.append(part)
         indices[kind] += 1
     if not items:
         owned = [glyph for _, glyph, mine in reactions if mine]
@@ -368,6 +377,8 @@ def history(db, guid, limit=120, before=0, thread=0, newer=0, hold=0):
         others = [f for f in items if not f["mime"].startswith("image/")]
         parts, caption_badges, group_badges, mine_badge = message_parts(
             (text or plain_body(blob)) if items else "", items, [] if retracted else badges.get(key, ()))
+        for item in others:
+            item.pop("asset",None)
         delivery = None
         if mine and not retracted:
             delivery = ("Not delivered" if error else "Read" if read else "Delivered" if delivered

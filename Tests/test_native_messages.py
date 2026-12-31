@@ -64,6 +64,17 @@ class NativeHistory(unittest.TestCase):
             loaded = self.history()
             self.assertEqual(loaded["turns"][-1]["images"],[str(photo)])
             self.assertEqual(loaded["mediaWatch"][0]["pending"],{})
+            identity = loaded["turns"][-1]["native"]["parts"][0]["asset"]
+            stat = photo.stat()
+            self.assertEqual(identity,dict(url=photo.as_uri(),inode=stat.st_ino,size=3,
+                seconds=stat.st_mtime_ns//10**9,nanos=stat.st_mtime_ns%10**9))
+            photo.unlink()
+            photo.symlink_to(Path(folder).resolve()/"outside.png")
+            photo.resolve().write_bytes(b"private")
+            outside = self.history()["turns"][-1]
+            self.assertEqual(outside["images"],[None])
+            self.assertNotIn("asset",outside["native"]["parts"][0])
+            self.assertNotIn("outside.png",str(outside))
             self.db.execute("UPDATE attachment SET filename='/outside/private.jpg'")
             self.assertEqual(self.history()["mediaWatch"][0]["pending"],{})
             self.db.execute("UPDATE message SET date_retracted=1 WHERE rowid=2")

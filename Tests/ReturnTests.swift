@@ -341,6 +341,7 @@ extension Tests {
         draftTransitions()
         try capturePrivacy(root)
         try photoMessages(root)
+        try exportChecks(root)
         try sentEditChecks()
         try nativeConversation()
         messageEditor()
@@ -2705,5 +2706,79 @@ extension Tests {
         if let fileID = m.outbox.last?.id { m.retryMessage(fileID) }
         check(k.finn.homeSends.count == 3 && m.query == "New draft" && m.notice.contains("changed"),
               "retry refuses a changed file without replacing a new draft")
+    }
+}
+
+extension Tests {
+    private static func exportChecks(_ root:URL) throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        let photo = root.appendingPathComponent("Shared photo (2) 📸.png")
+        let document = root.appendingPathComponent("Shared document.txt")
+        let sample = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("Assets/AppIcon.png")
+        try FileManager.default.copyItem(at:sample,to:photo)
+        try Data("Test file".utf8).write(to:document)
+        let snapshot = TrayAsset.snapshot(photo)!
+        // Python Path.as_uri escapes parentheses that Foundation can leave literal.
+        let encodedURL = URL(string:photo.absoluteString.replacingOccurrences(of:"(",with:"%28")
+            .replacingOccurrences(of:")",with:"%29"))!
+        let image = NativeMessage.Part(photo:0,asset:TrayAsset(url:encodedURL,inode:snapshot.inode,
+            size:snapshot.size,seconds:snapshot.seconds,nanos:snapshot.nanos))
+        let file = NativeMessage.Part(file:0,asset:TrayAsset.snapshot(document))
+        var item = NativeMessage(parts:[image,file],id:17,outgoing:false,date:999,read:nil,delivery:nil,
+            edited:false,reply:nil,badges:"",files:[.init(name:"Shared document.txt",mime:"text/plain",path:document.path)])
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                .init(question:"",answer:"",pair:nil,images:[photo.path],native:item)
+            ],imessage:true,nativeChat:1,recipient:"+10000000001"))
+        }
+        desk.messageFinn()
+        let m = desk.active
+        m.editField("Unsent draft")
+        let turn = m.currentExchange
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        func pump(_ ready:()->Bool) {
+            let deadline = Date().addingTimeInterval(2)
+            while !ready() && Date() < deadline { RunLoop.main.run(until:Date().addingTimeInterval(0.01)) }
+        }
+        var copied:Bool?
+        m.copyMessageAsset(turn,part:image,to:board) { copied = $0 }
+        pump { copied != nil }
+        let bytes = try Data(contentsOf:photo)
+        check(copied == true && board.data(forType:.png) == bytes,"copy received photo as original image data")
+        copied = nil
+        m.copyMessageAsset(turn,part:file,to:board) { copied = $0 }
+        pump { copied != nil }
+        check(copied == true && board.string(forType:.fileURL) == document.absoluteString,"copy exact document URL")
+        copied = nil
+        m.copyMessageAsset(turn,part:image,to:board) { copied = $0 }
+        board.clearContents()
+        board.setString("More recent copy",forType:.string)
+        pump { copied != nil }
+        check(copied == false && board.string(forType:.string) == "More recent copy","late image preparation never replaces a newer copy")
+        let provider = m.dragMessageAsset(turn,part:image)
+        var dragged:Bool?
+        func requestPhoto() {
+            dragged = nil
+            provider.loadFileRepresentation(forTypeIdentifier:"public.png") { url,error in
+                let valid = error == nil && url.flatMap { try? Data(contentsOf:$0) } == bytes
+                DispatchQueue.main.async { dragged = valid }
+            }
+            pump { dragged != nil }
+        }
+        requestPhoto()
+        check(dragged == true && image.asset?.current == true,"drag exports photo data and keeps original intact")
+        try Data("replacement".utf8).write(to:photo,options:.atomic)
+        requestPhoto()
+        check(dragged == false,"late drag refuses a replacement at the same path")
+        copied = nil
+        m.copyMessageAsset(turn,part:image,to:board) { copied = $0 }
+        check(copied == false && board.string(forType:.string) == "More recent copy","stale copy leaves clipboard intact")
+        item.retracted = true
+        m.restoreThread("dm")
+        check(m.messageAsset(turn,part:file) == nil,"retraction invalidates an open attachment menu")
+        check(m.query == "Unsent draft" && k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"export leaves composer untouched")
     }
 }
