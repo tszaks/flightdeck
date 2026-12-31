@@ -805,6 +805,45 @@ final class Model: ObservableObject {
     @Published private(set) var currentImages: [URL?] = []
     @Published private(set) var waitingOnPhone = false
     @Published private var restoringHistory = false
+    private var historyRead: UUID?
+
+    // Only restore on an explicit conversation open. Never persist a transcript,
+    // recipient, search term, draft or attachment as part of this bookmark.
+    static let positionKey = "LinkedReadingPosition"
+    struct ReadingPosition: Codable {
+        let chat: Int
+        let boundary: Int
+        let watermark: Int
+        let row: Int
+        let offset: CGFloat?
+        let alignment: CGFloat
+    }
+
+    var savedReadingPosition: ReadingPosition? {
+        guard let data = defaults?.data(forKey:Self.positionKey),
+              let value = try? JSONDecoder().decode(ReadingPosition.self,from:data),
+              value.chat > 0, value.row > 0, value.boundary >= 0, value.watermark > 0,
+              (0...1).contains(value.alignment), (value.offset ?? 0) >= 0 else { return nil }
+        return value
+    }
+
+    func saveReadingPosition() {
+        guard let defaults, viaMessages, let chat = nativeChat else { return }
+        guard pageBoundary != 0 || answerOffset != nil || scrollToTurn != nil || resumeAt != nil,
+              outbox.isEmpty, !historyUnavailable,
+              let row = nativeIDs.first(where: { $0.value == (scrollToTurn ?? resumeAt ?? answerID) })?.key else {
+            defaults.removeObject(forKey:Self.positionKey)
+            return
+        }
+        let position = ReadingPosition(chat:chat,boundary:pageBoundary,watermark:max(lastObservedRow,arrivalFloor),
+                                       row:row,offset:answerOffset,alignment:resumeAt == nil ? 0 : resumeAnchor.y)
+        if let data = try? JSONEncoder().encode(position) { defaults.set(data,forKey:Self.positionKey) }
+    }
+
+    private func invalidateHistoryRead() {
+        historyRead = nil
+        restoringHistory = false
+    }
     @Published private var historyUnavailable = false
 
     struct MessageFind {
@@ -904,16 +943,36 @@ final class Model: ObservableObject {
     }
 
     func restoreThread(_ saved: String, before requested: Int = 0, newer:Int = 0, match:MessageMatches.Match? = nil, token:UUID? = nil, window:ThreadHistory? = nil,
-                       refresh:Bool = false, jumpToArrival:Bool = false) {
+                       refresh:Bool = false, jumpToArrival:Bool = false, position:ReadingPosition? = nil) {
         guard let reader = backend as? ThreadReader, !running, control == nil, !restoringHistory else { return }
         cancelScrollHistory()
-        let hold = refresh && pageBoundary == 0 && requested == 0 && nativeChat != nil &&
-            outbox.isEmpty && (answerOffset != nil || scrollToTurn != nil || resumeAt != nil) ? lastObservedRow : 0
+        let readingLive = refresh && pageBoundary == 0 && requested == 0 && nativeChat != nil &&
+            outbox.isEmpty && (answerOffset != nil || scrollToTurn != nil || resumeAt != nil)
+        let hold = requested == 0 ? (position?.watermark ?? (readingLive ? lastObservedRow : 0)) : 0
+        let read = UUID()
+        historyRead = read
         restoringHistory = true
         historyUnavailable = false
         let apply: (ThreadHistory?) -> Void = { [weak self] result in
-            guard let self, let desk = self.desk, desk.thread === self else { return }
-            defer { self.restoringHistory = false; self.resize() }
+            guard let self, self.historyRead == read, let desk = self.desk, desk.thread === self else { return }
+            if position == nil, refresh, requested != 0, result == nil {
+                // A deleted boundary cannot be reused. Re-read the latest page
+                // through the normal linked-chat checks, without sending.
+                self.invalidateHistoryRead()
+                self.restoreThread(saved)
+                return
+            }
+            if let position {
+                self.defaults?.removeObject(forKey:Self.positionKey)
+                guard let result, result.nativeChat == position.chat, result.imessage == true,
+                      result.source == "photon", result.recipient != nil,
+                      result.turns.contains(where:{ $0.native?.id == position.row }) else {
+                    self.invalidateHistoryRead()
+                    self.restoreThread(saved)
+                    return
+                }
+            }
+            defer { self.invalidateHistoryRead(); self.resize() }
             if let match {
                 guard self.messageFind?.token == token, !self.hidden else { return }
                 self.messageFind?.busy = false
@@ -940,7 +999,7 @@ final class Model: ObservableObject {
             guard !result.session.isEmpty else { return }
             let before = result.pageBoundary ?? requested
             let pinned = hold > 0 && before > hold && self.pageBoundary == 0
-            if pinned {
+            if pinned && position == nil {
                 guard result.session == saved, result.nativeChat == self.nativeChat,
                       self.outbox.isEmpty, !self.hidden,
                       self.answerOffset != nil || self.scrollToTurn != nil || self.resumeAt != nil else { return }
@@ -954,7 +1013,7 @@ final class Model: ObservableObject {
                     self.attachmentError("Couldn’t load newer messages. Try Latest.")
                     return
                 }
-            } else if before != requested {
+            } else if !pinned && before != requested {
                 self.historyUnavailable = true
                 return
             }
@@ -967,7 +1026,7 @@ final class Model: ObservableObject {
                 self.historyUnavailable = true
                 return
             }
-            if self.nativeChat != nil && result.nativeChat == nil {
+            if let chat = self.nativeChat, result.nativeChat != chat {
                 self.historyUnavailable = true
                 return
             }
@@ -1060,6 +1119,18 @@ final class Model: ObservableObject {
             self.checked = []
             self.completed = last != nil
             self.reconcileEdit()
+            if let position {
+                if before != 0 {
+                    self.lastObservedRow = position.watermark
+                    self.arrivalFloor = position.watermark
+                }
+                self.answerOffset = position.offset
+                if position.offset == nil {
+                    self.resumeAt = self.nativeIDs[position.row]
+                    self.resumeAnchor = UnitPoint(x:0.5,y:position.alignment)
+                }
+                self.historyViewport = UUID()
+            }
             if newer != 0, let resume = result.resumeRow,
                before != 0 || self.latestNative?.id != resume {
                 self.resumeAt = self.nativeIDs[resume]
@@ -2209,6 +2280,7 @@ final class Model: ObservableObject {
     }
 
     func removeContext() {
+        invalidateHistoryRead()
         closeMessageFind(focus:false)
         pendingDrops.removeAll()
         voice?.cancel()
@@ -2275,6 +2347,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        invalidateHistoryRead()
         cancelScrollHistory()
         closeMessageFind(focus:false)
         pendingDrops.removeAll()

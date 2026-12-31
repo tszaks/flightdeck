@@ -116,12 +116,16 @@ final class Desk {
             destination = blankTask()
         }
         thread = destination
-        if active !== destination || active.tool != nil { select(destination) }
+        if active !== destination || active.tool != nil || destination.hidden { select(destination) }
         if destination.query.isEmpty && !destination.running && destination.control == nil {
             destination.replying = true
             destination.search("")
         }
-        if destination.sharedHome || destination.session == nil && (useProfile || saved != nil) {
+        if destination.viaMessages, destination.nativeChat != nil, let session = destination.session {
+            destination.restoreThread(session,before:destination.pageBoundary,refresh:true)
+        } else if useProfile, destination.session == nil, let position = destination.savedReadingPosition {
+            destination.restoreThread("",before:position.boundary,position:position)
+        } else if destination.sharedHome || destination.session == nil && (useProfile || saved != nil) {
             destination.restoreThread(saved ?? "")
         } else {
             rememberThread(destination)
@@ -167,7 +171,7 @@ final class Desk {
             display(model)
         }
         model.parentTool = nil
-        model.closeTool()
+        if model.tool != nil { model.closeTool() }
         model.reopen(fromLauncher: false)
         if !model.pausedDraft.isEmpty {
             model.restoreDraft(model.pausedDraft)
@@ -197,10 +201,12 @@ final class Desk {
     }
     func clearFinished() {
         let previousThread = thread
+        if previousThread == nil { active.defaults?.removeObject(forKey:Model.positionKey) }
         archived.removeAll()
         models.removeAll { $0 !== active && !$0.running && $0.outbox.isEmpty && $0.control == nil && $0.pausedDraft.isEmpty && $0.attachment == nil && $0.target == nil }
         if let previousThread, !models.contains(where: { $0 === previousThread }) {
             active.defaults?.removeObject(forKey: bookmark)
+            active.defaults?.removeObject(forKey:Model.positionKey)
             thread = nil
         }
         update()

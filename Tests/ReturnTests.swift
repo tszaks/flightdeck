@@ -2539,5 +2539,105 @@ extension Tests {
         m.newerMessages(latest:true)
         check(m.answer == "Example message 250" && m.watchedSession == "dm" && m.answerOffset == nil,
               "latest follows live messages again")
+        m.answerOffset = 264
+        m.hide()
+        desk.newTask()
+        k.finn.readHeld = { row in
+            check(row == 250,"reopen uses the last observed native row")
+            return page(131,250,boundary:251)
+        }
+        k.finn.readHistory = { _,done in done(page(201,320,boundary:0)) }
+        desk.messageFinn()
+        check(m.answerOffset == 264 && m.firstArrival == 251 && m.pageBoundary == 251 &&
+              m.answer == "Example message 250","returning from search preserves reading position with new arrivals")
+        let file = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("Assets/AppIcon.png")
+        m.attachFiles([file])
+        m.editField("Keep this caption")
+        m.hide()
+        desk.newTask()
+        k.finn.readPage = { boundary in boundary == 251 ? page(131,250,boundary:251) : nil }
+        desk.messageFinn()
+        check(m.query == "Keep this caption" && m.outgoingImages.first?.url == file,
+              "reopening a hidden attachment retains caption and file")
+        check(m.pageBoundary == 251 && m.answerOffset == 264 && m.firstArrival == 251,
+              "second reopen stays on the anchored page")
+        m.back()
+        var stale: ((ThreadHistory?) -> Void)?
+        k.finn.deferredPage = { _,_,done in stale = done }
+        m.restoreThread("dm",before:251)
+        m.hide()
+        desk.newTask()
+        k.finn.deferredPage = nil
+        desk.messageFinn()
+        let retained = m.answerID
+        stale?(page(11,130,boundary:251))
+        check(m.answerID == retained && m.answer == "Example message 250" && m.query == "Keep this caption",
+              "an older read cannot overwrite the reopened conversation")
+        check(k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"no send during any reopen")
+        let domain = "FlightdeckTests.reading." + UUID().uuidString
+        let prefs = UserDefaults(suiteName:domain)!
+        defer { prefs.removePersistentDomain(forName:domain) }
+        func launch() -> Desk {
+            let next = Desk(Model(index:[],backend:k.finn,files:FakeFiles(),defaults:prefs))
+            next.local.messagesReader = { _ in }
+            return next
+        }
+        k.finn.readHistory = { _,done in done(page(1,120,boundary:0)) }
+        let initial = launch()
+        initial.messageFinn()
+        initial.active.answerOffset = 440
+        initial.active.editField("Private draft stays off disk")
+        initial.active.saveReadingPosition()
+        let stored = prefs.data(forKey:Model.positionKey) ?? Data()
+        let keys = (try JSONSerialization.jsonObject(with:stored) as? [String:Any]) ?? [:]
+        check(Set(keys.keys) == ["chat","boundary","watermark","row","offset","alignment"]
+              && keys.values.allSatisfy { $0 is NSNumber },"reading bookmark only stores numeric position metadata")
+        k.finn.readHeld = { floor in
+            check(floor == 120,"cold open keeps the previous high water mark")
+            return page(1,120,boundary:121)
+        }
+        let relaunched = launch()
+        check(relaunched.active.nativeChat == nil && relaunched.active.query.isEmpty,"cold launcher stays private")
+        relaunched.messageFinn()
+        let restored = relaunched.active
+        check(restored.answerOffset == 440 && restored.firstArrival == 121 && restored.pageBoundary == 121 &&
+              restored.query.isEmpty && restored.answer == "Example message 120","relaunch resumes before arrivals without storing draft")
+        try Proof.render(restored,"resume-reading",height:320)
+        restored.saveReadingPosition()
+        let earlier = launch()
+        k.finn.readPage = { _ in page(1,120,boundary:121) }
+        earlier.messageFinn()
+        check(earlier.active.pageBoundary == 121 && earlier.active.answerOffset == 440 &&
+              earlier.active.arrivalWatch?.floor == 120,"relaunch while reading older messages keeps boundary")
+        earlier.active.saveReadingPosition()
+        k.finn.readPage = { _ in nil }
+        k.finn.readHistory = { _,done in done(page(201,320,boundary:0)) }
+        let mismatched = launch()
+        k.finn.readPage = { _ in
+            var other = page(1,120,boundary:121)
+            other.nativeChat = 3
+            return other
+        }
+        mismatched.messageFinn()
+        check(mismatched.active.nativeChat == 1 && mismatched.active.answer == "Example message 320"
+              && mismatched.active.answerOffset == nil,"a different native chat cannot inherit the bookmark")
+        earlier.active.saveReadingPosition()
+        k.finn.readPage = { _ in nil }
+        let gone = launch()
+        gone.messageFinn()
+        check(gone.active.pageBoundary == 0 && gone.active.answer == "Example message 320" &&
+              gone.active.savedReadingPosition == nil,"deleted reading anchor falls back to verified latest history")
+        gone.active.answerOffset = 202
+        gone.active.saveReadingPosition()
+        gone.newTask()
+        gone.clearFinished()
+        check(prefs.data(forKey:Model.positionKey) == nil,"clearing Activity forgets the reading bookmark")
+        earlier.newTask()
+        earlier.messageFinn()
+        check(earlier.active.pageBoundary == 0 && earlier.active.answer == "Example message 320",
+              "missing page while the app is running returns to verified live history")
+        check(k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"only local reads during relaunch")
+
+
     }
 }

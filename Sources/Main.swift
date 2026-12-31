@@ -215,5 +215,9 @@ final class Launcher: NSObject, NSApplicationDelegate {
         activeKey = key
     }
     @objc func toggle() { if panel.isVisible { panel.hidePanel() } else { panel.showPanel() } }
-    func applicationWillTerminate(_ notification: Notification) { panel.filePicker.cancel(); for model in desk.models { model.stop(); model.removeContext() } }
+    func applicationWillTerminate(_ notification: Notification) {
+        panel.filePicker.cancel()
+        desk.thread?.saveReadingPosition()
+        for model in desk.models { model.stop(); model.removeContext() }
+    }
 }
