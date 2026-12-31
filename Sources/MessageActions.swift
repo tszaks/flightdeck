@@ -1,0 +1,250 @@
+import AppKit
+import ApplicationServices
+
+struct BubbleIdentity: Equatable {
+    let body: String
+    let outgoing: Bool
+    let minute: String
+
+    init(_ body:String, _ outgoing:Bool, _ minute:String) {
+        self.body = body
+        self.outgoing = outgoing
+        self.minute = minute.split(whereSeparator: { $0.isWhitespace }).joined(separator:" ")
+    }
+
+    init?(_ turn:ConversationTurn) {
+        guard let message = turn.native, message.id > 0, let stamp = message.date,
+              message.files.isEmpty, turn.images.isEmpty else { return nil }
+        let text = message.outgoing ? turn.question : turn.answer
+        guard !text.isEmpty else { return nil }
+        self.init(text, message.outgoing, Date(timeIntervalSince1970:stamp).formatted(date:.omitted,time:.shortened))
+    }
+
+    static func match(_ target:Int, history:[Self], visible:[Self]) -> Int? {
+        guard history.indices.contains(target) else { return nil }
+        let wanted = history[target]
+        guard !wanted.body.isEmpty, !wanted.minute.isEmpty,
+              history.filter({ $0 == wanted }).count == 1,
+              let index = visible.firstIndex(of:wanted), visible.lastIndex(of:wanted) == index else { return nil }
+        for direction in [-1,1] {
+            let a = target + direction, b = index + direction
+            guard history.indices.contains(a), visible.indices.contains(b) else { continue }
+            let neighbor = history[a]
+            if neighbor == visible[b], neighbor.body.count >= 12,
+               history.filter({$0 == neighbor}).count == 1, visible.filter({$0 == neighbor}).count == 1 {
+                return index
+            }
+        }
+        return nil
+    }
+}
+
+enum MessageAction: Equatable {
+    case tapback(String), reply, edit, undoSend, emoji, sendLater
+    static let native = ["❤️":"Heart","👍":"Thumbs up","👎":"Thumbs down","😂":"Ha ha!","‼️":"Exclamation mark","❓":"Question mark"]
+    func resolve(_ offered:[String]) -> String? {
+        let names: [String]
+        switch self {
+        case .tapback(let glyph):
+            guard let label = Self.native[glyph] else { return nil }
+            names = [label]
+        case .reply: names = ["Reply…","Reply...","Reply"]
+        case .emoji: names = ["Add Emoji as Tapback"]
+        case .sendLater: names = ["Send Later"]
+        case .edit: names = ["Edit"]
+        case .undoSend: names = ["Undo Send"]
+        }
+        let matches = offered.filter(names.contains)
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    func allowed(on item: NativeMessage, now: Date) -> Bool {
+        guard item.id > 0, let date = item.date else { return false }
+        let age = now.timeIntervalSince1970 - date
+        switch self {
+        case .edit: return item.outgoing && (0..<900).contains(age)
+        case .undoSend: return item.outgoing && (0..<120).contains(age)
+        default: return true
+        }
+    }
+}
+
+// Act only on the native control itself. No synthesized keys, clicks by
+// coordinate, clipboard writes or fallback actions on the newest message.
+enum MessagesAccessibility {
+    enum Outcome: Equatable { case invoked, permission, noTarget, unavailable, unknown }
+    struct Target {
+        let app: NSRunningApplication
+        let target: Int
+        let history: [BubbleIdentity]
+        let action: MessageAction
+        let item: NativeMessage
+        let recipient: String
+    }
+    private static func string(_ element:AXUIElement,_ key:String) -> String? {
+        Accessibility.value(element,key) as? String
+    }
+    private static func children(_ element:AXUIElement) -> [AXUIElement] {
+        Accessibility.value(element,kAXChildrenAttribute) as? [AXUIElement] ?? []
+    }
+    private static func nodes(_ root:AXUIElement, depth:Int = 6) -> [AXUIElement] {
+        var level = [root], all = [AXUIElement]()
+        for _ in 0..<depth {
+            if level.isEmpty || all.count + level.count > 160 { break }
+            all += level
+            level = level.flatMap { item in
+                let id = string(item,kAXIdentifierAttribute)
+                return id == "TranscriptCollectionView" || id == "ConversationList" ? [] : children(item)
+            }
+        }
+        return all
+    }
+    private static func linkedWindow(_ request:Target) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(request.app.processIdentifier)
+        AXUIElementSetMessagingTimeout(app,0.4)
+        guard let windows = Accessibility.value(app,kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        let candidates = windows.filter { window in
+            guard let name = string(window,kAXTitleAttribute) else { return false }
+            return (name == "Finn" || name == request.recipient) && string(window,kAXIdentifierAttribute) == "SceneWindow"
+        }
+        guard candidates.count == 1, let window = candidates.first,
+              let title = string(window,kAXTitleAttribute) else { return nil }
+        guard nodes(window).contains(where:{ string($0,kAXIdentifierAttribute) == "ConversationTitle" &&
+            (string($0,kAXDescriptionAttribute) == title || string($0,kAXTitleAttribute) == title) }) else { return nil }
+        return window
+    }
+
+    private static func locate(_ request: Target) -> AXUIElement? {
+        guard let window = linkedWindow(request), let title = string(window,kAXTitleAttribute) else { return nil }
+        let content = nodes(window)
+        let transcripts = content.filter { string($0,kAXIdentifierAttribute) == "TranscriptCollectionView" }
+        guard transcripts.count == 1, let transcript = transcripts.first else { return nil }
+        var rows = [BubbleIdentity](), controls = [AXUIElement]()
+        for cell in children(transcript).prefix(100) {
+            let subtree = nodes(cell,depth:5)
+            let descriptions = subtree.compactMap { string($0,kAXDescriptionAttribute) }.filter {
+                $0.hasPrefix("Your iMessage, ") || $0.hasPrefix(title + ", ")
+            }
+            // The cell and its nested group may describe the same bubble.
+            // Require all descriptions to agree on the sender and minute.
+            let senders = Set(descriptions.map { $0.hasPrefix("Your iMessage, ") })
+            let times = Set(descriptions.compactMap { $0.components(separatedBy:", ").last })
+            guard senders.count == 1, let mine = senders.first,
+                  times.count == 1, let time = times.first else { continue }
+            let texts = subtree.filter { string($0,kAXIdentifierAttribute) == "CKBalloonTextView" }
+            guard texts.count == 1, let control = texts.first,
+                  let body = string(control,kAXValueAttribute), !body.isEmpty else { continue }
+            rows.append(BubbleIdentity(body,mine,time))
+            controls.append(control)
+        }
+        guard let index = BubbleIdentity.match(request.target,history:request.history,visible:rows) else { return nil }
+        return controls[index]
+    }
+    private static func commands(_ target:AXUIElement) -> (names:[String],offered:[String]) {
+        var actions:CFArray?
+        guard AXUIElementCopyActionNames(target,&actions) == .success, let names = actions as? [String] else { return ([],[]) }
+        let offered = names.map { name -> String in
+            var value:CFString?
+            if AXUIElementCopyActionDescription(target,name as CFString,&value) == .success,
+               let description = value as String?, !description.isEmpty { return description }
+            return name
+        }
+        return (names,offered)
+    }
+
+    static func available(_ request:Target) -> [MessageAction] {
+        guard AXIsProcessTrusted(), request.app.bundleIdentifier == "com.apple.MobileSMS",
+              !request.app.isTerminated, let control = locate(request) else { return [] }
+        let choices = commands(control).offered
+        return ([.reply,.edit,.emoji,.undoSend] + Model.tapbacks.map(MessageAction.tapback)).filter {
+            $0.allowed(on:request.item,now:Date()) && $0.resolve(choices) != nil
+        }
+    }
+
+    // Open Apple's date chooser. Never synthesize Return or submit a schedule.
+    private static func openSchedule(_ request:Target) -> Outcome {
+        guard let window = linkedWindow(request),
+              let entry = nodes(window).first(where:{ string($0,kAXIdentifierAttribute) == "MessageEntryView" })
+        else { return .noTarget }
+        let add = nodes(entry).filter {
+            string($0,kAXRoleAttribute) == kAXButtonRole && string($0,kAXDescriptionAttribute) == "add"
+        }
+        guard add.count == 1,
+              AXUIElementPerformAction(add[0], kAXPressAction as CFString) == .success else { return .unavailable }
+        for _ in 0..<10 {
+            Thread.sleep(forTimeInterval:0.04)
+            guard let current = linkedWindow(request), CFEqual(current,window) else { return .noTarget }
+            let items = nodes(window,depth:9).filter {
+                string($0,kAXIdentifierAttribute) == "send_later" && string($0,kAXRoleAttribute) == kAXMenuItemRole
+            }
+            if items.count == 1, let item = items.first {
+                return AXUIElementPerformAction(item,kAXPressAction as CFString) == .success ? .invoked : .unknown
+            }
+        }
+        return .unavailable
+    }
+
+    static func perform(_ request:Target) -> Outcome {
+        guard AXIsProcessTrusted() else { return .permission }
+        guard request.app.bundleIdentifier == "com.apple.MobileSMS", !request.app.isTerminated,
+              let target = locate(request) else { return .noTarget }
+        if request.action == .sendLater { return openSchedule(request) }
+        let (names,offered) = commands(target)
+        guard let choice = request.action.resolve(offered), let i = offered.firstIndex(of:choice),
+              !["AXPress","AXShowMenu","AXCancel","AXConfirm","AXDelete"].contains(names[i]) else { return .unavailable }
+        guard let current = locate(request), CFEqual(target,current), request.action.allowed(on:request.item,now:Date())
+        else { return .noTarget }
+        guard AXUIElementPerformAction(current,names[i] as CFString) == .success else { return .unknown }
+        if request.action == .reply || request.action == .edit || request.action == .emoji,
+           let window = linkedWindow(request) {
+            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        }
+        return .invoked
+    }
+}
+
+extension Model {
+    func scheduleInMessages() {
+        let turns = transcript + [currentExchange]
+        guard let last = turns.last(where:{ BubbleIdentity($0) != nil }) else { openMessages(); return }
+        closeShelf()
+        nativeAction(.sendLater,turn:last)
+    }
+
+    func nativeAction(_ action:MessageAction, turn:ConversationTurn) {
+        guard viaMessages, nativeChat != nil, let item = turn.native, let address = linkedAddress,
+              !performingNativeAction else { return }
+        guard action.allowed(on:item,now:Date()) else {
+            attachmentError("This message is no longer eligible for that action.")
+            return
+        }
+        let identities = (transcript + [currentExchange]).compactMap { entry in
+            BubbleIdentity(entry).map { (entry.id, entry.native?.id, $0) }
+        }
+        guard let index = identities.firstIndex(where:{ $0.0 == turn.id && $0.1 == item.id }),
+              let app = messagesApplication()
+        else { attachmentError("Open Finn’s conversation in Messages first."); return }
+        let target = MessagesAccessibility.Target(app:app,target:index,history:identities.map { $0.2 },
+            action:action,item:item,recipient:address)
+        performingNativeAction = true
+        let perform = performMessageAction
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+            let result = perform(target)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.performingNativeAction = false
+                switch result {
+                case .invoked:
+                    self.warning = self.settingsWarning
+                    if action == .reply || action == .edit || action == .emoji || action == .sendLater {
+                        self.finishNativeAction(app)
+                    }
+                case .permission: self.attachmentError("Allow Accessibility for Flightdeck in System Settings.")
+                case .noTarget: self.attachmentError("Can’t verify that bubble. Open Finn in Messages and scroll to it.")
+                case .unavailable: self.attachmentError("Messages doesn’t offer that action on this bubble.")
+                case .unknown: self.attachmentError("Check Messages before trying again.")
+                }
+            }
+        }
+    }
+}

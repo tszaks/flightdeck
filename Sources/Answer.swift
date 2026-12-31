@@ -294,7 +294,8 @@ private struct BubbleText: View {
         self.model = model
         let pair = model.receipts[turn.id]
         receipt = outgoing ? pair?.outgoing : pair?.incoming
-        canReact = pair != nil && model.session != nil && !model.sendingReaction.contains(turn.id)
+        canReact = (pair != nil || (model.canOpenMessages && BubbleIdentity(turn) != nil))
+            && model.session != nil && !model.sendingReaction.contains(turn.id)
         width = model.bubbleWidth
         fontSize = CGFloat(model.preferences.textSize)
     }
@@ -304,6 +305,7 @@ private struct BubbleText: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var hovering = false
     @State private var choosing = false
+    @State private var confirmingUndo = false
     @State private var previewLink: URL?
     private var messageLinks: [(NSRange,URL)] { turn.native == nil ? [] : Results.messageLinks(text) }
     private var formatted: AttributedString {
@@ -333,7 +335,8 @@ private struct BubbleText: View {
     }
     private func react(_ glyph: String) {
         choosing = false
-        model.syncMessages(turn, reactingTo: outgoing, emoji: glyph)
+        if turn.native != nil { model.nativeAction(.tapback(glyph),turn:turn) }
+        else { model.syncMessages(turn, reactingTo: outgoing, emoji: glyph) }
     }
     private var copyControl: some View {
         Button(action: copy) {
@@ -397,10 +400,22 @@ private struct BubbleText: View {
                 if !outgoing, turn.webLinks.count == 1, let url = turn.webLinks.first?.url {
                     Button("Copy link") { model.copy(url.absoluteString) }
                 }
+                if canReact, let native = turn.native {
+                    Button("Reply in Messages…") { model.nativeAction(.reply,turn:turn) }
+                    if MessageAction.edit.allowed(on:native,now:Date()) {
+                        Button("Edit in Messages…") { model.nativeAction(.edit,turn:turn) }
+                    }
+                    if MessageAction.undoSend.allowed(on:native,now:Date()) {
+                        Button("Undo Send…",role:.destructive) { confirmingUndo = true }
+                    }
+                }
                 if canReact {
                     Menu("Tapback") {
                         ForEach(Model.tapbacks, id: \.self) { glyph in
                             Button(receipt?.user == glyph ? "Remove " + glyph : glyph) { react(glyph) }
+                        }
+                        if turn.native != nil {
+                            Button("More Emoji in Messages…") { model.nativeAction(.emoji,turn:turn) }
                         }
                     }
                 }
@@ -421,6 +436,12 @@ private struct BubbleText: View {
             }
             .accessibilityLabel(Text(verbatim: (outgoing ? "You, " : "Finn, ") + text))
             .accessibilityAction(named: "Copy", copy)
+            .confirmationDialog("Undo this iMessage to Finn?", isPresented:$confirmingUndo) {
+                Button("Undo Send",role:.destructive) { model.nativeAction(.undoSend,turn:turn) }
+                Button("Cancel",role:.cancel) {}
+            } message: {
+                Text(verbatim:String(text.prefix(100)))
+            }
             .popover(isPresented: Binding(get: { previewLink != nil },set: { if !$0 { previewLink = nil } })) {
                 if let url = previewLink { MessageLinkPreview(url:url).frame(width:310,height:180).padding(8) }
             }
@@ -435,6 +456,14 @@ private struct BubbleText: View {
                                     receipt?.user == glyph ? Color.primary.opacity(0.12) : .clear,
                                     in: Circle())
                         }.buttonStyle(.plain).help(receipt?.user == glyph ? "Remove Tapback" : "React")
+                    }
+                    if turn.native != nil {
+                        Button {
+                            choosing = false
+                            model.nativeAction(.emoji,turn:turn)
+                        } label: {
+                            Image(systemName:"face.smiling").frame(width:32,height:36)
+                        }.buttonStyle(.plain).help("More Emoji in Messages")
                     }
                 }.padding(6)
             }

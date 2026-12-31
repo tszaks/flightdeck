@@ -293,6 +293,17 @@ final class Model: ObservableObject {
     @Published private(set) var pageBoundary = 0
     private var previousBoundaries: [Int] = []
     private var recipient: String?
+    var linkedAddress: String? { recipient }
+    var performingNativeAction = false
+    var messagesApplication: () -> NSRunningApplication? = {
+        NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.MobileSMS").first
+    }
+    func finishNativeAction(_ app:NSRunningApplication) {
+        guard app.bundleIdentifier == "com.apple.MobileSMS" else { return }
+        dismiss()
+        app.activate()
+    }
+    var performMessageAction: (MessagesAccessibility.Target) -> MessagesAccessibility.Outcome = MessagesAccessibility.perform
     private var nativeIDs = [Int:UUID]()
     @Published private(set) var latestNative: NativeMessage?
     private(set) var latestOutgoing: Int?

@@ -318,7 +318,14 @@ struct TrayShelfView: View {
                     Button { model.beginVoice() } label: { Label("Audio",systemImage:"mic") }
                 }
                 if model.canOpenMessages {
-                    Button { model.openMessages() } label: { Label("Messages",systemImage:"message") }
+                    Menu {
+                        Button("Open Conversation") { model.openMessages() }
+                        if model.nativeChat != nil {
+                            Button("Send Later in Messages…") { model.scheduleInMessages() }
+                        }
+                    } label: {
+                        Label("Messages",systemImage:"message")
+                    }.fixedSize()
                 }
                 if shelf.offersSelection && !model.viaMessages {
                     Button {

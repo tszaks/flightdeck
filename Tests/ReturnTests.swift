@@ -125,6 +125,7 @@ extension Tests {
 
     static func returnTests() throws {
         try watchLatency()
+        messageActions()
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".build/" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

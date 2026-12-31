@@ -162,7 +162,7 @@ struct PermissionView: View {
         VStack(spacing: 0) {
             Form {
                 Section("Choose the features you use") {
-                    row("Accessibility", "Window switching and selected text", "Accessibility")
+                    row("Accessibility", "Window switching, selected text and Messages actions", "Accessibility")
                     row("Clipboard", "Text history and copied screenshots", "Pasteboard")
                     row("Calendar", "Show today’s events and meeting links", "Calendars")
                     row("Location", "Show nearby Wi-Fi names", "LocationServices")
