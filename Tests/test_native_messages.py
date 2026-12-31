@@ -28,6 +28,16 @@ class NativeHistory(unittest.TestCase):
         from native_messages import history
         return history(self.db,'any;-;+10000000001')
 
+    def test_live_snapshot_includes_hidden_reactions_and_receipts(self):
+        self.db.execute("UPDATE message SET date_read=800000000000000123 WHERE rowid=1")
+        snapshot = self.history()["nativeSnapshot"]
+        self.assertEqual(snapshot, [
+            4,0,0,0,0,0,0,400,0,0,2006,
+            2,0,0,0,10,0,0,200,0,0,0,
+            1,800000000000000123,1,0,0,0,1,100,0,0,0])
+        from native_messages import history
+        self.assertIsNone(history(self.db,'any;-;+10000000001',before=2).get("nativeSnapshot"))
+
     def test_read_only_identity_and_status(self):
         self.db.execute('pragma query_only=on')
         rows = self.history()['turns']

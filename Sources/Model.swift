@@ -181,7 +181,10 @@ final class Model: ObservableObject {
     @Published var voice: VoiceDraft?
     @Published var recordingSince: Date?
     @Published var finnWorking = false
-    var waitingBelowMessages: Bool { nativeChat != nil ? finnWorking : (waitingOnPhone || outbox.contains { $0.issue == nil }) }
+    var waitingBelowMessages: Bool {
+        if nativeChat != nil { return finnWorking && activitySession != nil }
+        return waitingOnPhone || outbox.contains { $0.issue == nil }
+    }
 
     private func sendMessage() {
         guard let session, control == nil, pendingReply == nil, !running else { return }
@@ -286,6 +289,7 @@ final class Model: ObservableObject {
     private(set) var sharedHome = false
     @Published private(set) var viaMessages = false
     private var lastObservedRow = 0
+    private var nativeSnapshot: [Int64]?
     @Published private(set) var nativeChat: Int?
     @Published private(set) var moreHistory = false
     @Published private(set) var hasNewMessages = false
@@ -488,6 +492,7 @@ final class Model: ObservableObject {
                 if height >= 440 { break }
             }
             self.clearVersions()
+            self.finnWorking = false
             self.replies = ReplyThread(anchor:anchor,source:turn,items:rows,height:min(440,height))
             self.resize()
         }
@@ -572,13 +577,19 @@ final class Model: ObservableObject {
             self.clearVersions()
             self.recipient = result.recipient
             if self.nativeChat == nil && result.nativeChat != nil { self.lastObservedRow = 0 }
+            if before != 0 || self.session != result.session || self.nativeChat != result.nativeChat {
+                self.finnWorking = false
+            }
             self.pageBoundary = before
             if before == 0 { self.previousBoundaries.removeAll(); self.hasNewMessages = false }
             self.historyCursor = result.cursor
             self.nativeChat = result.nativeChat
             self.moreHistory = result.more == true
             if before == 0 { self.reconcile(result) }
-            if before == 0 { self.lastObservedRow = result.lastRow ?? 0 }
+            if before == 0 {
+                self.lastObservedRow = result.lastRow ?? 0
+                self.nativeSnapshot = result.nativeSnapshot
+            }
             self.sharedHome = result.source == "photon"
             self.viaMessages = self.sharedHome && result.imessage == true
             self.session = result.session
@@ -1816,6 +1827,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        finnWorking = false
         if !performingNativeAction { edit = nil }
         clearVersions()
         replies = nil
@@ -1908,9 +1920,13 @@ extension Model {
         guard backend is Hermes, let id = watchedSession else { return }
         if let chat = nativeChat {
             let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
-            if await Hermes.nativeChange(in:url,chat:chat,after:lastObservedRow),
-               !Task.isCancelled, watchedSession == id, nativeChat == chat {
-                restoreThread(id)
+            while !Task.isCancelled, watchedSession == id, nativeChat == chat {
+                let changed = await Hermes.nativeChange(in:url,chat:chat,after:lastObservedRow,
+                                                        snapshot:nativeSnapshot,limit:historyLimit)
+                guard !Task.isCancelled, watchedSession == id, nativeChat == chat else { return }
+                if changed { restoreThread(id); return }
+                // A transient open or prepare failure must not end live sync.
+                do { try await Task.sleep(for:.milliseconds(500)) } catch { return }
             }
             return
         }
@@ -1928,13 +1944,25 @@ extension Model {
 }
 
 extension Model {
+    // Keep the activity subscription stable across live history refreshes.
+    var activitySession: String? {
+        guard viaMessages, nativeChat != nil, pageBoundary == 0, replies == nil, !hidden,
+              !historyUnavailable, control == nil, inConversation || composingFirstMessage else { return nil }
+        return session
+    }
+
     @MainActor func watchActivity() async {
-        guard backend is Hermes, nativeChat != nil, let id = watchedSession else { return }
+        guard backend is Hermes, let id = activitySession else { return }
         let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hermes/profiles/finn/state.db")
-        await Hermes.observingWork(in:db, session:id) { [weak self] working in
-            guard !Task.isCancelled, let self, self.watchedSession == id, self.finnWorking != working else { return }
-            self.finnWorking = working
-            self.resize()
+        while !Task.isCancelled, activitySession == id {
+            await Hermes.observingWork(in:db, session:id) { [weak self] working in
+                guard !Task.isCancelled, let self, self.activitySession == id, self.finnWorking != working else { return }
+                self.finnWorking = working
+                self.resize()
+            }
+            guard !Task.isCancelled, activitySession == id else { return }
+            if finnWorking { finnWorking = false; resize() }
+            do { try await Task.sleep(for:.seconds(1)) } catch { return }
         }
     }
 }

@@ -133,10 +133,18 @@ extension Tests {
         CREATE TABLE sessions(id,source,profile_name,chat_type,hidden,archived,end_reason,turn_started_at);
         INSERT INTO sessions VALUES('dm','photon','finn','dm',0,0,NULL,NULL);
         """)
+        exec("ALTER TABLE message ADD COLUMN cache_has_attachments INTEGER DEFAULT 0")
+        var raced = false
+        let snapshot = Task { @MainActor in
+            raced = await Hermes.nativeChange(in:file,chat:1,after:1,snapshot:[1,0,0,0,0,0,1,0,0,0,0])
+        }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.3))
+        snapshot.cancel()
+        check(raced,"delivery committed between history and first watch tick is visible")
         var changed = false
         var activity = [Bool]()
         let watcher = Task { @MainActor in
-            changed = await Hermes.nativeChange(in:file,chat:1,after:1)
+            changed = await Hermes.nativeChange(in:file,chat:1,after:1,snapshot:[1,0,1,0,0,0,1,0,0,0,0])
         }
         let progress = Task { @MainActor in
             await Hermes.observingWork(in:file,session:"dm") { activity.append($0) }
@@ -166,12 +174,35 @@ extension Tests {
             received = await Hermes.nextNativeText(in:file,chat:1,after:1)
         }
         defer { reader.cancel() }
-        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,2006); INSERT INTO chat_message_join VALUES(1,3,30)")
+        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,2006,0); INSERT INTO chat_message_join VALUES(1,3,30)")
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         check(received == nil,"history indicator ignores reactions and another chat")
-        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,0); INSERT INTO chat_message_join VALUES(1,4,40)")
+        exec("INSERT INTO message VALUES(0,1,0,0,0,1,0,0,0,0,0,0); INSERT INTO chat_message_join VALUES(1,4,40)")
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         check(received == 4,"a new message is detected without changing pages")
+        // A scheduled bubble sorts ahead of an incoming text committed during panel loading.
+        exec("UPDATE chat_message_join SET message_date=99999 WHERE message_id=1")
+        var caughtUp = false
+        let behindSchedule = Task { @MainActor in
+            caughtUp = await Hermes.nativeChange(in:file,chat:1,after:3)
+        }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.35))
+        behindSchedule.cancel()
+        check(caughtUp,"new text behind a future scheduled message refreshes on first observation")
+        exec("""
+            WITH RECURSIVE numbers(n) AS (VALUES(5) UNION ALL SELECT n+1 FROM numbers WHERE n<50)
+            INSERT INTO message SELECT 0,1,0,0,0,1,0,0,n,0,0,0 FROM numbers;
+            INSERT INTO chat_message_join SELECT 1,rowid,rowid+100 FROM message WHERE rowid>=5;
+            """)
+        var olderEdited = false
+        let pageWatcher = Task { @MainActor in
+            olderEdited = await Hermes.nativeChange(in:file,chat:1,after:50)
+        }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+        exec("UPDATE message SET date_edited=900 WHERE rowid=4")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.4))
+        pageWatcher.cancel()
+        check(olderEdited,"edits to visible bubbles beyond the newest 32 arrive live")
         check(Results.messageLinks("Read https://example.org and file:///secret").count == 1, "web-only native links")
         let k = Keyboard()
         let desk = Desk(k.model)
@@ -751,8 +782,11 @@ extension Tests {
                    item(6,"On my way.",outgoing:true)],imessage:true,nativeChat:1,
                    recipient:"+10000000001",thread:1)
         m.answerOffset = 32
+        m.finnWorking = true
+        check(m.waitingBelowMessages,"active work appears beneath the live transcript")
         m.showReplies(source)
         replyCallback?(messages)
+        check(!m.waitingBelowMessages && m.activitySession == nil,"live activity stays out of reply history")
         check(m.replies?.items.count == 3 && m.watchedSession == nil,"open exact thread")
         check(m.height < 340 && m.watchingPast == 1,"short thread fits contents and watches incoming messages")
         m.replyDraft = "This is just for this thread"
@@ -797,9 +831,12 @@ extension Tests {
             return ThreadHistory(session:"dm",source:"photon",turns:[item(0,"Earlier",outgoing:false)],
                                  imessage:true,nativeChat:1,recipient:"+10000000001",more:false)
         }
+        m.finnWorking = true
         m.olderMessages()
+        check(!m.waitingBelowMessages && m.activitySession == nil,"no live dots on older messages")
         check(m.pageBoundary == 1 && m.answer == "Earlier" && m.watchedSession == nil, "older page stays put")
         m.newerMessages()
+        check(!m.waitingBelowMessages && m.activitySession == "dm","returning to latest requires fresh activity")
         check(m.pageBoundary == 0 && m.question == "See you there!" && m.query.contains("five") &&
               m.watchedSession == "dm" && k.finn.homeSends.isEmpty, "return to live messages keeps unsent draft")
     }

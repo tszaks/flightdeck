@@ -240,7 +240,13 @@ def history(db, guid, limit=120, before=0, thread=0):
         by_id[key] = (rid, (body or "Attachment")[:120])
         turns.append(dict(question=body if mine else "",answer="" if mine else body,images=photos,
                                native=native,userRow=rid if mine else None))
-    return dict(turns=turns,thread=thread,lastRow=max((row[0] for row in rows),default=0),
+    # Match Hermes.nativeChange in the same read transaction as the bubbles.
+    # Include non-rendered Tapbacks. Never pass message content to the watcher.
+    snapshot = None
+    if not before and not thread:
+        snapshot = [int(row[i] or 0) for row in rows[:limit]
+                    for i in (0,6,7,8,13,14,16,5,17,15,9)]
+    return dict(turns=turns,thread=thread,nativeSnapshot=snapshot,lastRow=max((row[0] for row in rows),default=0),
                 nativeChat=chat,recipient=guid.split(";")[-1],more=len(rows)>limit,
                 cursor=rows[limit-1][0] if len(rows)>limit else None)
 

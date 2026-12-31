@@ -274,7 +274,7 @@ struct LauncherView: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .task(id: model.watchingPast) { await model.watchPast() }
             .task(id: model.watchedSession) { await model.watchReplies() }
-            .task(id: model.watchedSession) { await model.watchActivity() }
+            .task(id: model.activitySession) { await model.watchActivity() }
             .overlay { if dragActive && model.canAttach { RoundedRectangle(cornerRadius:25).strokeBorder(model.preferences.color,lineWidth:2).allowsHitTesting(false) } }
             .onDrop(of:[UTType.fileURL],isTargeted:$dragActive,perform:model.dropFiles)
     }

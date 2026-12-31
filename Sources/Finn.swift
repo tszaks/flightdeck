@@ -285,6 +285,7 @@ struct ThreadHistory: Decodable {
     var pendingImages: [String?]? = nil
     var pendingRow: Int? = nil
     var lastRow: Int? = nil
+    var nativeSnapshot: [Int64]? = nil
     var nativeChat: Int? = nil
     var recipient: String? = nil
     var more: Bool? = nil
@@ -393,37 +394,54 @@ extension Hermes {
 
 extension Hermes {
     // Hold a read-only connection, with no open transaction between checks.
-    static func nativeChange(in database: URL, chat: Int, after: Int) async -> Bool {
+    static func nativeChange(in database: URL, chat: Int, after: Int,
+                             snapshot: [Int64]? = nil, limit: Int = 120) async -> Bool {
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return false }
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-        let scheduled = sqlite3_table_column_metadata(db,nil,"message","schedule_state",nil,nil,nil,nil,nil) == SQLITE_OK
-        let extra = scheduled ? ",m.date,m.schedule_state" : ""
+        sqlite3_busy_timeout(db,100)
+        var statement: OpaquePointer?, version: OpaquePointer?
+        defer { sqlite3_finalize(statement); sqlite3_finalize(version) }
+        func has(_ column:String) -> Bool {
+            sqlite3_table_column_metadata(db,nil,"message",column,nil,nil,nil,nil,nil) == SQLITE_OK
+        }
+        let scheduled = has("schedule_type") && has("schedule_state") ? "(m.schedule_type>0 AND m.schedule_state>0)" : "0"
+        // Same projection as native_messages.history, including hidden reactions.
         let sql = """
-            SELECT m.ROWID,m.date_read,m.is_delivered,m.error,m.date_edited,m.date_retracted,m.is_sent\(extra)
+            SELECT m.ROWID,m.date_read,m.is_delivered,m.error,m.date_edited,m.date_retracted,m.is_sent,
+                   m.date,\(scheduled),m.cache_has_attachments,m.associated_message_type
             FROM chat_message_join j JOIN message m ON m.ROWID=j.message_id
             WHERE j.chat_id=? AND m.is_system_message=0 AND m.item_type=0
-            ORDER BY j.message_date DESC,j.message_id DESC LIMIT 32
+            ORDER BY j.message_date DESC,j.message_id DESC LIMIT ?
             """
         guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
-              sqlite3_bind_int64(statement,1,Int64(chat)) == SQLITE_OK else { return false }
-        var baseline: [Int64]?
+              sqlite3_bind_int64(statement,1,Int64(chat)) == SQLITE_OK,
+              sqlite3_bind_int64(statement,2,Int64(limit)) == SQLITE_OK,
+              sqlite3_prepare_v2(db,"PRAGMA data_version",-1,&version,nil) == SQLITE_OK else { return false }
+        var baseline = snapshot
+        var lastVersion: Int64?
         while !Task.isCancelled {
-            var values = [Int64]()
-            var result = sqlite3_step(statement)
-            while result == SQLITE_ROW {
-                for i:Int32 in 0..<sqlite3_column_count(statement) { values.append(sqlite3_column_int64(statement,i)) }
-                result = sqlite3_step(statement)
+            // Check before reading the page. A commit during the read will be
+            // visible on the next tick. Idle ticks never scan the transcript.
+            let current = sqlite3_step(version) == SQLITE_ROW ? sqlite3_column_int64(version,0) : nil
+            sqlite3_reset(version)
+            if current == nil || current != lastVersion {
+                var values = [Int64]()
+                var result = sqlite3_step(statement)
+                let columns = sqlite3_column_count(statement)
+                while result == SQLITE_ROW {
+                    if baseline == nil && sqlite3_column_int64(statement,0) > Int64(after) { return true }
+                    for i in 0..<columns { values.append(sqlite3_column_int64(statement,i)) }
+                    result = sqlite3_step(statement)
+                }
+                sqlite3_reset(statement)
+                if result == SQLITE_DONE {
+                    if let baseline, baseline != values { return true }
+                    baseline = values
+                    lastVersion = current
+                }
             }
-            sqlite3_reset(statement)
-            if result == SQLITE_DONE {
-                if let baseline, baseline != values { return true }
-                if let first = values.first, first > after { return true }
-                baseline = values
-            }
-            do { try await Task.sleep(for:.milliseconds(150)) } catch { return false }
+            do { try await Task.sleep(for:.milliseconds(100)) } catch { return false }
         }
         return false
     }
@@ -450,8 +468,10 @@ extension Hermes {
             let status = sqlite3_step(statement)
             let working = status == SQLITE_ROW && sqlite3_column_int(statement,0) == 1
             sqlite3_reset(statement)
+            guard status == SQLITE_ROW || status == SQLITE_DONE || status == SQLITE_BUSY || status == SQLITE_LOCKED
+            else { return }
             if (status == SQLITE_ROW || status == SQLITE_DONE) && last != working { last = working; await receive(working) }
-            do { try await Task.sleep(for:.milliseconds(250)) } catch { return }
+            do { try await Task.sleep(for:.milliseconds(150)) } catch { return }
         }
     }
 }
