@@ -248,11 +248,44 @@ def revisions(db, guid, row_id):
     return dict(id=row_id, chat=chat, outgoing=bool(row[4]), versions=versions)
 
 
-def history(db, guid, limit=120, before=0, thread=0):
+def forward_window(db, chat, start, limit):
+    """Resolve the adjacent window in the same transaction as its transcript."""
+    point = db.execute("SELECT message_date FROM chat_message_join WHERE chat_id=? AND message_id=?",
+                       (chat, start)).fetchone()
+    if not point:
+        return None
+    # Sort by the chat timestamp as well as row ID, just like backward paging.
+    # Only read keys here. A final partial page overlaps the live page.
+    rows = db.execute("""
+        SELECT j.message_id,coalesce(m.associated_message_type,0)
+        FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
+        WHERE j.chat_id=? AND (j.message_date,j.message_id) >= (?,?)
+          AND m.is_system_message=0 AND m.item_type=0
+        ORDER BY j.message_date,j.message_id
+        """,(chat,point[0],start))
+    ids = set()
+    for rid, kind in rows:
+        if not ids and 2000 <= kind < 4000:
+            continue
+        if len(ids) == limit:
+            return rid, ids
+        ids.add(rid)
+    return 0, ids
+
+
+def history(db, guid, limit=120, before=0, thread=0, newer=0):
     chat = verified_chat(db, guid)
     if not chat:
         return None
     limit = max(1,min(limit,2000))
+    forward_ids = set()
+    if newer:
+        if before or thread:
+            return None
+        forward = forward_window(db,chat,newer,limit)
+        if forward is None:
+            return None
+        before, forward_ids = forward
     args = [chat]
     boundary = ""
     if thread:
@@ -272,15 +305,22 @@ def history(db, guid, limit=120, before=0, thread=0):
     columns = {column[1] for column in db.execute("PRAGMA table_info(message)")}
     scheduling = ("(m.schedule_type>0 AND m.schedule_state>0)"
                   if {"schedule_type", "schedule_state"} <= columns else "0")
-    rows = db.execute(f"""
+    page_sql = f"""
         SELECT m.rowid,m.guid,m.text,substr(m.attributedBody,1,263168),m.is_from_me,m.date,m.date_read,
             m.is_delivered,m.error,m.associated_message_type,m.associated_message_guid,m.associated_message_emoji,
             m.thread_originator_guid,m.date_edited,m.date_retracted,m.cache_has_attachments,m.is_sent,{scheduling}
         FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
         WHERE j.chat_id=? AND m.is_system_message=0 AND m.item_type=0
-        {boundary}
+        {boundary} {{filter}}
         ORDER BY j.message_date DESC,j.message_id DESC LIMIT ?
-        """,(*args,limit+1)).fetchall()
+        """
+    raw = db.execute(page_sql.format(filter=""),(*args,limit+1)).fetchall()
+    rows = raw
+    # A burst of Tapbacks can fill a raw window without a single bubble.
+    # Keep the raw snapshot for the live watcher, but page over actual messages.
+    if not thread and raw and all(2000 <= (row[9] or 0) < 4000 for row in raw[:limit]):
+        rows = db.execute(page_sql.format(filter="AND coalesce(m.associated_message_type,0) NOT BETWEEN 2000 AND 3999"),
+                          (*args,limit+1)).fetchall()
     if thread and len(rows)>limit:
         return None
     by_id, counts, badges, reaction_revisions = related(db,chat,rows[:limit])
@@ -288,7 +328,7 @@ def history(db, guid, limit=120, before=0, thread=0):
     # parents outside this page so an unsent original cannot linger in a quote.
     history_watch = None
     ids = {value[0] for value in by_id.values()}
-    if before or thread:
+    if before or thread or rows is not raw:
         ids.update(row[0] for row in rows[:limit])
     if ids:
         through = db.execute("SELECT max(message_id) FROM chat_message_join WHERE chat_id=?",
@@ -336,9 +376,11 @@ def history(db, guid, limit=120, before=0, thread=0):
     # Include non-rendered Tapbacks. Never pass message content to the watcher.
     snapshot = None
     if not before and not thread:
-        snapshot = [int(row[i] or 0) for row in rows[:limit]
+        snapshot = [int(row[i] or 0) for row in raw[:limit]
                     for i in (0,6,7,8,13,14,16,5,17,15,9)]
-    return dict(turns=turns,thread=thread,historyWatch=history_watch,mediaWatch=watches,nativeSnapshot=snapshot,lastRow=max((row[0] for row in rows),default=0),
+    resume = next((turn["native"]["id"] for turn in turns if turn["native"]["id"] in forward_ids), None)
+    return dict(turns=turns,thread=thread,pageBoundary=before,resumeRow=resume,historyWatch=history_watch,
+                mediaWatch=watches,nativeSnapshot=snapshot,lastRow=max((row[0] for row in raw),default=0),
                 nativeChat=chat,recipient=guid.split(";")[-1],more=len(rows)>limit,
                 cursor=rows[limit-1][0] if len(rows)>limit else None)
 
@@ -391,7 +433,7 @@ def search_history(db, guid, query, before=0):
     return dict(chat=chat,hits=hits,more=False)
 
 
-def linked_history(link, home, limit, before=0, thread=0, revision=None, search=None):
+def linked_history(link, home, limit, before=0, thread=0, revision=None, search=None, newer=0):
     if not link or link.get("home") != home:
         return None
     path = Path.home()/"Library/Messages/chat.db"
@@ -403,6 +445,6 @@ def linked_history(link, home, limit, before=0, thread=0, revision=None, search=
                 return search_history(db,link["chat"],search,before)
             if revision is not None:
                 return revisions(db,link["chat"],revision)
-            return history(db,link["chat"],limit,before,thread)
+            return history(db,link["chat"],limit,before,thread,newer)
     except (OSError,sqlite3.Error,ValueError):
         return None

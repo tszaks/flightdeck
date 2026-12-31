@@ -439,7 +439,7 @@ final class Model: ObservableObject {
     private let historyLimit = 120
     private var historyCursor: Int?
     @Published private(set) var pageBoundary = 0
-    private var previousBoundaries: [Int] = []
+    @Published var resumeAt: UUID?
     private var recipient: String?
     var linkedAddress: String? { recipient }
     @Published var transferringSchedule = false
@@ -667,7 +667,7 @@ final class Model: ObservableObject {
               let anchor = turn.native?.id, anchor > 0, !hidden, voice == nil else { return }
         let token = UUID()
         replyLookup = token
-        reader.history(session, limit:historyLimit, before:0, thread:anchor) { [weak self] result in
+        reader.history(session, limit:historyLimit, before:0, thread:anchor, newer:0) { [weak self] result in
             guard let self, self.replyLookup == token, !self.hidden, self.session == session, self.nativeChat == chat else { return }
             self.replyLookup = nil
             guard let result, result.session == session, result.nativeChat == chat, result.thread == anchor,
@@ -730,21 +730,16 @@ final class Model: ObservableObject {
     func olderMessages() {
         guard moreHistory, !restoringHistory, let session else { return }
         guard let cursor = historyCursor else { return }
-        previousBoundaries.append(pageBoundary)
         loadPage(before:cursor,session:session)
     }
 
     func newerMessages(latest: Bool = false) {
         guard !restoringHistory, let session, pageBoundary != 0 else { return }
-        let boundary = latest ? 0 : previousBoundaries.popLast() ?? 0
-        if latest { previousBoundaries.removeAll() }
-        loadPage(before:boundary,session:session)
+        loadPage(before:0,session:session,newer:latest ? 0 : pageBoundary)
     }
 
-    private func loadPage(before: Int, session: String) {
-        answerOffset = nil
-        scrollToTurn = nil
-        restoreThread(session,before:before)
+    private func loadPage(before: Int, session: String, newer:Int = 0) {
+        restoreThread(session,before:before, newer:newer)
     }
     @Published private(set) var currentImages: [URL?] = []
     @Published private(set) var waitingOnPhone = false
@@ -846,7 +841,7 @@ final class Model: ObservableObject {
         restoreThread(session,before:match.before,match:match,token:state.token)
     }
 
-    func restoreThread(_ saved: String, before: Int = 0, match:MessageMatches.Match? = nil, token:UUID? = nil) {
+    func restoreThread(_ saved: String, before requested: Int = 0, newer:Int = 0, match:MessageMatches.Match? = nil, token:UUID? = nil) {
         guard let reader = backend as? ThreadReader, !running, control == nil, !restoringHistory else { return }
         restoringHistory = true
         historyUnavailable = false
@@ -867,12 +862,30 @@ final class Model: ObservableObject {
                     return
                 }
             }
+            if newer != 0 && result == nil {
+                self.attachmentError("Couldn’t load newer messages. Try Latest.")
+                return
+            }
             guard let result, !self.running, self.control == nil,
                   result.source == "photon" || (!self.sharedHome && result.session == saved) else {
                 self.historyUnavailable = true
                 return
             }
             guard !result.session.isEmpty else { return }
+            let before = result.pageBoundary ?? requested
+            if newer != 0 {
+                guard let boundary = result.pageBoundary, boundary >= 0, boundary != newer,
+                      self.pageBoundary == newer, result.session == saved,
+                      result.nativeChat == self.nativeChat, result.imessage == true,
+                      result.resumeRow.map({ id in result.turns.contains(where:{ $0.native?.id == id }) }) ?? (boundary == 0)
+                else {
+                    self.attachmentError("Couldn’t load newer messages. Try Latest.")
+                    return
+                }
+            } else if before != requested {
+                self.historyUnavailable = true
+                return
+            }
             // Drafts and attachments belong to the conversation they were composed in.
             if let old = self.session, old != result.session, !self.query.isEmpty || self.hasAttachment || !self.outbox.isEmpty {
                 self.historyUnavailable = true
@@ -896,8 +909,20 @@ final class Model: ObservableObject {
             if before != 0 || self.session != result.session || self.nativeChat != result.nativeChat {
                 self.finnWorking = false
             }
+            if before != 0 && result.turns.isEmpty && before != self.pageBoundary {
+                self.attachmentError("No more messages here.")
+                return
+            }
+            if self.warning == "Couldn’t load newer messages. Try Latest." || self.warning == "No more messages here." {
+                self.warning = self.settingsWarning
+            }
+            if before != self.pageBoundary || match != nil {
+                self.answerOffset = nil
+                self.scrollToTurn = nil
+                self.resumeAt = nil
+            }
             self.pageBoundary = before
-            if before == 0 { self.previousBoundaries.removeAll(); self.hasNewMessages = false }
+            if before == 0 { self.hasNewMessages = false }
             self.historyCursor = result.cursor
             self.nativeChat = result.nativeChat
             self.pageMedia = result.mediaWatch ?? []
@@ -957,15 +982,17 @@ final class Model: ObservableObject {
             self.checked = []
             self.completed = last != nil
             self.reconcileEdit()
+            if newer != 0, let resume = result.resumeRow {
+                self.resumeAt = self.nativeIDs[resume]
+            }
             if let match {
-                self.previousBoundaries.removeAll()
                 self.answerOffset = nil
                 self.scrollToTurn = self.nativeIDs[match.id]
                 self.closeMessageFind(jumped:true)
             }
             if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
-        reader.history(saved,limit:historyLimit,before:before,thread:0,completion:apply)
+        reader.history(saved,limit:historyLimit,before:requested,thread:0,newer:newer,completion:apply)
     }
 
     private func beginQuestion(_ text: String, continuing: Bool) {

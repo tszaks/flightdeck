@@ -1012,7 +1012,14 @@ extension Tests {
         m.olderMessages()
         check(!m.waitingBelowMessages && m.activitySession == nil,"no live dots on older messages")
         check(m.pageBoundary == 1 && m.answer == "Earlier" && m.watchedSession == nil, "older page stays put")
+        k.finn.readNewer = { boundary in
+            guard boundary == 1 else { return nil }
+            return ThreadHistory(session:"dm",source:"photon",turns:[
+                item(1,"Ready?",outgoing:true),item(4,"See you there!",outgoing:true)
+            ],imessage:true,lastRow:4,nativeChat:1,recipient:"+10000000001",pageBoundary:0,resumeRow:1)
+        }
         m.newerMessages()
+        check(m.resumeAt == m.transcript.first?.id && m.resumeAt != nil,"newer opens at first unread portion of latest page")
         check(!m.waitingBelowMessages && m.activitySession == "dm","returning to latest requires fresh activity")
         check(m.pageBoundary == 0 && m.question == "See you there!" && m.query.contains("five") &&
               m.watchedSession == "dm" && k.finn.homeSends.isEmpty, "return to live messages keeps unsent draft")
@@ -2370,6 +2377,20 @@ extension Tests {
         m.jumpToMatch(1)
         try Proof.render(m,"find-jump",height:320)
         check(m.scrollToTurn == m.transcript.first(where:{ $0.native?.id == 102 })?.id,"jump targets an older bubble inside a long page")
+        k.finn.readNewer = { anchor in
+            guard anchor == 112 else { return nil }
+            let turns = (112...231).map { history($0,"Next message " + String($0)).turns[0] }
+            return ThreadHistory(session:"dm",source:"photon",turns:turns,imessage:true,lastRow:231,nativeChat:7,
+                                 recipient:"+10000000001",pageBoundary:232,resumeRow:112)
+        }
+        m.newerMessages()
+        check(m.pageBoundary == 232 && m.resumeAt == m.transcript.first?.id && m.scrollToTurn == nil &&
+              m.transcript.first?.answer == "Next message 112","newer after search moves one contiguous page")
+        try Proof.render(m,"newer-page",height:320)
+        m.newerMessages()
+        check(m.pageBoundary == 232 && m.notice.contains("Try Latest") &&
+              m.resumeAt == m.transcript.first?.id && m.query == "An unsent thought",
+              "missing forward anchor keeps the visible page, position and draft")
         _ = k.panel.performKeyEquivalent(with:NSEvent.keyEvent(with:.keyDown,location:.zero,
             modifierFlags:.command,timestamp:0,windowNumber:k.panel.windowNumber,context:nil,
             characters:"\u{f701}",charactersIgnoringModifiers:"\u{f701}",isARepeat:false,keyCode:UInt16(kVK_DownArrow))!)

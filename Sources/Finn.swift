@@ -318,6 +318,8 @@ struct ThreadHistory: Decodable {
     var recipient: String? = nil
     var more: Bool? = nil
     var cursor: Int? = nil
+    var pageBoundary: Int? = nil
+    var resumeRow: Int? = nil
     var thread: Int? = nil
 }
 
@@ -359,7 +361,7 @@ extension Hermes: HomeSender {
 }
 
 protocol ThreadReader {
-    func history(_ session: String, limit: Int, before: Int, thread: Int, completion: @escaping (ThreadHistory?) -> Void)
+    func history(_ session: String, limit: Int, before: Int, thread: Int, newer: Int, completion: @escaping (ThreadHistory?) -> Void)
 }
 
 extension Hermes: ThreadReader {
@@ -367,9 +369,9 @@ extension Hermes: ThreadReader {
         history(session, limit:120, completion:completion)
     }
 
-    func history(_ session: String, limit: Int, before: Int = 0, thread: Int = 0, completion: @escaping (ThreadHistory?) -> Void) {
+    func history(_ session: String, limit: Int, before: Int = 0, thread: Int = 0, newer: Int = 0, completion: @escaping (ThreadHistory?) -> Void) {
         guard let script = Bundle.main.url(forResource:"controls", withExtension:"py"),
-              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session,"limit":String(limit),"before":String(before),"thread":String(thread)])
+              let input = try? JSONEncoder().encode(["operation":"thread-history", "session":session,"limit":String(limit),"before":String(before),"thread":String(thread),"newer":String(newer)])
         else { completion(nil); return }
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
         var finished = false

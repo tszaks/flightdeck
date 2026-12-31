@@ -159,6 +159,47 @@ class NativeHistory(unittest.TestCase):
         self.assertIn(2,[r["native"]["id"] for r in history(self.db,guid,before=result["before"])["turns"]])
         self.assertIsNone(search_history(self.db,guid,"hi",3))
 
+    def test_forward_from_old_search_survives_new_arrivals(self):
+        from native_messages import history
+        guid = "any;-;+10000000001"
+        def add(n):
+            self.db.execute("INSERT INTO message(guid,text,date,item_type,is_system_message) VALUES(?,?,?,0,0)",
+                            (str(n),str(n),n//3))
+            self.db.execute("INSERT INTO chat_message_join VALUES(1,?,?)",(n,1000+n//3))
+        for n in range(5,46):
+            add(n)
+        boundary = 11
+        seen = []
+        for i in range(10):
+            add(46+i)
+            result = history(self.db,guid,7,newer=boundary)
+            ids = [row["native"]["id"] for row in result["turns"]]
+            self.assertIn(result["resumeRow"],ids)
+            seen.extend(ids[ids.index(result["resumeRow"]):])
+            boundary = result["pageBoundary"]
+            if not boundary:
+                break
+        self.assertFalse(boundary)
+        self.assertEqual(seen,list(range(11,47+i)))
+        self.assertIsNone(history(self.db,guid,7,newer=3))
+        self.assertIsNone(history(self.db,guid,7,before=9,newer=11))
+        self.assertIsNone(history(self.db,guid,7,newer=99999))
+
+    def test_reaction_only_windows_do_not_hide_the_conversation(self):
+        from native_messages import history
+        guid = "any;-;+10000000001"
+        for n in range(5,17):
+            self.db.execute("""INSERT INTO message(guid,date,item_type,is_system_message,associated_message_type,
+                associated_message_guid,is_from_me) VALUES(?,?,0,0,2001,'p:0/b',0)""",(str(n),n*100))
+            self.db.execute("INSERT INTO chat_message_join VALUES(1,?,?)",(n,n*100))
+        live = history(self.db,guid,3)
+        self.assertEqual([t["native"]["id"] for t in live["turns"]],[1,2])
+        self.assertEqual(live["nativeSnapshot"][::11],[16,15,14])
+        self.assertEqual(live["lastRow"],16)
+        self.assertEqual(live["turns"][-1]["native"]["badges"],"👍")
+        self.assertEqual(history(self.db,guid,3,before=16)["turns"],live["turns"])
+        self.assertEqual(history(self.db,guid,3,newer=5)["turns"],live["turns"])
+
     def test_read_only_identity_and_status(self):
         self.db.execute('pragma query_only=on')
         rows = self.history()['turns']

@@ -624,6 +624,7 @@ struct Conversation: View {
     private func goToEnd() {
         following = true
         model.scrollToTurn = nil
+        model.resumeAt = nil
         model.answerOffset = nil
         position.scrollTo(edge: .bottom)
     }
@@ -748,7 +749,7 @@ struct Conversation: View {
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(following && !userScrolling ? .bottom : nil, for: .sizeChanges)
         .onAppear {
-            if let id = model.scrollToTurn {
+            if let id = model.scrollToTurn ?? model.resumeAt {
                 following = false
                 position.scrollTo(id: id, anchor: .top)
             } else if let offset = model.answerOffset {
@@ -775,6 +776,7 @@ struct Conversation: View {
             userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
             if userScrolling {
                 if model.scrollToTurn != nil { model.scrollToTurn = nil }
+                if model.resumeAt != nil { model.resumeAt = nil }
                 following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 3
                 model.answerOffset = following ? nil : max(0,context.geometry.visibleRect.minY)
             }
