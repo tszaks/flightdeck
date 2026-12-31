@@ -614,6 +614,7 @@ struct Conversation: View {
     @FocusState private var replyFocused: Bool
     @State private var following = true
     @State private var userScrolling = false
+    @State private var issueDetails: UUID?
     @State private var scrollStart: CGFloat?
     @State private var firstHeight: CGFloat = 0
     @State private var lastHeight: CGFloat = 0
@@ -759,12 +760,25 @@ struct Conversation: View {
                     VStack(alignment:.trailing,spacing:4) {
                         exchange(message.bubble, current:false)
                         if let issue = message.issue {
-                            HStack {
-                                Text(issue).foregroundStyle(.red)
-                                if !message.submitted && model.query.isEmpty && !model.hasAttachment {
-                                    Button("Edit") { model.editUnsentMessage(message.id) }.buttonStyle(.link)
+                            HStack(spacing:10) {
+                                if message.canRetry {
+                                    Button("Not sent") { issueDetails = message.id }
+                                        .buttonStyle(.plain).foregroundStyle(.red).help(issue.reason)
+                                        .accessibilityHint(issue.reason)
+                                        .popover(isPresented:Binding(get:{ issueDetails == message.id },
+                                            set:{ if !$0 { issueDetails = nil } })) {
+                                            Text(verbatim:issue.reason).frame(maxWidth:260).padding(12)
+                                        }
+                                    if model.query.isEmpty && !model.hasAttachment {
+                                        Button("Edit") { model.editUnsentMessage(message.id) }
+                                    }
+                                    Button("Try Again") { model.retryMessage(message.id) }
+                                } else {
+                                    Button { model.openMessages() } label: {
+                                        Label("Check Messages",systemImage:"exclamationmark.circle")
+                                    }.help(issue.reason).accessibilityHint(issue.reason)
                                 }
-                            }.font(.caption)
+                            }.font(.caption).buttonStyle(.link)
                         }
                     }
                 }
@@ -1002,6 +1016,7 @@ struct Conversation: View {
                               systemImage:"clock")
                     } else if native.delivery == "Not delivered" {
                         Text("Not delivered").foregroundStyle(.red)
+                        Button("Check Messages") { model.openMessages() }.buttonStyle(.link)
                     } else if native.id == model.latestOutgoing && model.outbox.isEmpty, let label = native.delivery {
                         Text(label)
                         if let time = native.read {

@@ -348,6 +348,7 @@ extension Tests {
         try scrollHistoryChecks()
         try arrivalChecks()
         try rapidMessages()
+        try deliveryRecovery(root)
         try partialEchoes(root)
         try attachmentDraft(root)
         sharedMessages()
@@ -1218,7 +1219,7 @@ extension Tests {
         rows.append(row(10,image:"/fixture/Attachment-1.png"))
         model.restoreThread("dm")
         late?(.result("Refused",nil,1))
-        check(model.outbox.last?.submitted == true && model.outbox.last?.issue == "Check Messages"
+        check(model.outbox.last?.submitted == true && model.outbox.last?.issue != nil && model.outbox.last?.canRetry == false
               && !model.hasAttachment && model.query.isEmpty, "partial delivery cannot restore an entire batch")
         model.editField("next")
         model.enter()
@@ -1268,6 +1269,9 @@ extension Tests {
         check(k.finn.homeSends == ["ca","ca"], "second text goes out before Finn replies")
         type("third")
         first(.result("late response","dm",0))
+        first(.result("Helper exited",nil,1))
+        check(model.outbox.first?.issue == nil && model.notice.isEmpty,
+              "normal process exit after success cannot mark a text uncertain")
         check(model.query == "third" && k.finn.homeSends.count == 2, "late response preserves draft and never retries")
         k.keyWithoutSyncForChat("\r",kVK_Return)
         guard k.finn.events.count > 1 else { check(false,"second handoff missing"); return }
@@ -1288,7 +1292,7 @@ extension Tests {
         model.enter()
         model.editField("new draft")
         k.finn.events.last?(.result("Refused", nil, 1))
-        check(model.query == "new draft" && model.outbox.last?.issue == "Not sent" && k.finn.homeSends.count == 4,
+        check(model.query == "new draft" && model.outbox.last?.canRetry == true && k.finn.homeSends.count == 4,
               "refusal never overwrites a later draft or retries")
         model.editField("")
         if let failed = model.outbox.last { model.editUnsentMessage(failed.id) }
@@ -2639,5 +2643,67 @@ extension Tests {
         check(k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"only local reads during relaunch")
 
 
+    }
+}
+
+extension Tests {
+    private static func deliveryRecovery(_ root:URL) throws {
+        let executable = root.appendingPathComponent("message-adapter")
+        func frames(_ body:String) throws -> [Event] {
+            try ("#!/bin/sh\ncat >/dev/null\n" + body + "\n").write(to:executable,atomically:true,encoding:.utf8)
+            try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:executable.path)
+            var events = [Event]()
+            let stop = try Hermes(executable:nil).postMessage(executable,arguments:[],input:Data("{}".utf8)) { events.append($0) }
+            defer { stop() }
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline && !events.contains(where:{ if case .result = $0 { return true }; return false }) {
+                RunLoop.main.run(until:Date().addingTimeInterval(0.01))
+            }
+            RunLoop.main.run(until:Date().addingTimeInterval(0.08))
+            return events
+        }
+        let success = try frames(#"echo '{"type":"delivered"}'; echo '{"type":"result","exit_code":0,"text":""}'"#)
+        check(success == [.delivered,.result("",nil,0)],"successful send produces one terminal result")
+        for body in ["exit 1", "printf 'incomplete'", #"echo '{"type":"delivered"}'; exit 1"#] {
+            let result = try frames(body)
+            guard case .result(_,_,4) = result.last else { check(false,"broken handoff is always uncertain"); continue }
+        }
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[],imessage:true,nativeChat:1,recipient:"+10000000001"))
+        }
+        desk.messageFinn()
+        let m = desk.active
+        m.editField("First text")
+        m.enter()
+        let failed = k.finn.events.last
+        m.editField("Still writing")
+        failed?(.result("Nothing sent",nil,1))
+        guard let old = m.outbox.first else { check(false,"retain rejected text alongside draft"); return }
+        check(old.canRetry && old.issue?.reason == "Nothing sent" && m.notice.isEmpty,
+              "definite rejection has one local explanation and is retryable")
+        try Proof.render(m,"retry-message")
+        m.retryMessage(old.id)
+        m.retryMessage(old.id)
+        failed?(.delivered)
+        check(k.finn.homeSends == ["First text","First text"] && m.query == "Still writing" &&
+              m.outbox.count == 1 && !m.outbox[0].submitted,"explicit retry is one-shot and keeps new draft")
+        k.finn.events.last?(.result("Check Messages",nil,4))
+        guard let uncertain = m.outbox.first else { check(false,"retain uncertain message"); return }
+        try Proof.render(m,"uncertain-message")
+        m.retryMessage(uncertain.id)
+        check(!uncertain.canRetry && k.finn.homeSends.count == 2,"uncertain send never retries")
+        let file = root.appendingPathComponent("retry.txt")
+        try Data("original".utf8).write(to:file)
+        m.attachFiles([file])
+        m.enter()
+        m.editField("New draft")
+        k.finn.events.last?(.result("Refused",nil,1))
+        try Data("changed".utf8).write(to:file,options:.atomic)
+        if let fileID = m.outbox.last?.id { m.retryMessage(fileID) }
+        check(k.finn.homeSends.count == 3 && m.query == "New draft" && m.notice.contains("changed"),
+              "retry refuses a changed file without replacing a new draft")
     }
 }

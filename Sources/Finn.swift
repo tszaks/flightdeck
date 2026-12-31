@@ -131,8 +131,14 @@ struct Hermes: FinnBackend {
         }
     }
 
+    func postMessage(_ executable:URL, arguments:[String], input:Data, receive:@escaping (Event) -> Void) throws -> () -> Void {
+        try launch(executable,arguments,input:input,
+                   missingResult:.result("Couldn’t confirm delivery. Check Messages before retrying.",nil,4),
+                   receive:receive)
+    }
+
     fileprivate func launch(_ executable: URL, _ args: [String], input: Data? = nil,
-                        receive: @escaping (Event) -> Void) throws -> () -> Void {
+                        missingResult:Event? = nil, receive: @escaping (Event) -> Void) throws -> () -> Void {
         let child = Process(), pipe = Pipe()
         child.executableURL = executable
         child.arguments = args
@@ -154,7 +160,12 @@ struct Hermes: FinnBackend {
                 try? stdin.fileHandleForWriting.close()
             }
             var buffer = Data()
-            func deliver(_ event: Event) { DispatchQueue.main.async { receive(event) } }
+            var complete = false
+            func deliver(_ event: Event) {
+                guard !complete else { return }
+                if case .result = event { complete = true }
+                DispatchQueue.main.async { receive(event) }
+            }
             func consume(_ line: Data) {
                 if input != nil, let frame = try? JSONSerialization.jsonObject(with: line) as? [String:Any],
                    frame["type"] as? String == "delivered" { deliver(.delivered) }
@@ -173,7 +184,9 @@ struct Hermes: FinnBackend {
             }
             if !buffer.isEmpty { consume(buffer) }
             child.waitUntilExit()
-            // Ignored if a terminal result already closed this turn.
+            guard !complete else { return }
+            // After launch, silence cannot prove that Messages never accepted a send.
+            if let missingResult { deliver(missingResult); return }
             let reason = diagnostics.ready.wait(timeout:.now()+0.25) == .success ? diagnostics.reason : nil
             deliver(.result(reason ?? "Hermes exited without an answer (\(child.terminationStatus)).", nil, 1))
         }
@@ -356,6 +369,7 @@ extension Hermes: HomeSender {
         let input = try JSONEncoder().encode(Request(operation: viaMessages ? "post-imessage" : "send-home",
                                                      session: session, text: text, images: images, recipient:recipient, native:native))
         let python = URL(fileURLWithPath: NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
+        if viaMessages { return try postMessage(python,arguments:["-IB",script.path],input:input,receive:receive) }
         return try launch(python, ["-IB",script.path], input:input, receive:receive)
     }
 }

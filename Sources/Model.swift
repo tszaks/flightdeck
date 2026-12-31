@@ -232,6 +232,8 @@ final class Model: ObservableObject {
         let session: String
         let text: String
         let photos: [TrayAsset]
+        let chat: Int?
+        let address: String?
         let context: Attachment?
         var bubble: ConversationTurn
         var remaining: IndexSet
@@ -239,7 +241,17 @@ final class Model: ObservableObject {
         var after: Int?
         var hasNativePart: Bool { remaining.count < photos.count || (!captionPending && !text.isEmpty) }
         var submitted = false
-        var issue: String?
+        enum Issue {
+            case rejected(String), uncertain(String)
+            var reason: String {
+                switch self { case .rejected(let reason), .uncertain(let reason): return reason }
+            }
+        }
+        var issue: Issue?
+        var canRetry: Bool {
+            guard case .rejected = issue else { return false }
+            return !submitted && !hasNativePart
+        }
     }
     @Published private(set) var outbox: [Outgoing] = []
     private var handingOff: UUID?
@@ -259,13 +271,35 @@ final class Model: ObservableObject {
             attachmentError("Choose an available attachment for iMessage.")
             return
         }
-        let id = UUID()
-        let bubble = outgoingBubble(id:id,text:query,assets:photos)
-        outbox.append(Outgoing(id:id,session:session,text:query,photos:photos,context:attachment,bubble:bubble,
-                               remaining:IndexSet(integersIn:photos.indices),captionPending:!query.isEmpty))
+        enqueueMessage(query,session:session,photos:photos,context:attachment)
         attachment = nil
         replying = true
         search("")
+        handOffNext()
+    }
+
+    private func enqueueMessage(_ text:String,session:String,photos:[TrayAsset],context:Attachment?) {
+        let id = UUID()
+        outbox.append(Outgoing(id:id,session:session,text:text,photos:photos,chat:nativeChat,address:recipient,
+                               context:context,bubble:outgoingBubble(id:id,text:text,assets:photos),
+                               remaining:IndexSet(integersIn:photos.indices),captionPending:!text.isEmpty))
+    }
+
+    func retryMessage(_ id:UUID) {
+        guard viaMessages, !hidden, !restoringHistory, !historyUnavailable, control == nil, pendingReply == nil,
+              let index = outbox.firstIndex(where:{ $0.id == id && $0.canRetry }) else { return }
+        let failed = outbox[index]
+        guard failed.session == session, failed.address == recipient, failed.chat == nativeChat,
+              failed.photos.allSatisfy(\.current) else {
+            attachmentError("The conversation or an attachment changed. Nothing sent.")
+            return
+        }
+        // Retire the failed ID before enqueueing. A double-click or a late
+        // response to the first attempt must never affect the replacement.
+        outbox.remove(at:index)
+        enqueueMessage(failed.text,session:failed.session,photos:failed.photos,context:failed.context)
+        warning = settingsWarning
+        resize()
         handOffNext()
     }
 
@@ -294,19 +328,24 @@ final class Model: ObservableObject {
         let id = next.id
         handingOff = id
         let tray = next.context?.trayReferences ?? []
-        guard viaMessages, next.session == session, control == nil, pendingReply == nil,
+        guard viaMessages, next.session == session, next.chat == nativeChat, next.address == recipient,
+              control == nil, pendingReply == nil,
               let sender = backend as? HomeSender, next.photos.allSatisfy(\.current),
+              next.context?.captures.allSatisfy({ tray.contains($0) ||
+                (preferences.results.contains("files") && preferences.allows($0.url)) }) != false,
               tray.isEmpty || TrayBridge.contains(tray,in:local.trayReader()) else {
             finishMessage(id, failure:"Couldn’t verify the conversation or attachment. Nothing sent.")
             return
         }
         do {
+            var finished = false
             _ = try sender.sendHome(next.text, session:next.session, viaMessages:true, recipient:recipient, native:nativeChat != nil, images:next.photos) { [weak self] event in
-                guard let self else { return }
+                guard let self, !finished else { return }
                 switch event {
                 case .delivered:
                     self.finishMessage(id)
                 case .result(let reason, _, let code):
+                    finished = true
                     if code == 0 { self.finishMessage(id) }
                     else { self.finishMessage(id, failure: reason, uncertain: code != 1) }
                 default: break
@@ -328,26 +367,27 @@ final class Model: ObservableObject {
             let partial = outbox[i].hasNativePart
             let ambiguous = uncertain || outbox[i].submitted || partial
             if !ambiguous && query.isEmpty && !hasAttachment && tool == nil && !hidden {
-                outbox[i].issue = "Not sent"
+                outbox[i].issue = .rejected(failure)
                 editUnsentMessage(id)
+                warning = failure
             } else {
-                outbox[i].issue = ambiguous ? "Check Messages" : "Not sent"
+                let reason = partial ? "Some items reached Messages. Check the conversation before resending." : failure
+                outbox[i].issue = ambiguous ? .uncertain(reason) : .rejected(reason)
                 outbox[i].submitted = ambiguous
             }
-            warning = partial ? "Some items reached Messages. Check the conversation before resending." : failure
             resize()
         } else if !outbox[i].submitted && outbox[i].issue == nil {
             outbox[i].submitted = true
             DispatchQueue.main.asyncAfter(deadline:.now()+180) { [weak self] in
                 guard let self, let index = self.outbox.firstIndex(where: { $0.id == id }) else { return }
-                self.outbox[index].issue = "Check Messages"
+                self.outbox[index].issue = .uncertain("Delivery is uncertain. Check Messages before sending again.")
                 self.resize()
             }
         }
     }
 
     func editUnsentMessage(_ id: UUID) {
-        guard let index = outbox.firstIndex(where: { $0.id == id && !$0.submitted && !$0.hasNativePart && $0.issue != nil }),
+        guard let index = outbox.firstIndex(where: { $0.id == id && $0.canRetry }),
               query.isEmpty, !hasAttachment, control == nil, tool == nil else { return }
         let failed = outbox.remove(at:index)
         attachment = failed.context
