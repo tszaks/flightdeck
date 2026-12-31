@@ -1,6 +1,18 @@
 import SwiftUI
 
 struct ConversationTurn: Identifiable {
+    var mediaParts: [NativeMessage.Part] {
+        if let parts = native?.parts { return parts }
+        let photos = images.indices.map { NativeMessage.Part(photo:$0) }
+        let files = native?.files.indices.map { NativeMessage.Part(file:$0) } ?? []
+        return photos + files
+    }
+
+    var mediaHeight: CGFloat {
+        CGFloat(images.count) * 190 + CGFloat(native?.files.count ?? 0) * 52
+            + CGFloat(native?.badgeRows ?? 0) * 12 + (native?.groupBadges?.isEmpty == false ? 28 : 0)
+    }
+
     let id: UUID
     let question: String
     let answer: String
@@ -8,7 +20,7 @@ struct ConversationTurn: Identifiable {
     let card: Card?
     let checked: Set<Int>
     let links: [Hit]
-    let height: CGFloat
+    var height: CGFloat
 
     var verbatim = false
     var images: [URL?] = []
@@ -550,8 +562,7 @@ final class Model: ObservableObject {
             var height: CGFloat = 78
             for row in rows {
                 height += self.bubbleHeight(row.question) + self.bubbleHeight(row.answer) + 16
-                height += CGFloat(row.images.count) * 190 + CGFloat(row.native?.files.count ?? 0) * 52
-                if row.native?.badges.isEmpty == false { height += 12 }
+                height += row.mediaHeight
                 if row.native?.id == self.latestOutgoing { height += 20 }
                 if height >= 440 { break }
             }
@@ -674,9 +685,11 @@ final class Model: ObservableObject {
                 for link in card?.links ?? [] where !links.contains(where: { $0.url == link.url }) {
                     links.append(link)
                 }
-                return ConversationTurn(id:id, question:item.question, answer:answer, displayText:answer,
-                    card:card, checked:[], links:links, height:self.bubbleHeight(item.question) + self.bubbleHeight(answer) + 10 + CGFloat(item.images?.count ?? 0) * 190,
+                var turn = ConversationTurn(id:id, question:item.question, answer:answer, displayText:answer,
+                    card:card, checked:[], links:links, height:self.bubbleHeight(item.question) + self.bubbleHeight(answer) + 10,
                     images:photos(item.images), native:item.native)
+                turn.height += turn.mediaHeight
+                return turn
             }
             self.nativeIDs = Dictionary(history.compactMap { turn in
                 turn.native.map { ($0.id,turn.id) }
@@ -963,7 +976,7 @@ final class Model: ObservableObject {
     }
 
     private var exchangeHeight: CGFloat {
-        var result = bubbleHeight(question) + CGFloat(latestNative?.files.count ?? 0)*48 + (latestNative?.reply == nil ? 0 : 44) + (latestNative?.delivery == nil ? 0 : 18) + CGFloat(currentImages.count) * 190
+        var result = bubbleHeight(question) + currentExchange.mediaHeight + (latestNative?.reply == nil ? 0 : 44) + (latestNative?.delivery == nil ? 0 : 18)
         if !answer.isEmpty {
             let turn = currentExchange
             let body = turn.webLinks.isEmpty && !turn.verbatim ? ConversationTurn.alignedProse(turn.displayText) : String(turn.richAnswer.characters)

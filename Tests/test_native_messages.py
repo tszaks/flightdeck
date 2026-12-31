@@ -69,6 +69,43 @@ class NativeHistory(unittest.TestCase):
             self.db.execute("UPDATE message SET date_retracted=1 WHERE rowid=2")
             self.assertEqual(self.history()["mediaWatch"],[])
 
+    def test_media_tapbacks_follow_parts_and_removals(self):
+        self.db.executescript("""
+            CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            UPDATE message SET cache_has_attachments=1,text='\ufffc\ufffc\ufffcCaption' WHERE rowid=1;
+            INSERT INTO attachment VALUES(NULL,'image/jpeg',0,1,3),(NULL,'application/pdf',0,1,4),
+                (NULL,'image/png',0,1,5);
+            INSERT INTO message_attachment_join VALUES(1,1),(1,2),(1,3);
+            INSERT INTO message(guid,is_from_me,date,associated_message_type,associated_message_guid,is_system_message,item_type)
+                VALUES('e',1,500,2001,'p:1/a',0,0),('f',0,600,2002,'p:2/a',0,0),
+                      ('g',0,700,2003,'p:3/a',0,0),('h',0,800,3002,'p:2/a',0,0);
+            INSERT INTO chat_message_join VALUES(1,5,500),(1,6,600),(1,7,700),(1,8,800);
+        """)
+        native=self.history()["turns"][0]["native"]
+        self.assertEqual(native["badges"],"😂")
+        self.assertEqual(native["parts"],[dict(photo=0,badges="👋"),dict(file=0,badges="👍"),
+                                          dict(photo=1,badges="")])
+        self.db.execute("UPDATE message SET text='caption' WHERE rowid=1")
+        ambiguous=self.history()["turns"][0]["native"]
+        self.assertEqual(ambiguous["groupBadges"],"👋👍😂")
+        self.assertFalse(any(p["badges"] for p in ambiguous["parts"]))
+        self.db.execute("UPDATE message SET date_retracted=899 WHERE rowid=1")
+        retracted=self.history()["turns"][0]["native"]
+        self.assertEqual((retracted["badges"],retracted["parts"],retracted["groupBadges"]),("",[],""))
+
+    def test_uncaptioned_photo_reaction(self):
+        self.db.executescript("""
+            CREATE TABLE attachment(filename,mime_type,hide_attachment,transfer_state,total_bytes);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            UPDATE message SET cache_has_attachments=1,attributedBody=NULL WHERE rowid=1;
+            INSERT INTO attachment VALUES(NULL,'image/jpeg',0,1,3);
+            INSERT INTO message_attachment_join VALUES(1,1);
+        """)
+        native=self.history()["turns"][0]["native"]
+        self.assertEqual(native["parts"],[dict(photo=0,badges="👋")])
+        self.assertEqual(native["badges"],"")
+
     def test_read_only_identity_and_status(self):
         self.db.execute('pragma query_only=on')
         rows = self.history()['turns']

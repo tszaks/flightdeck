@@ -279,6 +279,17 @@ private struct Bubble: Shape {
     }
 }
 
+private struct TapbackBadge: View {
+    let glyphs: String
+    var body: some View {
+        Text(verbatim:glyphs).font(.system(size:14)).lineLimit(1)
+            .padding(.horizontal,5).frame(height:23)
+            .background(.regularMaterial,in:Capsule())
+            .shadow(color:.black.opacity(0.12),radius:2,y:1)
+            .accessibilityLabel("Reactions: " + glyphs)
+    }
+}
+
 private struct BubbleText: View {
     let turn: ConversationTurn
     let outgoing: Bool
@@ -385,11 +396,7 @@ private struct BubbleText: View {
                         if canReact { choosing = true }
                         else if turn.native != nil { model.openMessages() }
                     } label: {
-                        Text(verbatim: badges).font(.system(size: 14)).padding(.horizontal, 5).frame(
-                            height: 23
-                        )
-                        .background(.regularMaterial, in: Capsule()).shadow(
-                            color: .black.opacity(0.12), radius: 2, y: 1)
+                        TapbackBadge(glyphs:badges)
                     }.buttonStyle(.plain).offset(x: outgoing ? -6 : 6, y: -13)
                 }
             }
@@ -712,6 +719,56 @@ struct Conversation: View {
         }
     }
 
+    @ViewBuilder private func mediaRows(_ turn: ConversationTurn, incoming: Bool) -> some View {
+        let parts = turn.mediaParts
+        let side: Alignment = incoming ? .leading : .trailing
+        ForEach(parts.indices,id: \.self) { i in
+            let part = parts[i]
+            HStack(alignment:.bottom,spacing:10) {
+                if incoming {
+                    let visible = i == parts.count-1 && turn.answer.isEmpty && !turn.grouped
+                    FinnAvatar(image:model.local.chatAvatar).opacity(visible ? 1 : 0)
+                        .accessibilityHidden(!visible)
+                }
+                Group {
+                    if let index = part.photo, turn.images.indices.contains(index) {
+                        if let url = turn.images[index] {
+                            Button {
+                                model.preview = url
+                                model.resize()
+                            } label: {
+                                Thumbnail(url:url,fit:true,radius:16)
+                            }.buttonStyle(.plain).accessibilityLabel("Preview photo")
+                        } else {
+                            Label("Photo unavailable",systemImage:"photo").foregroundStyle(.secondary)
+                        }
+                    } else if let index = part.file, let files = turn.native?.files, files.indices.contains(index) {
+                        let file = files[index]
+                        Button {
+                            if let path = file.path { model.preview = URL(fileURLWithPath:path); model.resize() }
+                        } label: {
+                            Label(file.name,systemImage:file.mime.hasPrefix("video/") ? "play.circle" :
+                                  file.mime.hasPrefix("audio/") ? "waveform" : "doc")
+                                .lineLimit(1).truncationMode(.middle).padding(12)
+                                .background(.primary.opacity(0.09),in:RoundedRectangle(cornerRadius:15))
+                        }.buttonStyle(.plain).disabled(file.path == nil)
+                    }
+                }
+                .overlay(alignment:incoming ? .topTrailing : .topLeading) {
+                    if !part.badges.isEmpty {
+                        Button { model.openMessages() } label: { TapbackBadge(glyphs:part.badges) }
+                            .buttonStyle(.plain).offset(x:incoming ? 6 : -6,y:-12)
+                            .help("View reactions in Messages")
+                    }
+                }
+                .frame(width:part.photo == nil ? nil : min(310,model.bubbleWidth),
+                       height:part.photo == nil ? nil : 180,alignment:side)
+                .padding(.top,part.badges.isEmpty ? 0 : 12)
+            }
+            .frame(maxWidth:.infinity,alignment:side)
+        }
+    }
+
     private func messageContent(_ turn: ConversationTurn, current: Bool) -> some View {
         let incoming = turn.native?.outgoing == false
         let side: Alignment = incoming ? .leading : .trailing
@@ -729,36 +786,11 @@ struct Conversation: View {
                     .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
                     .accessibilityLabel("Reply to " + reply)
             }
-            ForEach(turn.images.indices, id: \.self) { index in
-                Group {
-                    if let url = turn.images[index] {
-                        Button {
-                            model.preview = url
-                            model.resize()
-                        } label: {
-                            Thumbnail(url:url, fit:true, radius:16)
-                                .frame(width:min(310,model.bubbleWidth),height:180,alignment:side)
-                        }
-                        .buttonStyle(.plain).accessibilityLabel("Preview photo")
-                    } else {
-                        Label("Photo unavailable",systemImage:"photo").foregroundStyle(.secondary)
-                    }
-                }.frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
+            if let badges = turn.native?.groupBadges, !badges.isEmpty {
+                TapbackBadge(glyphs:badges)
+                    .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
             }
-            if let native = turn.native {
-                ForEach(native.files.indices,id:\.self) { index in
-                    let file = native.files[index]
-                    Button {
-                        if let path = file.path { model.preview = URL(fileURLWithPath:path); model.resize() }
-                    } label: {
-                        Label(file.name,systemImage:file.mime.hasPrefix("video/") ? "play.circle" :
-                              file.mime.hasPrefix("audio/") ? "waveform" : "doc")
-                            .lineLimit(1).truncationMode(.middle).padding(12)
-                            .background(.primary.opacity(0.09),in:RoundedRectangle(cornerRadius:15))
-                    }.buttonStyle(.plain).disabled(file.path == nil)
-                        .frame(maxWidth:.infinity,alignment:side).padding(.leading,incoming ? 40 : 0)
-                }
-            }
+            mediaRows(turn,incoming:incoming)
             if !turn.question.isEmpty && (turn.images.isEmpty || turn.question != "(attachment)") {
                 BubbleText(turn: turn, outgoing: true, model: model)
             }

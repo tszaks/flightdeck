@@ -249,6 +249,16 @@ struct MessagesExchange: Codable, Equatable {
 }
 
 struct NativeMessage: Decodable, Equatable {
+    struct Part: Decodable, Equatable {
+        var photo: Int? = nil
+        var file: Int? = nil
+        var badges: String = ""
+    }
+    var parts: [Part]? = nil
+    var groupBadges: String? = nil
+    var badgeRows: Int {
+        (badges.isEmpty ? 0 : 1) + (parts?.filter { !$0.badges.isEmpty }.count ?? 0)
+    }
     struct File: Decodable, Equatable {
         let name: String
         let mime: String

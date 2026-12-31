@@ -121,8 +121,44 @@ def related(db, chat, rows):
     badges = {}
     for (target,_),glyph in reactions.items():
         key = target.split("/")[-1]
-        badges[key] = badges.get(key,"") + glyph
+        badges.setdefault(key, []).append((target, glyph))
     return quotes,counts,badges
+
+
+def message_parts(raw, items, reactions):
+    """Preserve attachment order even though photos and documents use separate preview arrays."""
+    parts = []
+    indices = {"photo": 0, "file": 0}
+    for item in items:
+        kind = "photo" if item["mime"].startswith("image/") else "file"
+        parts.append({kind: indices[kind], "badges": ""})
+        indices[kind] += 1
+    if not items:
+        return parts, "".join(glyph for _, glyph in reactions), ""
+
+    # A text run is one part, each object replacement marker is another.
+    # A bare attachment has no text run and sometimes no marker.
+    layout = []
+    for run in re.findall(r"\ufffc|[^\ufffc]+", raw):
+        if run == "\ufffc":
+            layout.append("media")
+        elif run.strip():
+            layout.append("text")
+    if layout.count("media") != len(parts):
+        layout = []
+    caption = group = ""
+    for target, glyph in reactions:
+        part = re.fullmatch(r"p:(\d{1,6})/[^/]+", target)
+        index = int(part[1]) if part else -1
+        if len(parts) == 1 and not raw.strip() and index in (-1, 0):
+            parts[0]["badges"] += glyph
+        elif not 0 <= index < len(layout):
+            group += glyph
+        elif layout[index] == "text":
+            caption += glyph
+        else:
+            parts[layout[:index].count("media")]["badges"] += glyph
+    return parts, caption, group
 
 
 def verified_chat(db, guid):
@@ -257,6 +293,8 @@ def history(db, guid, limit=120, before=0, thread=0):
             continue
         photos = [f["path"] for f in items if f["mime"].startswith("image/")]
         others = [f for f in items if not f["mime"].startswith("image/")]
+        parts, caption_badges, group_badges = message_parts(
+            (text or plain_body(blob)) if items else "", items, [] if retracted else badges.get(key, ()))
         delivery = None
         if mine and not retracted:
             delivery = ("Not delivered" if error else "Read" if read else "Delivered" if delivered
@@ -266,7 +304,8 @@ def history(db, guid, limit=120, before=0, thread=0):
         native = dict(id=rid, outgoing=bool(mine), date=stamp(date), read=stamp(read) if mine else None,
                       delivery=delivery, edited=bool(edited and not retracted), retracted=bool(retracted), files=others,
                       reply=quoted[1] if quoted else ("Original unavailable" if parent and parent!=key else None),
-                      replyRow=quoted[0] if quoted else None, badges=badges.get(key,""),replies=counts.get(key,0))
+                      replyRow=quoted[0] if quoted else None, badges=caption_badges,parts=parts,
+                      groupBadges=group_badges,replies=counts.get(key,0))
         by_id[key] = (rid, (body or "Attachment")[:120])
         turns.append(dict(question=body if mine else "",answer="" if mine else body,images=photos,
                                native=native,userRow=rid if mine else None))

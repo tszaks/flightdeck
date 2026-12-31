@@ -741,6 +741,46 @@ extension Tests {
             }
             check(blue > 250, "photo renders in " + theme)
         }
+        let wide = root.appendingPathComponent("Wide.png")
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:640,pixelsHigh:340,bitsPerSample:8,
+            samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep:bitmap)
+        NSColor.systemTeal.setFill()
+        NSRect(x:0,y:0,width:640,height:340).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        try bitmap.representation(using:.png,properties:[:])!.write(to:wide)
+        let media = Keyboard()
+        let mediaDesk = Desk(media.model)
+        mediaDesk.local.messagesReader = { _ in }
+        let native = NativeMessage(parts:[.init(file:0,badges:"👍"),.init(photo:0,badges:"❤️")],
+            id:11,outgoing:false,date:100,read:nil,delivery:nil,edited:false,reply:nil,badges:"",
+            files:[.init(name:"Sample.pdf",mime:"application/pdf",path:nil)])
+        media.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                .init(question:"",answer:"",pair:nil,images:[wide.path],native:native)
+            ],imessage:true,nativeChat:1,recipient:"+10000000001"))
+        }
+        mediaDesk.messageFinn()
+        let exchange = mediaDesk.active.currentExchange
+        check(exchange.mediaParts.first?.file == 0 && exchange.mediaParts.last?.photo == 0,
+              "mixed attachment order survives history loading")
+        check(exchange.mediaHeight == 266 && exchange.mediaParts.last?.badges == "❤️",
+              "reserve room for Tapbacks on uncaptioned media")
+        try Proof.render(mediaDesk.active,"media-reactions")
+        for theme in ["light","dark"] {
+            let proof = URL(fileURLWithPath:"dist/proof/media-reactions-"+theme+".png")
+            let image = NSBitmapImageRep(data:try Data(contentsOf:proof))!
+            let scale = image.pixelsWide / mediaDesk.active.preferences.width
+            var red = 0
+            for x in stride(from:350*scale,to:390*scale,by:2) {
+                for y in stride(from:0,to:image.pixelsHigh,by:2) {
+                    let pixel = image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!
+                    if pixel.redComponent > 0.75 && pixel.greenComponent < 0.4 { red += 1 }
+                }
+            }
+            check(red > 8,"uncaptioned photo heart visible at the upper right in "+theme)
+        }
         thread.attachFiles([path])
         check(thread.inConversation && thread.showsSendHint,"image alone enables Send and stays in chat")
         thread.enter()
