@@ -159,11 +159,7 @@ struct LauncherView: View {
                 if !model.pendingDrops.isEmpty {
                     DelayedSpinner().accessibilityLabel("Adding files")
                 } else if let voice = model.voice {
-                    if let start = model.recordingSince {
-                        Text(start,style:.timer).monospacedDigit().foregroundStyle(.red).fixedSize()
-                        Button("Done") { voice.finish() }
-                    }
-                    Button("Cancel") { voice.cancel() }
+                    RecordingControls(voice:voice)
                 } else if model.tool?.exchange != nil {
                     Button { model.ask() } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size:23))
@@ -567,7 +563,8 @@ final class LauncherPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, model.voice != nil {
             if Int(event.keyCode) == kVK_Escape { model.voice?.cancel() }
-            else if Int(event.keyCode) == kVK_Return { model.voice?.finish() }
+            else if !event.isARepeat && Int(event.keyCode) == kVK_Return { model.voice?.finish() }
+            else if !event.isARepeat && Int(event.keyCode) == kVK_Space { model.voice?.togglePause() }
             return
         }
         if event.type == .keyDown && model.messageFind != nil {

@@ -46,6 +46,17 @@ extension Model {
         guard viaMessages, let attachment else { return [] }
         return attachment.messageFiles
     }
+    var draftRecording: TrayAsset? {
+        guard viaMessages, let batch = attachment else { return nil }
+        return batch.messageFiles.first { batch.ownedFiles.contains($0) && $0.url.pathExtension == "m4a" }
+    }
+
+    var attachmentHeight: CGFloat {
+        guard hasAttachment, replies == nil else { return 0 }
+        if draftRecording != nil { return outgoingImages.count > 1 ? 94 : 52 }
+        return 42
+    }
+
     var canAttach: Bool { voice == nil && !running && control == nil && tool == nil && !actions && preview == nil }
 
     func attachmentError(_ message: String) {
@@ -77,6 +88,7 @@ extension Model {
 
     func removeMessageFile(_ file:TrayAsset) {
         guard viaMessages, let batch = attachment, batch.messageFiles.contains(file) else { return }
+        if draftRecording == file { messageAudio.stopDraft() }
         let owned = batch.temporaryFiles
         if owned.contains(file), file.current { try? FileManager.default.removeItem(at:file.url) }
         if preview == file.url { preview = nil }
@@ -276,7 +288,27 @@ struct MessageFiles: View {
     }
 
     var body: some View {
-        let files = model.outgoingImages
+        let recording = model.draftRecording
+        let files = model.outgoingImages.filter { $0 != recording }
+        VStack(spacing:0) {
+            if let recording {
+                HStack(spacing:10) {
+                    AudioBubble(playback:model.messageAudio,clip:.init(turn:nil,asset:recording),outgoing:false,
+                        valid:{ !model.hidden && model.voice == nil && model.draftRecording == recording },
+                        failed:{ model.attachmentError("Couldn’t play the recording. Remove it and record again.") },
+                        drag:nil)
+                        .id(recording)
+                    Button { model.removeMessageFile(recording) } label: {
+                        Image(systemName:"trash").frame(width:28,height:30)
+                    }.buttonStyle(.plain).foregroundStyle(.secondary)
+                        .help("Discard recording").accessibilityLabel("Discard recording")
+                }.padding(.horizontal,16).frame(maxWidth:.infinity,alignment:.leading).frame(height:52)
+            }
+            if !files.isEmpty { fileRow(files) }
+        }.layoutPriority(3)
+    }
+
+    private func fileRow(_ files:[TrayAsset]) -> some View {
         GeometryReader { geometry in
             let count = Self.visibleCount(files,width:geometry.size.width)
             let overflow = files.count-count
@@ -369,8 +401,23 @@ import AVFoundation
 
 // Record only after a click, with a two-minute hard stop. Sending is a
 // separate action and uses the same file identity checks as other attachments.
-final class VoiceDraft: NSObject, AVAudioRecorderDelegate {
-    private var recorder: AVAudioRecorder?
+protocol VoiceRecorder: AnyObject {
+    var currentTime:TimeInterval { get }
+    func record(forDuration duration:TimeInterval) -> Bool
+    func pause()
+    func stop()
+    func updateMeters()
+    func averagePower(forChannel channelNumber:Int) -> Float
+}
+extension AVAudioRecorder: VoiceRecorder {}
+
+final class VoiceDraft: NSObject, AVAudioRecorderDelegate, ObservableObject {
+    enum Phase { case requesting, recording, paused, finishing }
+    @Published private(set) var phase: Phase = .requesting
+    @Published private(set) var elapsed: TimeInterval = 0
+    @Published private(set) var levels = [CGFloat]()
+    private var recorder: VoiceRecorder?
+    private var meter: Timer?
     private var voiceURL: URL?
     weak var owner: Model?
 
@@ -393,9 +440,8 @@ final class VoiceDraft: NSObject, AVAudioRecorderDelegate {
                         AVFormatIDKey:kAudioFormatMPEG4AAC, AVSampleRateKey:44100,
                         AVNumberOfChannelsKey:1, AVEncoderAudioQualityKey:AVAudioQuality.high.rawValue])
                     recorder.delegate = self
-                    self.recorder = recorder
-                    guard recorder.record(forDuration:120) else { throw CocoaError(.fileWriteUnknown) }
-                    owner.recordingSince = Date()
+                    recorder.isMeteringEnabled = true
+                    self.begin(recorder)
                 } catch {
                     self.cancel()
                     owner.attachmentError("Couldn’t start recording.")
@@ -403,28 +449,80 @@ final class VoiceDraft: NSObject, AVAudioRecorderDelegate {
             }
         }
     }
-    func finish() {
-        guard let recorder else { cancel(); return }
-        recorder.stop()
+    func begin(_ device:VoiceRecorder) {
+        recorder = device
+        resume()
     }
+
+    private func resume() {
+        guard let recorder, elapsed < 120, recorder.record(forDuration:120-elapsed) else {
+            cancel()
+            owner?.attachmentError("Couldn’t start recording.")
+            return
+        }
+        phase = .recording
+        let timer = Timer(timeInterval:0.08,repeats:true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.sample()
+        }
+        meter = timer
+        RunLoop.main.add(timer,forMode:.common)
+    }
+
+    func sample() {
+        guard phase == .recording, let recorder else { return }
+        elapsed = min(120,max(elapsed,recorder.currentTime))
+        if elapsed >= 120 { finish(); return }
+        recorder.updateMeters()
+        let power = recorder.averagePower(forChannel:0)
+        levels = Array(levels.suffix(31)) + [CGFloat(min(1,max(0,(power+50)/50)))]
+    }
+
+    func togglePause() {
+        if phase == .paused { resume(); return }
+        guard phase == .recording, let recorder else { return }
+        sample()
+        guard phase == .recording else { return }
+        recorder.pause()
+        meter?.invalidate()
+        phase = .paused
+    }
+
+    func finish() {
+        guard phase == .recording || phase == .paused else { return }
+        phase = .finishing
+        meter?.invalidate()
+        recorder?.stop()
+    }
+
     func cancel() {
-        recorder?.delegate = nil
+        meter?.invalidate()
+        (recorder as? AVAudioRecorder)?.delegate = nil
         recorder?.stop()
         recorder = nil
         if let voiceURL { try? FileManager.default.removeItem(at:voiceURL) }
         voiceURL = nil
         if owner?.voice === self {
-            owner?.recordingSince = nil
             owner?.voice = nil
         }
     }
+    func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+        guard owner?.voice === self else { return }
+        cancel()
+        owner?.attachmentError("Couldn’t save the recording. Please record again.")
+    }
+
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        guard let owner, owner.voice === self, flag, !owner.hidden, let asset = TrayAsset.snapshot(recorder.url) else {
+        meter?.invalidate()
+        guard let owner, owner.voice === self, !owner.hidden else { cancel(); return }
+        guard flag, let file = voiceURL, recorder.url.resolvingSymlinksInPath() == file.resolvingSymlinksInPath(),
+              let asset = TrayAsset.snapshot(file) else {
             cancel()
+            owner.attachmentError("Couldn’t save the recording. Please record again.")
             return
         }
         voiceURL = nil
-        owner.recordingSince = nil
+        self.recorder = nil
         owner.voice = nil
         owner.attach(Attachment(label:"Voice message",content:"",stagedImage:asset,symbol:"waveform"))
     }
@@ -432,7 +530,7 @@ final class VoiceDraft: NSObject, AVAudioRecorderDelegate {
 
 extension Model {
     func beginVoice() {
-        guard viaMessages, canAttach, !hasAttachment, !hidden else { return }
+        guard viaMessages, canAttach, !hasAttachment, pendingDrops.isEmpty, !hidden else { return }
         messageAudio.stop()
         closeShelf()
         let draft = VoiceDraft()

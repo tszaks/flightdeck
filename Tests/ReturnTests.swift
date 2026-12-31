@@ -2898,6 +2898,19 @@ extension Tests {
         func stop() { isPlaying = false; currentTime = 0 }
     }
 
+    private final class TestRecorder: VoiceRecorder {
+        var currentTime: TimeInterval = 0
+        var durations = [TimeInterval]()
+        var pauses = 0
+        var stops = 0
+        var power: Float = -50
+        func record(forDuration duration:TimeInterval) -> Bool { durations.append(duration); return true }
+        func pause() { pauses += 1 }
+        func stop() { stops += 1 }
+        func updateMeters() {}
+        func averagePower(forChannel channelNumber:Int) -> Float { power }
+    }
+
     private static func audioChecks(_ root:URL) throws {
         let url = root.appendingPathComponent("fixture.wav")
         do {
@@ -2984,6 +2997,100 @@ extension Tests {
         check(!a.isPlaying && playback.clip == nil,"removed recording stops even if the same file appears elsewhere")
         try Data("replaced".utf8).write(to:url,options:.atomic)
         check(AudioOverview.read(asset) == nil,"replaced audio never decodes")
+        try voiceReviewChecks(root)
+
         check(k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"listening never sends")
+    }
+}
+
+extension Tests {
+    private static func voiceReviewChecks(_ root:URL) throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.display = { k.panel.bind($0) }
+        desk.local.messagesReader = { _ in }
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[],imessage:true,nativeChat:7,recipient:"+10000000001"))
+        }
+        desk.messageFinn()
+        let m = desk.active
+        m.editField("Here’s the recording")
+        let voice = VoiceDraft()
+        let device = TestRecorder()
+        m.voice = voice
+        voice.owner = m
+        voice.begin(device)
+        for i in 1...48 {
+            device.currentTime = Double(i)/4
+            device.power = -Float(i*17%50)
+            voice.sample()
+        }
+        check(voice.levels.count == 32 && voice.elapsed == 12,"meter holds a bounded recording history")
+        try Proof.render(m,"voice-recording")
+        k.keyWithoutSyncForChat(" ", kVK_Space)
+        check(device.pauses == 1 && voice.phase == .paused,"Space pauses the recorder")
+        try Proof.render(m,"voice-paused")
+        k.keyWithoutSyncForChat(" ", kVK_Space)
+        check(device.durations == [120,108] && voice.phase == .recording,"resume preserves remaining time")
+        k.keyWithoutSyncForChat("\r",kVK_Return)
+        k.keyWithoutSyncForChat("\r",kVK_Return)
+        check(device.stops == 1 && voice.phase == .finishing && k.finn.homeSends.isEmpty,
+              "Return finishes once without sending")
+        voice.cancel()
+        let limited = VoiceDraft()
+        let longTake = TestRecorder()
+        limited.owner = m
+        m.voice = limited
+        limited.begin(longTake)
+        longTake.currentTime = 119
+        limited.togglePause()
+        limited.togglePause()
+        longTake.currentTime = 121
+        limited.sample()
+        check(longTake.durations == [120,1] && limited.phase == .finishing && limited.elapsed == 120 &&
+              longTake.stops == 1, "recording cannot extend its two minute limit by pausing")
+        limited.cancel()
+        func stage(_ name:String) throws -> TrayAsset {
+            let fileURL = root.appendingPathComponent(name+".m4a")
+            do {
+                let format = AVAudioFormat(standardFormatWithSampleRate:44100,channels:1)!
+                let file = try AVAudioFile(forWriting:fileURL,settings:[AVFormatIDKey:kAudioFormatMPEG4AAC,
+                    AVSampleRateKey:44100,AVNumberOfChannelsKey:1])
+                let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:44100)!
+                buffer.frameLength = 44100
+                for i in 0..<44100 { buffer.floatChannelData![0][i] = 0 }
+                try file.write(from:buffer)
+            }
+            let asset = TrayAsset.snapshot(fileURL)!
+            m.attach(Attachment(label:"Voice message",content:"",stagedImage:asset,symbol:"waveform"))
+            return asset
+        }
+        let asset = try stage("recorded")
+        check(m.draftRecording == asset && m.attachmentHeight == 52 && k.finn.homeSends.isEmpty,
+              "finished recording is reviewable and unsent")
+        try Proof.render(m,"voice-review")
+        let player = SilentPlayer()
+        m.messageAudio.prepare = { _,done in done(player) }
+        func play(_ take:TrayAsset) {
+            m.messageAudio.toggle(.init(turn:nil,asset:take),start:0,valid:{ m.draftRecording == take },
+                                  failed:{ check(false,"draft player failed") })
+        }
+        play(asset)
+        m.restoreThread("dm")
+        check(player.isPlaying && m.query == "Here’s the recording","history updates keep draft playback and caption")
+        m.removeMessageFile(asset)
+        check(!asset.current && !player.isPlaying && !m.hasAttachment && m.query == "Here’s the recording",
+              "discard stops playback and removes only the take")
+        let another = try stage("second")
+        play(another)
+        m.back()
+        check(!player.isPlaying && !another.current && k.finn.homeSends.isEmpty,"Escape discards the take without sending")
+        let final = try stage("third")
+        play(final)
+        m.enter()
+        check(!player.isPlaying && k.finn.sentPhotos == [final] && k.finn.homeSends == ["Here’s the recording"],
+              "explicit send stops draft playback and submits only the final recording")
+        m.removeContext()
+        check(!final.current,"release staged recording after cleanup")
     }
 }

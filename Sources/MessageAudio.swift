@@ -65,7 +65,7 @@ extension AVAudioPlayer: ClipPlayer {}
 
 final class MessageAudio: ObservableObject {
     struct Clip: Equatable {
-        let turn: UUID
+        let turn: UUID? // nil identifies a recording still in the composer
         let asset: TrayAsset
     }
 
@@ -143,12 +143,16 @@ final class MessageAudio: ObservableObject {
     }
 
     func retainOnlyVisible(_ turns:[ConversationTurn]) {
-        guard let clip else { return }
+        guard let clip, clip.turn != nil else { return }
         guard let item = turns.first(where:{ $0.id == clip.turn }), item.native?.retracted != true,
               item.native?.parts?.contains(where:{ $0.asset == clip.asset }) == true else {
             stop()
             return
         }
+    }
+
+    func stopDraft() {
+        if let clip, clip.turn == nil { stop() }
     }
 
     func stop() {
@@ -170,7 +174,7 @@ struct AudioBubble: View {
     let outgoing: Bool
     let valid: () -> Bool
     let failed: () -> Void
-    let drag: () -> NSItemProvider
+    let drag: (() -> NSItemProvider)?
     @State private var overview: AudioOverview?
     @State private var pending: Double = 0
     @State private var scrub: Double?
@@ -226,9 +230,9 @@ struct AudioBubble: View {
                     guard let duration = overview?.duration else { return }
                     seek(fraction + (direction == .increment ? 5 : -5)/duration)
                 }
-            Text(remaining).font(.callout.monospacedDigit()).lineLimit(1)
+            let time = Text(remaining).font(.callout.monospacedDigit()).lineLimit(1)
                 .frame(minWidth:38,alignment:.trailing)
-                .onDrag(drag)
+            if let drag { time.onDrag(drag) } else { time }
         }
         .foregroundStyle(outgoing ? Color.white : Color.primary)
         .padding(.horizontal,12).frame(height:44)
@@ -239,5 +243,39 @@ struct AudioBubble: View {
             if !Task.isCancelled { overview = result }
         }
         .onDisappear { if active && !valid() { playback.stop() } }
+    }
+}
+
+struct RecordingControls: View {
+    @ObservedObject var voice: VoiceDraft
+    var body: some View {
+        HStack(spacing:10) {
+            if voice.phase == .requesting || voice.phase == .finishing {
+                DelayedSpinner()
+            } else {
+                let paused = voice.phase == .paused
+                Canvas { context,size in
+                    for (i,level) in voice.levels.reversed().enumerated() {
+                        let h = max(3,level * size.height)
+                        let bar = CGRect(x:size.width-CGFloat(i+1)*4,y:(size.height-h)/2,width:2.5,height:h)
+                        context.fill(Path(roundedRect:bar,cornerRadius:1.25),with:.color(paused ? .secondary : .red))
+                    }
+                }.frame(width:128,height:22).accessibilityHidden(true)
+                Text(AudioOverview.time(voice.elapsed.rounded(.down)))
+                    .font(.callout.monospacedDigit()).foregroundStyle(paused ? Color.secondary : .red)
+                    .accessibilityLabel(paused ? "Recording paused" : "Recording")
+                    .accessibilityValue(AudioOverview.time(voice.elapsed.rounded(.down)))
+                Button { voice.togglePause() } label: {
+                    Image(systemName:paused ? "mic.circle.fill" : "pause.circle").font(.system(size:22))
+                }.help(paused ? "Resume recording (Space)" : "Pause recording (Space)")
+                    .accessibilityLabel(paused ? "Resume recording" : "Pause recording")
+                Button { voice.finish() } label: {
+                    Image(systemName:"stop.circle.fill").font(.system(size:23)).foregroundStyle(.red)
+                }.help("Stop and review (Return)").accessibilityLabel("Stop and review")
+            }
+            Button { voice.cancel() } label: {
+                Image(systemName:"trash").frame(width:24,height:28)
+            }.help("Discard recording (Esc)").accessibilityLabel("Discard recording")
+        }.buttonStyle(.plain).fixedSize()
     }
 }

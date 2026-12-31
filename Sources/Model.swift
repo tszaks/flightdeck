@@ -257,7 +257,6 @@ final class Model: ObservableObject {
     private var handingOff: UUID?
     let messageAudio = MessageAudio()
     @Published var voice: VoiceDraft?
-    @Published var recordingSince: Date?
     @Published var finnWorking = false
     var waitingBelowMessages: Bool {
         if nativeChat != nil { return finnWorking && activitySession != nil }
@@ -272,6 +271,7 @@ final class Model: ObservableObject {
             attachmentError("Choose an available attachment for iMessage.")
             return
         }
+        messageAudio.stopDraft()
         enqueueMessage(query,session:session,photos:photos,context:attachment)
         attachment = nil
         replying = true
@@ -1337,7 +1337,7 @@ final class Model: ObservableObject {
             let draftHeight = max(44,min(124,bubbleHeight(replyDraft)))
             return preview == nil ? min(440,replies.height + previousHeight + draftHeight + 12 + (notice.isEmpty ? 0 : 32)) : 440
         }
-        return (messageEditor ? min(440,contentHeight + previousHeight + editorGrowth) : contentHeight) + (definitions.isEmpty ? 0 : 34) + (hasAttachment ? 42 : 0) + (notice.isEmpty ? 0 : 32)
+        return (messageEditor ? min(440,contentHeight + previousHeight + editorGrowth) : contentHeight) + (definitions.isEmpty ? 0 : 34) + attachmentHeight + (notice.isEmpty ? 0 : 32)
     }
     func apply(_ prefs: Preferences, warning message: String) {
         let old = preferences
@@ -1929,7 +1929,12 @@ final class Model: ObservableObject {
         if preview != nil { preview = nil }
         else if actions { actions = false }
         else if tool != nil { closeTool() }
-        else if attachment != nil { attachment?.remove(); attachment = nil; search(query) }
+        else if attachment != nil {
+            messageAudio.stopDraft()
+            attachment?.remove()
+            attachment = nil
+            search(query)
+        }
         else if target != nil { target = nil; search(query) }
         else {
             if !replying && (!running || intent.independent) && finnFallback && LocalState.eligible(query,types:[]) && !query.contains("@") {
