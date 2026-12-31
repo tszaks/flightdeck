@@ -189,6 +189,11 @@ extension Model {
             attachmentError("A capture changed. Refresh Tray with ⌘R.")
             return
         }
+        if viaMessages {
+            let references = shelf?.source == .disk ? Set<TrayAsset>() : Set(files)
+            attach(Attachment(label:"Captures",content:"",trayReferences:references,captures:files))
+            return
+        }
         let previous = attachment?.captures ?? []
         var combined = previous
         for file in files where !combined.contains(file) { combined.append(file) }

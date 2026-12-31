@@ -959,6 +959,7 @@ final class Model: ObservableObject {
     @Published var checked = Set<Int>()
     @Published var card: Card?
     @Published var attachment: Attachment?
+    @Published var pendingDrops: [MessageDrop] = []
     private var inFlight: Attachment?
     let backend: FinnBackend
     var settingsStore: SettingsStore?
@@ -1566,6 +1567,7 @@ final class Model: ObservableObject {
     private static let discardPreview = "Press Escape again to discard your follow-up and close the preview."
 
     func back() {
+        if !pendingDrops.isEmpty { pendingDrops.removeAll(); return }
         if edit != nil { cancelEdit(); return }
         if versions != nil || versionRequest != nil { clearVersions(); resize(); return }
         if replies != nil && preview == nil { closeReplies(); return }
@@ -1596,6 +1598,7 @@ final class Model: ObservableObject {
     }
 
     func enter(reveal: Bool = false) {
+        guard pendingDrops.isEmpty else { return }
         if transferringSchedule || edit != nil { return }
         guard replies == nil else { return }
         if let shelf { if !reveal { attachCaptures(shelf.selection) }; return }
@@ -1676,6 +1679,7 @@ final class Model: ObservableObject {
     }
 
     func ask() {
+        guard pendingDrops.isEmpty else { return }
         if transferringSchedule || edit != nil { return }
         guard replies == nil else { return }
         guard voice == nil else { return }
@@ -1976,6 +1980,7 @@ final class Model: ObservableObject {
     }
 
     func removeContext() {
+        pendingDrops.removeAll()
         voice?.cancel()
         for item in outbox { item.context?.remove() }
         outbox.removeAll()
@@ -2040,6 +2045,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        pendingDrops.removeAll()
         finnWorking = false
         if !performingNativeAction { edit = nil }
         clearVersions()

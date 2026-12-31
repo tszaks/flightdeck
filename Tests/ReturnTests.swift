@@ -335,6 +335,7 @@ extension Tests {
         messageEditor()
         try rapidMessages()
         try partialEchoes(root)
+        try attachmentDraft(root)
         sharedMessages()
         relaunchChat()
         try continuousChat()
@@ -1044,6 +1045,83 @@ extension Tests {
         m.editField("42")
         m.enter()
         check(k.finn.homeSends.last == "42","linked Return sends a numeric answer")
+    }
+
+    private static func attachmentDraft(_ root:URL) throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[],imessage:true,nativeChat:1,recipient:"+10000000001"))
+        }
+        desk.messageFinn()
+        let m = desk.active
+        m.editField("Here are the files")
+        let pdf = root.appendingPathComponent("Trip itinerary.pdf")
+        try Data("%PDF-example".utf8).write(to:pdf)
+        let source = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("Assets/AppIcon.png")
+        let tray = root.appendingPathComponent("Screenshot.png")
+        try FileManager.default.copyItem(at:source,to:tray)
+        let capture = TrayAsset.snapshot(tray)!
+        m.attachFiles([pdf])
+        m.attachCaptures([capture])
+        m.attachFiles([source])
+        check(m.outgoingImages.map(\.url) == [pdf,tray,source],"choosing, Tray and dropping add in draft order")
+        check(m.attachment?.trayReferences == [capture],"appending a file preserves Tray membership checks")
+        let paste = root.appendingPathComponent("pasted.png")
+        try FileManager.default.copyItem(at:source,to:paste)
+        let staged = TrayAsset.snapshot(paste)!
+        m.attach(Attachment(label:"Screenshot",content:"",stagedImage:staged))
+        m.attachFiles([pdf])
+        check(m.outgoingImages.map(\.url) == [pdf,tray,source,paste] && staged.current,
+              "duplicate selection preserves order and pasted snapshot")
+        check(m.query == "Here are the files" && k.finn.homeSends.isEmpty,"draft stays unsent with caption")
+        try Proof.render(m,"attachment-draft")
+        m.removeMessageFile(capture)
+        check(m.outgoingImages.map(\.url) == [pdf,source,paste] && m.attachment?.trayReferences.isEmpty == true
+              && capture.current && staged.current,"remove one Tray item without deleting other files")
+        let extra = root.appendingPathComponent("other-paste.png")
+        try FileManager.default.copyItem(at:source,to:extra)
+        let other = TrayAsset.snapshot(extra)!
+        m.attach(Attachment(label:"Screenshot",content:"",stagedImage:other))
+        m.removeMessageFile(other)
+        check(!other.current && staged.current && m.query == "Here are the files","delete only the removed temporary file")
+        let more = try (1...10).map { i -> URL in
+            let url = root.appendingPathComponent("sample-\(i).pdf")
+            try Data("%PDF-test".utf8).write(to:url)
+            return url
+        }
+        m.attachFiles(more)
+        check(m.outgoingImages.count == 3 && m.notice.contains("12"),"reject an oversized combined selection atomically")
+        m.attachFiles(Array(more.prefix(9)))
+        check(m.outgoingImages.count == 12 && m.outgoingImages.last?.url == more[8],"fill all twelve slots")
+        for width in [520,680,960] {
+            let visible = MessageFiles.visibleCount(m.outgoingImages,width:CGFloat(width-32))
+            let used = m.outgoingImages.suffix(visible).reduce(73) { $0 + (MessageFiles.photo($1) ? 79 : 156) + 7 }
+            check(visible > 0 && visible < 12 && used <= width-32,"overflow leaves whole attachment chips at width \(width)")
+        }
+        try Proof.render(m,"attachment-full")
+        m.back()
+        check(!staged.current && capture.current && FileManager.default.fileExists(atPath:pdf.path),
+              "clearing a batch removes only owned temporary files")
+        let provider = NSItemProvider(item:pdf as NSURL,typeIdentifier:"public.file-url")
+        check(m.dropFiles([provider]),"start asynchronous iMessage drop")
+        m.editField("New caption")
+        m.enter()
+        check(k.finn.homeSends.isEmpty,"Return cannot send the caption before the file resolves")
+        let deadline = Date().addingTimeInterval(1)
+        while !m.pendingDrops.isEmpty && Date() < deadline { RunLoop.main.run(until:Date().addingTimeInterval(0.01)) }
+        check(m.outgoingImages.map(\.url) == [pdf] && m.query == "New caption","typing during drop preserves the attachment")
+        m.attachFiles([source])
+        if let first = m.outgoingImages.first { m.removeMessageFile(first) }
+        m.enter()
+        check(k.finn.homeSends == ["New caption"] && k.finn.sentPhotos.map(\.url) == [source],
+              "send only the remaining file with the edited caption")
+        k.finn.events.last?(.delivered)
+        check(m.dropFiles([provider]),"start cancellable drop")
+        m.back()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(!m.hasAttachment && m.pendingDrops.isEmpty,"Escape cancels a late drop")
     }
 
     private static func partialEchoes(_ root:URL) throws {

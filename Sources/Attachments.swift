@@ -32,19 +32,68 @@ struct FileTarget {
     var current: Bool { original != nil && Identity(url) == original }
 }
 
+extension Attachment {
+    var messageFiles: [TrayAsset] {
+        if let stagedImage { return [stagedImage] }
+        return chosenPhotos.isEmpty ? captures : chosenPhotos
+    }
+}
+
 extension Model {
     static let photoExtensions: Set<String> = ["png","jpg","jpeg","gif","heif","heic","webp"]
     static let messageExtensions = photoExtensions.union(["mp4","m4v","mov","m4a","mp3","wav","pdf","txt","md","csv"])
     var outgoingImages: [TrayAsset] {
         guard viaMessages, let attachment else { return [] }
-        if let photo = attachment.stagedImage { return [photo] }
-        return attachment.chosenPhotos.isEmpty ? attachment.captures : attachment.chosenPhotos
+        return attachment.messageFiles
     }
     var canAttach: Bool { voice == nil && !running && control == nil && tool == nil && !actions && preview == nil }
 
     func attachmentError(_ message: String) {
         warning = message
         resize()
+    }
+
+    func appendMessageFiles(_ incoming:Attachment) {
+        var files = outgoingImages
+        for file in incoming.messageFiles where !files.contains(file) {
+            guard !files.contains(where:{ $0.url == file.url }), file.current else {
+                incoming.remove()
+                attachmentError("A file changed. Remove it and choose it again.")
+                return
+            }
+            files.append(file)
+        }
+        guard files.count <= 12 else {
+            incoming.remove()
+            attachmentError("Attach up to 12 files at once.")
+            return
+        }
+        var captures = attachment?.captures ?? []
+        for item in incoming.captures where !captures.contains(item) { captures.append(item) }
+        let references = (attachment?.trayReferences ?? []).union(incoming.trayReferences)
+        let owned = (attachment?.temporaryFiles ?? []).union(incoming.temporaryFiles)
+        updateMessageFiles(files,captures:captures,references:references,owned:owned)
+    }
+
+    func removeMessageFile(_ file:TrayAsset) {
+        guard viaMessages, let batch = attachment, batch.messageFiles.contains(file) else { return }
+        let owned = batch.temporaryFiles
+        if owned.contains(file), file.current { try? FileManager.default.removeItem(at:file.url) }
+        if preview == file.url { preview = nil }
+        updateMessageFiles(batch.messageFiles.filter { $0 != file },
+            captures:batch.captures.filter { $0 != file },references:batch.trayReferences.subtracting([file]),
+            owned:owned.subtracting([file]))
+    }
+
+    private func updateMessageFiles(_ files:[TrayAsset],captures:[TrayAsset],
+                                    references:Set<TrayAsset>,owned:Set<TrayAsset>) {
+        let label = files.count == 1 ? files[0].url.lastPathComponent : "\(files.count) files"
+        attachment = files.isEmpty ? nil : Attachment(label:label,content:"",trayReferences:references,
+            captures:captures,chosenPhotos:files,ownedFiles:owned)
+        target = nil
+        replying = true
+        warning = settingsWarning
+        refreshAttachment()
     }
 
     func attachFiles(_ urls: [URL]) {
@@ -56,12 +105,12 @@ extension Model {
                 return
             }
             let assets = urls.compactMap(TrayAsset.snapshot)
-            guard assets.count == urls.count else { attachmentError("This photo isn’t available."); return }
-            let images = urls.allSatisfy { Self.photoExtensions.contains($0.pathExtension.lowercased()) }
-            let label = images ? (assets.count == 1 ? "Photo" : "\(assets.count) photos")
-                               : (assets.count == 1 ? urls[0].lastPathComponent : "\(assets.count) files")
-            attach(Attachment(label: label,
-                              content:"", symbol:"photo", chosenPhotos:assets))
+            guard assets.count == urls.count else { attachmentError("This file isn’t available."); return }
+            guard assets.allSatisfy({ $0.size <= 50 * 1024 * 1024 }) else {
+                attachmentError("Choose files up to 50 MB each.")
+                return
+            }
+            attach(Attachment(label:"Files",content:"",chosenPhotos:assets))
             return
         }
         guard urls.count == 1, let url = urls.first, url.isFileURL else {
@@ -111,6 +160,25 @@ extension Model {
         return true
     }
 
+    struct MessageDrop {
+        let id = UUID()
+        let session: String?
+        let recipient: String?
+        var files: [URL]?
+    }
+
+    private func resolveDrop(_ id:UUID, files:[URL]) {
+        guard let index = pendingDrops.firstIndex(where:{ $0.id == id }), pendingDrops[index].files == nil else { return }
+        pendingDrops[index].files = files
+        while let first = pendingDrops.first, let urls = first.files {
+            pendingDrops.removeFirst()
+            guard canAttach, viaMessages, !hidden, first.session == session,
+                  first.recipient == linkedAddress, replies == nil, edit == nil else { continue }
+            if urls.isEmpty { attachmentError("Couldn’t read every dropped file.") }
+            else { attachFiles(urls) }
+        }
+    }
+
     func dropFiles(_ providers: [NSItemProvider]) -> Bool {
         guard canAttach else { return false }
         guard (1...(viaMessages ? 12 : 1)).contains(providers.count) else {
@@ -118,6 +186,13 @@ extension Model {
             return false
         }
         let revision = generation
+        let drop = viaMessages ? MessageDrop(session:session,recipient:linkedAddress) : nil
+        if let drop {
+            pendingDrops.append(drop)
+            DispatchQueue.main.asyncAfter(deadline:.now()+15) { [weak self] in
+                self?.resolveDrop(drop.id,files:[])
+            }
+        }
         let group = DispatchGroup()
         var selection = [URL?](repeating:nil,count:providers.count)
         for (index,provider) in providers.enumerated() {
@@ -130,9 +205,15 @@ extension Model {
             }
         }
         group.notify(queue:.main) { [weak self] in
-            guard let self, self.generation == revision, self.canAttach else { return }
+            guard let self else { return }
             let urls = selection.compactMap { $0 }
-            guard urls.count == providers.count && urls.allSatisfy(\.isFileURL) else {
+            let valid = urls.count == providers.count && urls.allSatisfy(\.isFileURL)
+            if let drop {
+                self.resolveDrop(drop.id,files:valid ? urls : [])
+                return
+            }
+            guard self.generation == revision, self.canAttach, !self.viaMessages else { return }
+            guard valid else {
                 self.attachmentError("Couldn’t read every dropped file.")
                 return
             }
@@ -142,11 +223,85 @@ extension Model {
     }
 }
 
+struct MessageFiles: View {
+    @ObservedObject var model: Model
+
+    private func name(_ file:TrayAsset) -> String {
+        guard model.attachment?.ownedFiles.contains(file) == true else { return file.url.lastPathComponent }
+        return Self.photo(file) ? "Pasted image" : "Voice message"
+    }
+
+    private func preview(_ file:TrayAsset) {
+        guard file.current, model.outgoingImages.contains(file) else {
+            model.attachmentError("This file changed. Remove it and choose it again.")
+            return
+        }
+        if model.shelf != nil { model.closeShelf() }
+        model.preview = file.url
+        model.resize()
+    }
+
+    static func photo(_ file:TrayAsset) -> Bool {
+        Model.photoExtensions.contains(file.url.pathExtension.lowercased())
+    }
+
+    static func visibleCount(_ files:[TrayAsset],width:CGFloat) -> Int {
+        var used: CGFloat = 0
+        for (i,file) in files.reversed().enumerated() {
+            used += (i == 0 ? 0 : 7) + (photo(file) ? 79 : 156)
+            if used + (i+1 < files.count ? 80 : 0) > width { return i }
+        }
+        return files.count
+    }
+
+    private func chip(_ file:TrayAsset) -> some View {
+        let label = name(file)
+        return HStack(spacing:4) {
+            Button { preview(file) } label: {
+                if Self.photo(file) {
+                    Thumbnail(url:file.url).frame(width:48,height:30)
+                        .clipShape(RoundedRectangle(cornerRadius:7,style:.continuous))
+                } else {
+                    Label(label,systemImage:file.url.pathExtension == "m4a" ? "waveform" : "doc")
+                        .font(.callout).lineLimit(1).truncationMode(.middle)
+                        .padding(.leading,7).frame(width:125,alignment:.leading)
+                }
+            }.buttonStyle(.plain).help(label).accessibilityLabel("Preview " + label)
+            Button { model.removeMessageFile(file) } label: {
+                Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
+                    .frame(width:21,height:28).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Remove " + label).help("Remove " + label)
+        }.padding(.leading,2).padding(.trailing,4).frame(height:34)
+            .background(.primary.opacity(0.07),in:RoundedRectangle(cornerRadius:9,style:.continuous))
+    }
+
+    var body: some View {
+        let files = model.outgoingImages
+        GeometryReader { geometry in
+            let count = Self.visibleCount(files,width:geometry.size.width)
+            let overflow = files.count-count
+            HStack(spacing:7) {
+                if overflow > 0 {
+                    Menu("+\(overflow)") {
+                        ForEach(Array(files.prefix(overflow).enumerated()),id:\.element) { index,file in
+                            Menu("\(index+1). " + name(file)) {
+                                Button("Preview") { preview(file) }
+                                Button("Remove") { model.removeMessageFile(file) }
+                            }
+                        }
+                    }.fixedSize().accessibilityLabel("\(overflow) more attachments")
+                }
+                ForEach(Array(files.suffix(count)),id:\.self) { file in chip(file) }
+            }.frame(height:42)
+        }.padding(.horizontal,16).frame(height:42).layoutPriority(3)
+    }
+}
+
 struct AttachmentChip: View {
     @ObservedObject var model: Model
     var body: some View {
         HStack(spacing: 8) {
-            let captures = model.viaMessages ? model.outgoingImages : model.attachment?.captures ?? []
+            let captures = model.attachment?.captures ?? []
             if !captures.isEmpty {
                 HStack(spacing:-7) {
                     ForEach(Array(captures.prefix(3)),id:\.self) { asset in
@@ -168,10 +323,6 @@ struct AttachmentChip: View {
                 }
             } else {
                 Image(systemName: model.attachment?.symbol ?? "rectangle.stack").foregroundStyle(.secondary)
-            }
-            if model.viaMessages, let file = captures.first {
-                Button("Preview") { model.preview = file.url; model.resize() }
-                    .buttonStyle(.link).font(.caption)
             }
             Text(verbatim: model.target?.lastPathComponent ?? model.attachment?.label ?? "")
                 .font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)

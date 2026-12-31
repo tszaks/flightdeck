@@ -125,6 +125,7 @@ struct LauncherView: View {
             } else if model.inConversation { Conversation(model: model).id(model.pageBoundary) }
             else if composing { Spacer(minLength: 0) }
             if model.replies == nil {
+            if model.viaMessages && model.hasAttachment { MessageFiles(model:model) }
             HStack(spacing: chat ? 8 : 18) {
                 if waiting {
                     FinnAvatar(image:model.local.chatAvatar)
@@ -145,7 +146,9 @@ struct LauncherView: View {
                     .frame(height:model.messageEditor ? 23 + model.editorGrowth : nil)
                     .opacity(busy ? 0 : 1)
                     .accessibilityHidden(busy)
-                if let voice = model.voice {
+                if !model.pendingDrops.isEmpty {
+                    DelayedSpinner().accessibilityLabel("Adding files")
+                } else if let voice = model.voice {
                     if let start = model.recordingSince {
                         Text(start,style:.timer).monospacedDigit().foregroundStyle(.red).fixedSize()
                         Button("Done") { voice.finish() }
@@ -210,7 +213,7 @@ struct LauncherView: View {
                     Spacer()
                 }.padding(.horizontal,18).frame(height:34)
             }
-            if model.hasAttachment { AttachmentChip(model:model) }
+            if model.hasAttachment && !model.viaMessages { AttachmentChip(model:model) }
             if !model.notice.isEmpty {
                 Text(model.notice).font(.callout).lineLimit(2).foregroundStyle(.secondary).padding(.horizontal,16).frame(height:32)
             }

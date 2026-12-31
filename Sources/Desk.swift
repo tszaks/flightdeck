@@ -216,8 +216,15 @@ struct Attachment {
     var symbol = "text.quote"
     var captures: [TrayAsset] = []
     var chosenPhotos: [TrayAsset] = []
+    var ownedFiles = Set<TrayAsset>()
+    var temporaryFiles: Set<TrayAsset> {
+        guard let stagedImage else { return ownedFiles }
+        return ownedFiles.union([stagedImage])
+    }
     func remove() {
-        if let stagedImage, stagedImage.current { try? FileManager.default.removeItem(at: stagedImage.url) }
+        for file in temporaryFiles where file.current {
+            try? FileManager.default.removeItem(at:file.url)
+        }
     }
 }
 
@@ -278,6 +285,10 @@ extension Model {
     }
 
     func attach(_ value: Attachment?) {
+        if viaMessages, let value, !value.messageFiles.isEmpty {
+            appendMessageFiles(value)
+            return
+        }
         attachment?.remove()
         attachment = value
         target = nil
