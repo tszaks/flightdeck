@@ -166,11 +166,36 @@ enum MessagesAccessibility {
         }
     }
 
-    // Open Apple's date chooser. Never synthesize Return or submit a schedule.
+    // Messages owns time selection and submission. The date popovers can
+    // disagree with their editable segments, so never set individual digits.
+    private static func scheduleField(_ request:Target, window:AXUIElement, expected:String) -> AXUIElement? {
+        guard let current = linkedWindow(request), CFEqual(window,current),
+              locate(request) != nil else { return nil }
+        let content = nodes(current,depth:10)
+        let entries = content.filter { string($0,kAXIdentifierAttribute) == "MessageEntryView" }
+        guard entries.count == 1, let entry = entries.first else { return nil }
+        let controls = nodes(entry)
+        let fields = controls.filter { string($0,kAXIdentifierAttribute) == "messageBodyField" }
+        guard fields.count == 1, let field = fields.first,
+              ScheduleContext.matches(placeholder:string(field,kAXPlaceholderValueAttribute),
+                  close:controls.contains(where:{ string($0,kAXIdentifierAttribute) == "xmark" }),
+                  pickers:controls.filter({ string($0,kAXRoleAttribute) == "AXPopUpButton" }).count,
+                  value:editorValue(field),expected:expected)
+        else { return nil }
+        return field
+    }
+
     private static func openSchedule(_ request:Target) -> Outcome {
-        guard let window = linkedWindow(request),
-              let entry = nodes(window).first(where:{ string($0,kAXIdentifierAttribute) == "MessageEntryView" })
-        else { return .noTarget }
+        guard let window = linkedWindow(request) else { return .noTarget }
+        let content = nodes(window,depth:10)
+        let entries = content.filter { string($0,kAXIdentifierAttribute) == "MessageEntryView" }
+        guard entries.count == 1, let entry = entries.first else { return .noTarget }
+        let fields = nodes(entry).filter { string($0,kAXIdentifierAttribute) == "messageBodyField" }
+        guard fields.count == 1, let original = fields.first,
+              string(original,kAXPlaceholderValueAttribute) == "iMessage",
+              editorValue(original) == "",
+              !content.contains(where:{ string($0,kAXDescriptionAttribute) == "Cancel edit" })
+        else { return .occupied }
         let add = nodes(entry).filter {
             string($0,kAXRoleAttribute) == kAXButtonRole && string($0,kAXDescriptionAttribute) == "add"
         }
@@ -179,12 +204,18 @@ enum MessagesAccessibility {
         for _ in 0..<10 {
             Thread.sleep(forTimeInterval:0.04)
             guard let current = linkedWindow(request), CFEqual(current,window) else { return .noTarget }
-            let items = nodes(window,depth:9).filter {
+            let items = nodes(window,depth:10).filter {
                 string($0,kAXIdentifierAttribute) == "send_later" && string($0,kAXRoleAttribute) == kAXMenuItemRole
             }
-            if items.count == 1, let item = items.first {
-                return AXUIElementPerformAction(item,kAXPressAction as CFString) == .success ? .invoked : .unknown
+            guard items.count == 1, let item = items.first else { continue }
+            guard editorValue(original) == "", locate(request) != nil else { return .noTarget }
+            guard AXUIElementPerformAction(item,kAXPressAction as CFString) == .success else { return .unknown }
+            for _ in 0..<10 {
+                Thread.sleep(forTimeInterval:0.04)
+                guard let field = scheduleField(request,window:window,expected:"") else { continue }
+                return handoffDraft(request,field:field) { scheduleField(request,window:window,expected:$0) }
             }
+            return .unknown
         }
         return .unavailable
     }
@@ -216,17 +247,18 @@ enum MessagesAccessibility {
         return field
     }
 
-    private static func handoffReply(_ request: Target, field: AXUIElement) -> Outcome {
+    private static func handoffDraft(_ request: Target, field: AXUIElement,
+                                     verify: (String) -> AXUIElement?) -> Outcome {
         guard let draft = request.draft, !draft.isEmpty else { return .invoked }
         var writable: DarwinBoolean = false
         guard AXUIElementIsAttributeSettable(field,kAXValueAttribute as CFString,&writable) == .success,
               writable.boolValue else { return .readOnly }
-        guard let checked = replyField(request,expected:""), CFEqual(field,checked),
+        guard let checked = verify(""), CFEqual(field,checked),
               editorValue(field) == "" else { return .noTarget }
         // Set a draft only. Apple Messages owns the final user-initiated Send.
         guard AXUIElementSetAttributeValue(field,kAXValueAttribute as CFString,draft as CFString) == .success
         else { return .readOnly }
-        guard let staged = replyField(request,expected:draft), CFEqual(staged,field) else { return .unknown }
+        guard let staged = verify(draft), CFEqual(staged,field) else { return .unknown }
         return .invoked
     }
 
@@ -320,7 +352,7 @@ enum MessagesAccessibility {
             }
             if let field = replyField(request,expected:"") {
                 _ = AXUIElementPerformAction(window,kAXRaiseAction as CFString)
-                return handoffReply(request,field:field)
+                return handoffDraft(request,field:field) { replyField(request,expected:$0) }
             }
         }
         return .noTarget
@@ -349,11 +381,19 @@ enum MessagesAccessibility {
 }
 
 extension Model {
+    var canScheduleText: Bool {
+        viaMessages && nativeChat != nil && !hidden && canAttach && !hasAttachment &&
+            shelf?.marked.isEmpty != false && replies == nil && edit == nil && !performingNativeAction &&
+            (query.isEmpty || replying)
+    }
+
     func scheduleInMessages() {
+        guard canScheduleText else { return }
         let turns = transcript + [currentExchange]
-        guard let last = turns.last(where:{ BubbleIdentity($0) != nil }) else { openMessages(); return }
-        closeShelf()
-        nativeAction(.sendLater,turn:last)
+        guard let last = turns.last(where:{ BubbleIdentity($0) != nil }) else { attachmentError("Open Finn’s conversation in Messages first."); return }
+        let draft = query
+        if shelf != nil { closeShelf() }
+        nativeAction(.sendLater,turn:last,draft:draft)
     }
 
     func nativeAction(_ action:MessageAction, turn:ConversationTurn, draft:String? = nil) {
@@ -371,20 +411,29 @@ extension Model {
         else { attachmentError("Open Finn’s conversation in Messages first."); return }
         let target = MessagesAccessibility.Target(app:app,target:index,history:identities.map { $0.2 },
             action:action,item:item,recipient:address,draft:draft)
+        transferringSchedule = action == .sendLater
         performingNativeAction = true
+        let nativeChatID = nativeChat
         let perform = performMessageAction
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             let result = perform(target)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.transferringSchedule = false
                 self.performingNativeAction = false
+                if action == .sendLater {
+                    guard self.canScheduleText, self.shelf == nil, self.nativeChat == nativeChatID,
+                          self.linkedAddress == address, let draft, self.query.utf8.elementsEqual(draft.utf8)
+                    else { return }
+                    if result == .invoked { self.editField("") }
+                }
                 switch result {
                 case .invoked:
                     if action == .edit, let draft {
                         self.checkEdit(item,replacement:draft)
                         return
                     }
-                    if let draft { self.acceptReplyDraft(draft,for:item.id) }
+                    if action == .reply, let draft { self.acceptReplyDraft(draft,for:item.id) }
                     self.warning = self.settingsWarning
                     if action == .reply || action == .edit || action == .emoji || action == .sendLater {
                         self.finishNativeAction(app)
@@ -400,6 +449,13 @@ extension Model {
                 }
             }
         }
+    }
+}
+
+enum ScheduleContext {
+    static func matches(placeholder:String?, close:Bool, pickers:Int, value:String?, expected:String) -> Bool {
+        guard placeholder == "Send Later", close, pickers == 2, let value else { return false }
+        return value.utf8.elementsEqual(expected.utf8)
     }
 }
 

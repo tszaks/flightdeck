@@ -295,6 +295,7 @@ final class Model: ObservableObject {
     private var previousBoundaries: [Int] = []
     private var recipient: String?
     var linkedAddress: String? { recipient }
+    @Published var transferringSchedule = false
     @Published var performingNativeAction = false
     var messagesApplication: () -> NSRunningApplication? = {
         NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.MobileSMS").first
@@ -1373,7 +1374,7 @@ final class Model: ObservableObject {
     }
 
     func enter(reveal: Bool = false) {
-        if edit != nil { return }
+        if transferringSchedule || edit != nil { return }
         guard replies == nil else { return }
         if let shelf { if !reveal { attachCaptures(shelf.selection) }; return }
         if selectionLost { return }
@@ -1453,7 +1454,7 @@ final class Model: ObservableObject {
     }
 
     func ask() {
-        if edit != nil { return }
+        if transferringSchedule || edit != nil { return }
         guard replies == nil else { return }
         guard voice == nil else { return }
         guard (!restoringHistory || (viaMessages && session != nil)) && !historyUnavailable else { return }

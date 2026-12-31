@@ -84,6 +84,34 @@ extension Tests {
         check(thread.notice.contains("verify that bubble") && !thread.performingNativeAction,
               "unverified target reports failure, never sends to the conversation")
         check(fake.questions.isEmpty && fake.homeSends.isEmpty && fake.replies.isEmpty,"no fallback message on refusal")
+        let later = "Tomorrow morning 🌤️\nSecond line"
+        func schedule(_ value:String?, _ placeholder:String = "Send Later", close:Bool = true, pickers:Int = 2) -> Bool {
+            ScheduleContext.matches(placeholder:placeholder,close:close,pickers:pickers,value:value,expected:later)
+        }
+        check(schedule(later),"accept exact schedule readback")
+        check(!schedule(nil) && !schedule(later+" "), "refuse missing or changed schedule text")
+        check(!schedule(later,"iMessage") && !schedule(later,"Reply"), "refuse ordinary and reply fields")
+        check(!schedule(later,close:false) && !schedule(later,pickers:1), "require complete schedule controls")
+        thread.editField(later)
+        thread.performMessageAction = { request in
+            request.action == .sendLater && request.draft == later ? .invoked : .unknown
+        }
+        thread.scheduleInMessages()
+        thread.enter()
+        thread.ask()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(thread.query.isEmpty && !thread.performingNativeAction,"verified Send Later moves the chat draft")
+        thread.editField(later)
+        thread.performMessageAction = { _ in .occupied }
+        thread.scheduleInMessages()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(thread.query == later && thread.notice.contains("existing draft"),"occupied Messages preserves both drafts")
+        thread.performMessageAction = { _ in .invoked }
+        thread.scheduleInMessages()
+        thread.editField("Newer draft")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(thread.query == "Newer draft","late success preserves a newer draft")
+        check(fake.questions.isEmpty && fake.homeSends.isEmpty && fake.replies.isEmpty,"scheduling never sends now")
         check(BubbleIdentity("hi",false,"7:15\u{202F}PM") == BubbleIdentity("hi",false,"7:15 PM"),
               "localized space in minute text")
     }

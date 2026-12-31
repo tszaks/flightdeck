@@ -322,6 +322,7 @@ struct TrayShelfView: View {
                         Button("Open Conversation") { model.openMessages() }
                         if model.nativeChat != nil {
                             Button("Send Later in Messages…") { model.scheduleInMessages() }
+                                .disabled(!model.canScheduleText)
                         }
                     } label: {
                         Label("Messages",systemImage:"message")
