@@ -493,7 +493,29 @@ extension Hermes {
 }
 
 extension Hermes {
-    // A real in-progress Hermes turn is the only activity signal available here.
+    // Photon suppresses redundant starts for five seconds. Allow the next
+    // heartbeat, then clear the dots even if a stop was lost during shutdown.
+    struct TypingSignal: Decodable {
+        let row: Int64
+        let active: Bool
+        let at: TimeInterval
+
+        static func read(_ url:URL, row:Int64, now:TimeInterval) -> Bool? {
+            let fd = open(url.path,O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd,&info) == 0, info.st_uid == getuid(),
+                  (info.st_mode & S_IFMT) == S_IFREG, info.st_mode & 0o077 == 0,
+                  (1...256).contains(info.st_size) else { return nil }
+            var data = Data(count:Int(info.st_size))
+            let count = data.withUnsafeMutableBytes { Darwin.read(fd,$0.baseAddress,$0.count) }
+            guard count == data.count, let signal = try? JSONDecoder().decode(Self.self,from:data),
+                  signal.row == row, signal.at.isFinite, signal.at > 0, signal.at <= now + 1 else { return nil }
+            return signal.active && now - signal.at < 10
+        }
+    }
+
     static func observingWork(in database: URL, session: String,
                               receive: @escaping @MainActor (Bool) -> Void) async {
         var db: OpaquePointer?
@@ -501,21 +523,34 @@ extension Hermes {
         guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return }
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
+        func has(_ name:String) -> Bool {
+            sqlite3_table_column_metadata(db,nil,"sessions",name,nil,nil,nil,nil,nil) == SQLITE_OK
+        }
+        // Hermes considers a session inactive after five minutes without a
+        // heartbeat. A crashed agent can leave turn_started_at populated.
+        let heartbeat = has("last_activity_at") ? "AND last_activity_at > unixepoch()-300" : ""
+        let openSession = has("ended_at") ? "AND ended_at IS NULL" : ""
         let sql = """
-            SELECT turn_started_at IS NOT NULL FROM sessions
+            SELECT turn_started_at IS NOT NULL \(heartbeat),rowid FROM sessions
             WHERE id=? AND source='photon' AND profile_name='finn' AND chat_type='dm'
-            AND hidden=0 AND archived=0 AND end_reason IS NULL
+            AND hidden=0 AND archived=0 AND end_reason IS NULL \(openSession)
             """
         guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
               sqlite3_bind_text(statement,1,session,-1,unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { return }
+        let marker = database.deletingLastPathComponent().appendingPathComponent("runtime/flightdeck-typing.json")
         var last: Bool?
         while !Task.isCancelled {
             let status = sqlite3_step(statement)
             let working = status == SQLITE_ROW && sqlite3_column_int(statement,0) == 1
+            let row = sqlite3_column_int64(statement,1)
             sqlite3_reset(statement)
             guard status == SQLITE_ROW || status == SQLITE_DONE || status == SQLITE_BUSY || status == SQLITE_LOCKED
             else { return }
-            if (status == SQLITE_ROW || status == SQLITE_DONE) && last != working { last = working; await receive(working) }
+            if status == SQLITE_ROW || status == SQLITE_DONE {
+                let signal = status == SQLITE_ROW ? TypingSignal.read(marker,row:row,now:Date().timeIntervalSince1970) : nil
+                let typing = signal ?? working
+                if last != typing { last = typing; await receive(typing) }
+            }
             do { try await Task.sleep(for:.milliseconds(150)) } catch { return }
         }
     }

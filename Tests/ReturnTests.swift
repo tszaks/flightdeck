@@ -130,8 +130,8 @@ extension Tests {
         ALTER TABLE message ADD COLUMN date INTEGER DEFAULT 0;
         ALTER TABLE message ADD COLUMN schedule_state INTEGER DEFAULT 0;
         ALTER TABLE message ADD COLUMN associated_message_type INTEGER DEFAULT 0;
-        CREATE TABLE sessions(id,source,profile_name,chat_type,hidden,archived,end_reason,turn_started_at);
-        INSERT INTO sessions VALUES('dm','photon','finn','dm',0,0,NULL,NULL);
+        CREATE TABLE sessions(id,source,profile_name,chat_type,hidden,archived,end_reason,turn_started_at,last_activity_at,ended_at);
+        INSERT INTO sessions VALUES('dm','photon','finn','dm',0,0,NULL,NULL,unixepoch(),NULL);
         """)
         exec("ALTER TABLE message ADD COLUMN cache_has_attachments INTEGER DEFAULT 0")
         var raced = false
@@ -160,6 +160,45 @@ extension Tests {
         exec("UPDATE sessions SET turn_started_at=NULL")
         RunLoop.main.run(until:Date().addingTimeInterval(0.4))
         check(activity == [false,true,false], "work indicator clears when Finn finishes")
+        exec("UPDATE sessions SET turn_started_at=45,last_activity_at=unixepoch()-301")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.3))
+        check(activity.last == false,"a stale work flag after a crash never leaves dots running")
+        exec("UPDATE sessions SET last_activity_at=unixepoch()")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.3))
+        check(activity.last == true,"a new heartbeat restores the active work fallback")
+        exec("UPDATE sessions SET ended_at=unixepoch()")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.3))
+        check(activity.last == false,"an ended session clears the activity indicator")
+        exec("UPDATE sessions SET ended_at=NULL, turn_started_at=NULL")
+        let marker = root.appendingPathComponent("runtime/flightdeck-typing.json")
+        try FileManager.default.createDirectory(at:marker.deletingLastPathComponent(),withIntermediateDirectories:true)
+        func signal(_ active:Bool,row:Int = 1,age:Double = 0) throws {
+            let values:[String:Any] = ["row":row,"active":active,"at":Date().timeIntervalSince1970-age]
+            try JSONSerialization.data(withJSONObject:values).write(to:marker,options:.atomic)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:marker.path)
+        }
+        try signal(true,row:2)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.26))
+        check(activity.last == false,"another Photon session cannot show typing")
+        try signal(true)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.26))
+        check(activity.last == true,"accepted typing start appears before a work flag")
+        exec("UPDATE sessions SET turn_started_at=45")
+        try signal(false)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.26))
+        check(activity.last == false,"explicit stop overrides ongoing background work")
+        try signal(true,age:12)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.26))
+        check(activity.last == false,"missing stop cannot leave stale dots")
+        try signal(true)
+        exec("UPDATE sessions SET archived=1")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.26))
+        check(activity.last == false,"archived conversation cannot show typing")
+        try FileManager.default.setAttributes([.posixPermissions:0o644],ofItemAtPath:marker.path)
+        check(Hermes.TypingSignal.read(marker,row:1,now:Date().timeIntervalSince1970) == nil,
+              "shared or untrusted marker ignored")
+        try FileManager.default.removeItem(at:marker)
+        exec("UPDATE sessions SET turn_started_at=NULL,archived=0")
         var rescheduled = false
         let scheduled = Task { @MainActor in
             rescheduled = await Hermes.nativeChange(in:file,chat:1,after:1)
