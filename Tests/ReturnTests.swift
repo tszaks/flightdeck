@@ -287,6 +287,10 @@ extension Tests {
         exec("DELETE FROM chat_message_join WHERE chat_id=1 AND message_id=4")
         check(past.changed(db,chat:1) == true,"removed row invalidates older page")
         check(Results.messageLinks("Read https://example.org and file:///secret").count == 1, "web-only native links")
+        check(Results.messageLinks("Call 800-555-0199").count == 1,"phone number alone is actionable")
+        check(Results.messageLinks("Write a+filters@example.org").count == 1,"email address is actionable")
+        check(Results.messageLinks("Meet at 1 Apple Park Way, Cupertino, CA 95014").count == 1,
+              "street address is actionable")
         let k = Keyboard()
         let desk = Desk(k.model)
         desk.local.messagesReader = { _ in }
@@ -329,6 +333,7 @@ extension Tests {
         defer { try? FileManager.default.removeItem(at: root) }
         try versionChecks()
         try nativeChecks(root)
+        try contactActions()
         linkAndReplyChecks()
         for i in 0..<3 {
             let t = 0.36 + Double(i) * 0.17
@@ -2780,5 +2785,63 @@ extension Tests {
         m.restoreThread("dm")
         check(m.messageAsset(turn,part:file) == nil,"retraction invalidates an open attachment menu")
         check(m.query == "Unsent draft" && k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"export leaves composer untouched")
+    }
+}
+
+extension Tests {
+    static func contactActions() throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        let contact = "📞 Call (415) 555-0123 or write a+filters@example.org.\n\nMeet at 1 Apple Park Way, Cupertino, CA 95014."
+        var body = contact
+        var native = NativeMessage(id:22,outgoing:false,date:100,read:nil,delivery:nil,
+                                   edited:false,reply:nil,badges:"",files:[])
+        k.finn.readHistory = { _,done in
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                .init(question:"",answer:body,pair:nil,native:native)
+            ],imessage:true,nativeChat:7,recipient:"+10000000001"))
+        }
+        desk.messageFinn()
+        let model = desk.active
+        var opened = [URL]()
+        model.openDestination = { opened.append($0); return true }
+        model.editField("Still writing")
+        let turn = model.currentExchange
+        let links = Results.messageLinks(contact)
+        guard links.map(\.kind) == [.phone,.email,.address] else {
+            check(false,"recognize phone, email and street in the same bubble"); return
+        }
+        check(links.allSatisfy { (contact as NSString).substring(with:$0.range) == $0.label },
+              "native link ranges retain emoji and punctuation")
+        try Proof.render(model,"message-contacts")
+        check(opened.isEmpty,"rendering contact actions never opens an app")
+        model.openMessageContact(links[0],in:turn)
+        model.openMessageContact(links[0],in:turn,message:true)
+        model.openMessageContact(links[1],in:turn)
+        model.openMessageContact(links[2],in:turn)
+        check(opened.prefix(3).map(\.absoluteString) == ["tel:4155550123","sms:4155550123","mailto:a+filters@example.org"],
+              "contact actions target only the visible address")
+        check(opened.count == 4 && opened.last?.scheme == "maps" &&
+              URLComponents(url:opened.last!,resolvingAgainstBaseURL:false)?.queryItems == [URLQueryItem(name:"q",value:links[2].label)],
+              "Maps receives only the selected address")
+        body = "Updated number: 415-555-0199"
+        model.restoreThread("dm")
+        model.openMessageContact(links[0],in:turn)
+        body = contact
+        native.retracted = true
+        model.restoreThread("dm")
+        model.openMessageContact(links[1],in:turn)
+        check(opened.count == 4 && model.query == "Still writing" && k.finn.questions.isEmpty && k.finn.homeSends.isEmpty,
+              "edited and unsent actions are rejected, draft and conversation stay local")
+        for value in ["123-45-6789","4242 4242 4242 4242","2026-12-30","12345678",
+                      "mailto:a@example.org?bcc=other@example.org","tel:1234567890;ext=100",
+                      "https://user:pass@example.org","file:///private/secret"] {
+            check(Results.messageLinks(value).isEmpty,"reject unsafe or ambiguous contact input")
+        }
+        let international = Results.messageLinks("☎️ +44 20 7946 0958")
+        check(international.first?.messageURL?.absoluteString == "sms:+442079460958","preserve international prefix")
+        let web = Results.messageLinks("Read https://example.org/a/800-555-0123 then https://example.org/b")
+        check(web.map(\.kind) == [.web,.web],"numbers inside web links are not separate calls")
     }
 }

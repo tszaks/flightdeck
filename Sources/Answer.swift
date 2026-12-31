@@ -462,6 +462,7 @@ private struct BubbleText: View {
         self.turn = turn
         self.outgoing = outgoing
         self.model = model
+        messageLinks = turn.native == nil ? [] : Results.messageLinks(outgoing ? turn.question : turn.displayText)
         let pair = model.receipts[turn.id]
         receipt = outgoing ? pair?.outgoing : pair?.incoming
         canReact = (pair != nil || (model.canOpenMessages && BubbleIdentity(turn) != nil))
@@ -477,13 +478,14 @@ private struct BubbleText: View {
     @State private var choosing = false
     @State private var confirmingUndo = false
     @State private var previewLink: URL?
-    private var messageLinks: [(NSRange,URL)] { turn.native == nil ? [] : Results.messageLinks(text) }
+    @State private var contact: Results.MessageLink?
+    private let messageLinks: [Results.MessageLink]
     private var formatted: AttributedString {
         if turn.native == nil { return outgoing ? AttributedString(text) : turn.richAnswer }
         let value = NSMutableAttributedString(string:text)
-        for (range, url) in messageLinks {
-            value.addAttribute(.link,value:url,range:range)
-            value.addAttribute(.underlineStyle,value:NSUnderlineStyle.single.rawValue,range:range)
+        for link in messageLinks {
+            value.addAttribute(.link,value:link.url,range:link.range)
+            value.addAttribute(.underlineStyle,value:NSUnderlineStyle.single.rawValue,range:link.range)
         }
         return AttributedString(value)
     }
@@ -509,6 +511,26 @@ private struct BubbleText: View {
         if turn.native != nil { model.nativeAction(.tapback(glyph),turn:turn) }
         else { model.syncMessages(turn, reactingTo: outgoing, emoji: glyph) }
     }
+    @ViewBuilder private func contactButtons(_ link:Results.MessageLink) -> some View {
+        if link.kind == .phone {
+            Button("Call") { openContact(link) }
+            Button("Message") { openContact(link,message:true) }
+        } else if link.kind == .email {
+            Button("Compose Email") { openContact(link) }
+        } else if link.kind == .address {
+            Button("Open in Maps") { openContact(link) }
+        }
+        Button(link.copyTitle) {
+            contact = nil
+            _ = model.copy(link.label)
+        }
+    }
+
+    private func openContact(_ link:Results.MessageLink,message:Bool = false) {
+        contact = nil
+        model.openMessageContact(link,in:turn,message:message)
+    }
+
     private var copyControl: some View {
         Button(action: copy) {
             Image(systemName: copied == nil ? "doc.on.doc" : "checkmark")
@@ -527,7 +549,11 @@ private struct BubbleText: View {
             .environment(
                 \.openURL,
                 OpenURLAction { url in
-                    if messageLinks.contains(where: { $0.1 == url }) {
+                    if let link = messageLinks.first(where:{ $0.url == url }) {
+                        if link.kind != .web {
+                            contact = link
+                            return .handled
+                        }
                         return model.openDestination(url) ? .handled : .discarded
                     }
                     guard !outgoing, let hit = turn.links.first(where: { $0.kind == .link && $0.url == url })
@@ -598,9 +624,20 @@ private struct BubbleText: View {
                 if outgoing && model.suggestSave && turn.id == model.answerID && model.query.isEmpty {
                     Button("Save shortcut") { model.search("save this as ") }
                 }
-                if let url = messageLinks.first?.1 {
-                    Button("Preview Link") { previewLink = url }
-                    Button("Copy Link") { _ = model.copy(url.absoluteString) }
+                ForEach(messageLinks) { link in
+                    if messageLinks.count == 1 && link.kind == .web {
+                        Button("Preview Link") { previewLink = link.url }
+                        Button("Copy Link") { _ = model.copy(link.url.absoluteString) }
+                    } else {
+                        Menu(String(link.label.prefix(54))) {
+                            if link.kind == .web {
+                                Button("Preview Link") { previewLink = link.url }
+                                Button("Copy Link") { _ = model.copy(link.url.absoluteString) }
+                            } else {
+                                contactButtons(link)
+                            }
+                        }
+                    }
                 }
                 if let stamp = turn.native?.date {
                     Text(Date(timeIntervalSince1970:stamp).formatted(date:.abbreviated,time:.shortened))
@@ -612,12 +649,25 @@ private struct BubbleText: View {
             }
             .accessibilityLabel(Text(verbatim: (outgoing ? "You, " : "Finn, ") + text))
             .accessibilityAction(named: "Copy", copy)
+            .accessibilityActions {
+                ForEach(messageLinks.filter { $0.kind != .web }) { link in
+                    Button("Actions for " + link.label) { contact = link }
+                }
+            }
             .confirmationDialog("Undo this iMessage to Finn?", isPresented:$confirmingUndo) {
                 Button("Undo Send",role:.destructive) { model.nativeAction(.undoSend,turn:turn) }
                 Button("Cancel",role:.cancel) {}
             } message: {
                 Text(verbatim:String(text.prefix(100)))
             }
+            .popover(item:$contact) { link in
+                VStack(alignment:.leading,spacing:10) {
+                    Text(verbatim:link.label).fontWeight(.medium).lineLimit(3)
+                    Divider()
+                    contactButtons(link)
+                }.buttonStyle(.link).padding(14).frame(width:260)
+            }
+            .onChange(of:text) { _,_ in contact = nil }
             .popover(isPresented: Binding(get: { previewLink != nil },set: { if !$0 { previewLink = nil } })) {
                 if let url = previewLink { MessageLinkPreview(url:url).frame(width:310,height:180).padding(8) }
             }

@@ -7,13 +7,70 @@ enum LocalAction: String, CaseIterable {
 
 enum Results {
     private static let detector = try? NSDataDetector(types:NSTextCheckingResult.CheckingType.link.rawValue)
-    static func messageLinks(_ text:String) -> [(NSRange, URL)] {
-        guard text.contains(".") else { return [] }
-        return detector?.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap { match in
-            guard let url = match.url, let host = url.host, !host.isEmpty,
-                  ["https","http"].contains(url.scheme?.lowercased()), url.user == nil, url.password == nil
-            else { return nil }
-            return (match.range,url)
+    struct MessageLink: Identifiable, Equatable {
+        enum Kind { case web, phone, email, address }
+        let kind: Kind
+        let range: NSRange
+        let label: String
+        let url: URL
+        var id: Int { range.location }
+        var copyTitle: String {
+            switch kind {
+            case .web: return "Copy Link"
+            case .phone: return "Copy Number"
+            case .email: return "Copy Email Address"
+            case .address: return "Copy Address"
+            }
+        }
+        var messageURL: URL? {
+            guard kind == .phone else { return nil }
+            return URL(string:"sms:" + url.path)
+        }
+    }
+
+    private static let chatDetector = try? NSDataDetector(types:
+        NSTextCheckingResult.CheckingType([.link,.phoneNumber,.address]).rawValue)
+
+    static func messageLinks(_ text:String) -> [MessageLink] {
+        guard text.contains(".") || text.contains(where: { $0.isNumber }) else { return [] }
+        return chatDetector?.matches(in:text,range:NSRange(text.startIndex...,in:text)).compactMap { match in
+            guard let range = Range(match.range,in:text) else { return nil }
+            let raw = String(text[range])
+            switch match.resultType {
+            case .phoneNumber:
+                // Never convert extensions, pauses, USSD sequences or short
+                // codes into dial instructions. Build only from visible digits.
+                guard raw.allSatisfy({ "0123456789+ ().-\u{00a0}\u{202f}‑".contains($0) }),
+                      !raw.dropFirst().contains("+") else { return nil }
+                let digits = raw.filter(\.isNumber)
+                let international = raw.first == "+"
+                guard international ? ((8...15).contains(digits.count) && digits.first != "0")
+                                    : (digits.count == 10 || (digits.count == 11 && digits.first == "1")),
+                      let url = URL(string:"tel:" + (international ? "+" : "") + digits) else { return nil }
+                return MessageLink(kind:.phone,range:match.range,label:raw,url:url)
+            case .address:
+                guard match.addressComponents?[.street] != nil else { return nil }
+                var components = URLComponents()
+                components.scheme = "maps"
+                components.host = ""
+                components.queryItems = [URLQueryItem(name:"q",value:raw)]
+                guard let url = components.url else { return nil }
+                return MessageLink(kind:.address,range:match.range,label:raw,url:url)
+            case .link:
+                guard let detected = match.url, let scheme = detected.scheme?.lowercased() else { return nil }
+                if scheme == "mailto" {
+                    // Never carry hidden headers, recipients or a prefilled body.
+                    let address = raw.lowercased().hasPrefix("mailto:") ? String(raw.dropFirst(7)) : raw
+                    guard address.range(of:#"^[A-Za-z0-9._+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$"#,
+                                        options:.regularExpression) != nil,
+                          let url = URL(string:"mailto:" + address) else { return nil }
+                    return MessageLink(kind:.email,range:match.range,label:address,url:url)
+                }
+                guard ["http","https"].contains(scheme), let host = detected.host, !host.isEmpty,
+                      detected.user == nil, detected.password == nil else { return nil }
+                return MessageLink(kind:.web,range:match.range,label:raw,url:detected)
+            default: return nil
+            }
         } ?? []
     }
 
@@ -62,5 +119,17 @@ enum Results {
             }
         }
         return result
+    }
+}
+
+extension Model {
+    func openMessageContact(_ link:Results.MessageLink, in turn:ConversationTurn, message:Bool = false) {
+        guard !hidden, viaMessages, nativeChat != nil, let native = turn.native, native.id > 0,
+              let current = (replies?.items ?? (transcript + [currentExchange])).first(where:{ $0.id == turn.id }),
+              current.native?.id == native.id, current.native?.retracted != true,
+              current.native?.outgoing == native.outgoing, link.kind != .web,
+              Results.messageLinks(native.outgoing ? current.question : current.displayText).contains(link),
+              let url = message ? link.messageURL : link.url else { return }
+        if !openDestination(url) { attachmentError("Couldn’t open this contact detail.") }
     }
 }
