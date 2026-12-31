@@ -928,10 +928,10 @@ final class Model: ObservableObject {
         }
     }
 
-    func findInMessages(_ text:String, more:Bool = false) {
+    func findInMessages(_ text:String, more:Bool = false, refresh:Bool = false) {
         guard var state = messageFind, let chat = nativeChat, let session,
               let reader = backend as? ConversationSearch else { return }
-        if !more && state.text == text && state.failure == nil { return }
+        if !more && !refresh && state.text == text && state.failure == nil { return }
         if more && (state.busy || !state.more) { return }
         let before = more ? state.results.last?.id ?? 0 : 0
         if !more { state = MessageFind(); state.text = text }
@@ -977,7 +977,8 @@ final class Model: ObservableObject {
     }
 
     func jumpToMatch(_ index:Int? = nil) {
-        guard let state = messageFind, let session, state.failure == nil, !state.busy, !restoringHistory else { return }
+        guard let state = messageFind, let session, !state.busy, !restoringHistory else { return }
+        if state.failure != nil { findInMessages(state.text,refresh:true); return }
         let position = index ?? state.selected
         guard state.results.indices.contains(position) else { return }
         let match = state.results[position]
@@ -1023,10 +1024,11 @@ final class Model: ObservableObject {
                       result.recipient == self.recipient, result.imessage == true,
                       result.turns.contains(where:{ row in
                           row.native?.id == match.id && row.native?.outgoing == match.outgoing &&
-                          row.native?.retracted != true && !match.excerpt.isEmpty &&
+                          row.native?.retracted != true && row.native?.revision == match.revision && !match.excerpt.isEmpty &&
                           (match.outgoing ? row.question : row.answer).contains(match.excerpt)
                       }) else {
-                    self.messageFind?.failure = "That message changed. Search again."
+                    self.messageFind?.results.removeAll()
+                    self.messageFind?.failure = "That message changed. Press Return to search again."
                     return
                 }
             }
@@ -1406,7 +1408,10 @@ final class Model: ObservableObject {
     }
     @Published var actions = false
     @Published var actionIndex = 0
-    @Published var preview: URL?
+    @Published var preview: URL? {
+        didSet { if oldValue != preview { previewWatch = nil } }
+    }
+    private var previewWatch: VisibleMessages?
     @Published var links = [Hit]()
     @Published var linkIndex = 0
     var selected: Hit? {
@@ -2399,6 +2404,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        if previewWatch != nil { preview = nil }
         messageAudio.stop()
         invalidateHistoryRead()
         cancelScrollHistory()
@@ -2585,6 +2591,58 @@ extension Model {
             guard !Task.isCancelled, activitySession == id else { return }
             if finnWorking { finnWorking = false; resize() }
             do { try await Task.sleep(for:.seconds(1)) } catch { return }
+        }
+    }
+}
+
+extension Model {
+    func previewMessageAttachment(_ turn:ConversationTurn,part:NativeMessage.Part) {
+        guard let item = turn.native, let revision = item.revision, let chat = nativeChat,
+              let address = linkedAddress, let id = part.attachmentID,
+              let asset = messageAsset(turn,part:part) else {
+            attachmentError("This attachment changed or is no longer available.")
+            return
+        }
+        messageAudio.stop()
+        preview = asset.url
+        previewWatch = VisibleMessages(chat:chat,recipient:address,revisions:[item.id:revision],
+            attachment:.init(id:id,row:item.id,asset:asset),token:UUID())
+        resize()
+    }
+
+    var visibleMessages: VisibleMessages? {
+        guard !hidden, viaMessages, let chat = nativeChat, let address = linkedAddress else { return nil }
+        if let search = messageFind, !search.results.isEmpty {
+            var revisions = [Int:Int64]()
+            for hit in search.results { revisions[hit.id] = hit.revision ?? 0 }
+            return VisibleMessages(chat:chat,recipient:address,revisions:revisions,attachment:nil,token:search.token)
+        }
+        return previewWatch
+    }
+
+    @MainActor func watchVisibleMessages() async {
+        guard backend is Hermes, let watch = visibleMessages else { return }
+        let db = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Messages/chat.db")
+        let changed = await watch.waitForChange(in:db)
+        guard !Task.isCancelled else { return }
+        invalidateVisibleMessages(watch,refresh:changed)
+    }
+
+    func invalidateVisibleMessages(_ watch:VisibleMessages,refresh:Bool) {
+        guard visibleMessages == watch else { return }
+        if let state = messageFind {
+            if refresh { findInMessages(state.text,refresh:true) }
+            else {
+                cancelFind?()
+                cancelFind = nil
+                messageFind = MessageFind(text:state.text,failure:"Couldn’t verify the results. Press Return to search again.")
+                resize()
+            }
+        } else if let session {
+            preview = nil
+            if let thread = replies { showReplies(thread.source) }
+            else { restoreThread(session,before:pageBoundary,refresh:true) }
+            resize()
         }
     }
 }

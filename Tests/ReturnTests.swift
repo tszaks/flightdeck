@@ -373,6 +373,7 @@ extension Tests {
         defer { try? FileManager.default.removeItem(at: root) }
         try versionChecks()
         try nativeChecks(root)
+        try visibilityChecks(root)
         try contactActions()
         linkAndReplyChecks()
         for i in 0..<3 {
@@ -2410,6 +2411,13 @@ extension Tests {
         callbacks[1](result)
         callbacks[0](nil)
         check(m.messageFind?.results.count == 2 && m.messageFind?.failure == nil,"stale response discarded")
+        guard let watched = m.visibleMessages else { check(false,"watch visible hits"); return }
+        m.invalidateVisibleMessages(watched,refresh:true)
+        check(m.messageFind?.results.isEmpty == true && m.query == "An unsent thought","stale excerpts immediately removed")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.24))
+        callbacks.last?(result)
+        m.invalidateVisibleMessages(watched,refresh:false)
+        check(m.messageFind?.results.count == 2,"late observer cannot clear newer results")
         try Proof.render(m,"find-conversation")
         check(m.messageFind?.results.count == 2 && !m.messageFind!.busy,"focus does not reissue a completed search")
         k.keyWithoutSyncForChat("\u{1b}",kVK_Escape)
@@ -2771,9 +2779,10 @@ extension Tests {
             .replacingOccurrences(of:")",with:"%29"))!
         let image = NativeMessage.Part(photo:0,asset:TrayAsset(url:encodedURL,inode:snapshot.inode,
             size:snapshot.size,seconds:snapshot.seconds,nanos:snapshot.nanos))
-        let file = NativeMessage.Part(file:0,asset:TrayAsset.snapshot(document))
+        let file = NativeMessage.Part(file:0,asset:TrayAsset.snapshot(document),attachmentID:21)
         var item = NativeMessage(parts:[image,file],id:17,outgoing:false,date:999,read:nil,delivery:nil,
             edited:false,reply:nil,badges:"",files:[.init(name:"Shared document.txt",mime:"text/plain",path:document.path)])
+        item.revision = 0
         k.finn.readHistory = { _,done in
             done(ThreadHistory(session:"dm",source:"photon",turns:[
                 .init(question:"",answer:"",pair:nil,images:[photo.path],native:item)
@@ -2822,8 +2831,16 @@ extension Tests {
         copied = nil
         m.copyMessageAsset(turn,part:image,to:board) { copied = $0 }
         check(copied == false && board.string(forType:.string) == "More recent copy","stale copy leaves clipboard intact")
+        m.previewMessageAttachment(turn,part:file)
+        guard let watch = m.visibleMessages else { check(false,"Quick Look has a message guard"); return }
+        check(m.preview == document && watch.attachment?.id == 21,"Quick Look binds to original attachment")
+        m.back()
+        m.previewMessageAttachment(turn,part:file)
+        m.invalidateVisibleMessages(watch,refresh:true)
+        check(m.preview == document,"stale observer does not close a newer preview")
         item.retracted = true
-        m.restoreThread("dm")
+        if let latest = m.visibleMessages { m.invalidateVisibleMessages(latest,refresh:true) }
+        check(m.preview == nil && m.visibleMessages == nil,"retraction dismisses Quick Look")
         check(m.messageAsset(turn,part:file) == nil,"retraction invalidates an open attachment menu")
         check(m.query == "Unsent draft" && k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"export leaves composer untouched")
     }
@@ -3092,5 +3109,59 @@ extension Tests {
               "explicit send stops draft playback and submits only the final recording")
         m.removeContext()
         check(!final.current,"release staged recording after cleanup")
+    }
+}
+
+extension Tests {
+    private static func visibilityChecks(_ root:URL) throws {
+        let file = root.appendingPathComponent("visibility.db")
+        let photo = root.appendingPathComponent("sample.jpg")
+        try Data([1,2,3]).write(to:photo)
+        let asset = TrayAsset.snapshot(photo)!
+        var db: OpaquePointer?
+        guard sqlite3_open(file.path,&db) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+        defer { sqlite3_close(db) }
+        func run(_ sql:String) {
+            check(sqlite3_exec(db,sql,nil,nil,nil) == SQLITE_OK,"visibility fixture")
+        }
+        run("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE chat(guid);
+            CREATE TABLE handle(id);
+            CREATE TABLE chat_handle_join(chat_id,handle_id);
+            CREATE TABLE message(item_type,is_system_message,date_retracted,date_edited);
+            CREATE TABLE chat_message_join(chat_id,message_id);
+            CREATE TABLE attachment(filename,hide_attachment);
+            CREATE TABLE message_attachment_join(message_id,attachment_id);
+            INSERT INTO chat VALUES('any;-;+10000000001');
+            INSERT INTO handle VALUES('+10000000001'),('+10000000002');
+            INSERT INTO chat_handle_join VALUES(1,1);
+            INSERT INTO message VALUES(0,0,0,10),(0,0,0,0),(0,0,0,0);
+            INSERT INTO chat_message_join VALUES(1,1),(1,2),(2,3);
+            INSERT INTO attachment VALUES('\(photo.path.replacingOccurrences(of:"'",with:"''"))',0);
+            INSERT INTO message_attachment_join VALUES(1,1);
+            """)
+        let search = VisibleMessages(chat:1,recipient:"+10000000001",revisions:[1:10,2:0],attachment:nil,token:UUID())
+        let preview = VisibleMessages(chat:1,recipient:"+10000000001",revisions:[1:10],
+            attachment:.init(id:1,row:1,asset:asset),token:UUID())
+        check(search.valid(db) == true && preview.valid(db) == true,"current excerpts and attachment remain visible")
+        var changed:Bool?
+        let task = Task { @MainActor in changed = await search.waitForChange(in:file) }
+        defer { task.cancel() }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.22))
+        run("UPDATE message SET date_edited=12 WHERE rowid=3")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+        check(changed == nil,"unrelated chats do not disturb search")
+        run("UPDATE message SET date_retracted=13 WHERE rowid=2")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.3))
+        check(changed == true && preview.valid(db) == true,"retracting a search result invalidates only affected views")
+        run("UPDATE message SET date_retracted=0; UPDATE attachment SET hide_attachment=1")
+        check(search.valid(db) == true && preview.valid(db) == false,"hidden attachment closes Quick Look")
+        run("UPDATE attachment SET hide_attachment=0; UPDATE message SET date_edited=14 WHERE rowid=1")
+        check(search.valid(db) == false && preview.valid(db) == false,"edited message invalidates old views")
+        run("UPDATE message SET date_edited=10 WHERE rowid=1; INSERT INTO chat_handle_join VALUES(1,2)")
+        check(search.valid(db) == false && preview.valid(db) == false,"group conversion invalidates both views")
+        run("DELETE FROM chat_handle_join WHERE handle_id=2; DELETE FROM chat_message_join WHERE message_id=1")
+        check(search.valid(db) == false && preview.valid(db) == false,"detached message invalidates old views")
     }
 }

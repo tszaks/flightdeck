@@ -64,6 +64,8 @@ class NativeHistory(unittest.TestCase):
             loaded = self.history()
             self.assertEqual(loaded["turns"][-1]["images"],[str(photo)])
             self.assertEqual(loaded["mediaWatch"][0]["pending"],{})
+            self.assertEqual(loaded["turns"][-1]["native"]["parts"][0]["attachmentID"],1)
+            self.assertEqual(loaded["turns"][-1]["native"]["revision"],10)
             identity = loaded["turns"][-1]["native"]["parts"][0]["asset"]
             stat = photo.stat()
             self.assertEqual(identity,dict(url=photo.as_uri(),inode=stat.st_ino,size=3,
@@ -141,6 +143,7 @@ class NativeHistory(unittest.TestCase):
         def find(q):
             return search_history(self.db,"any;-;+10000000001",q)["hits"]
         self.assertEqual([x["id"] for x in find("HI")],[2,1])
+        self.assertEqual([x["revision"] for x in find("HI")],[10,0])
         self.assertEqual(find("private"),[])
         self.assertEqual(find("reacted"),[])
         self.assertEqual(find("%"),[])

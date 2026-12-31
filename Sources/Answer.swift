@@ -376,8 +376,8 @@ private struct MessageAttachment: View {
     }
     private func preview() {
         guard let url else { return }
-        if part.asset != nil && model.messageAsset(turn,part:part) == nil {
-            model.attachmentError("This attachment changed or is no longer available.")
+        if part.asset != nil {
+            model.previewMessageAttachment(turn,part:part)
             return
         }
         model.messageAudio.stop()

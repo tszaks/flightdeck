@@ -108,6 +108,7 @@ struct LauncherView: View {
     var body: some View {
         if let search = model.messageFind {
             ConversationFinder(model:model,state:search)
+                .task(id:model.visibleMessages) { await model.watchVisibleMessages() }
         } else if let draft = model.edit {
             SentMessageEditor(model:model,draft:draft)
                 .task(id:model.watchedSession) { await model.watchReplies() }
@@ -281,6 +282,7 @@ struct LauncherView: View {
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .task(id:model.visibleMessages) { await model.watchVisibleMessages() }
             .task(id: model.observedPage) { await model.watchPage() }
             .task(id: model.arrivalWatch) { await model.watchPast() }
             .task(id: model.watchedSession) { await model.watchReplies() }

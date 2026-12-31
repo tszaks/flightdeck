@@ -268,6 +268,7 @@ struct NativeMessage: Decodable, Equatable {
         var badges: String = ""
         var myTapback: String? = nil
         var asset: TrayAsset? = nil
+        var attachmentID: Int? = nil
     }
     struct StagedFile: Decodable, Equatable {
         let number: Int
@@ -306,6 +307,7 @@ struct NativeMessage: Decodable, Equatable {
     var replyRow: Int? = nil
     var replies: Int? = nil
     var retracted: Bool? = nil
+    var revision: Int64? = nil
 }
 
 struct ThreadHistory: Decodable {
@@ -759,6 +761,7 @@ struct MessageMatches: Decodable {
         let outgoing: Bool
         let excerpt: String
         let date: TimeInterval?
+        var revision: Int64? = nil
     }
     let chat: Int
     let hits: [Match]
@@ -785,5 +788,95 @@ extension Hermes: ConversationSearch {
                 completion(code == 0 ? try? JSONDecoder().decode(MessageMatches.self,from:Data(value.utf8)) : nil)
             }
         } catch { completion(nil); return {} }
+    }
+}
+
+// Search and Quick Look can show rows outside the active transcript window.
+// Revalidate metadata only, on a read-only connection with no idle transaction.
+struct VisibleMessages: Equatable {
+    struct Attachment: Equatable {
+        let id: Int
+        let row: Int
+        let asset: TrayAsset
+    }
+    let chat: Int
+    let recipient: String
+    let revisions: [Int:Int64]
+    let attachment: Attachment?
+    let token: UUID
+
+    func valid(_ db:OpaquePointer?) -> Bool? {
+        guard !revisions.isEmpty else { return false }
+        var binding: OpaquePointer?
+        defer { sqlite3_finalize(binding) }
+        let identity = """
+            SELECT c.guid,h.id FROM chat c JOIN chat_handle_join j ON c.rowid=j.chat_id
+            JOIN handle h ON h.rowid=j.handle_id WHERE c.rowid=? LIMIT 2
+            """
+        guard sqlite3_prepare_v2(db,identity,-1,&binding,nil) == SQLITE_OK,
+              sqlite3_bind_int64(binding,1,Int64(chat)) == SQLITE_OK else { return nil }
+        guard sqlite3_step(binding) == SQLITE_ROW, let guid = sqlite3_column_text(binding,0),
+              let handle = sqlite3_column_text(binding,1), String(cString:handle) == recipient,
+              ["any;-;"+recipient,"iMessage;-;"+recipient].contains(String(cString:guid)),
+              sqlite3_step(binding) == SQLITE_DONE else { return false }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let ids = revisions.keys.map(String.init).joined(separator:",")
+        let sql = """
+            SELECT m.rowid,coalesce(m.date_edited,0) FROM message m
+            JOIN chat_message_join j ON j.message_id=m.rowid
+            WHERE j.chat_id=? AND m.rowid IN (\(ids)) AND m.item_type=0 AND m.is_system_message=0
+              AND coalesce(m.date_retracted,0)=0
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&statement,nil) == SQLITE_OK,
+              sqlite3_bind_int64(statement,1,Int64(chat)) == SQLITE_OK else { return nil }
+        var count = 0
+        var status = sqlite3_step(statement)
+        while status == SQLITE_ROW {
+            guard revisions[Int(sqlite3_column_int64(statement,0))] == sqlite3_column_int64(statement,1)
+            else { return false }
+            count += 1
+            status = sqlite3_step(statement)
+        }
+        guard status == SQLITE_DONE else { return nil }
+        guard count == revisions.count else { return false }
+        guard let attachment else { return true }
+        var file: OpaquePointer?
+        defer { sqlite3_finalize(file) }
+        let lookup = """
+            SELECT a.filename FROM attachment a JOIN message_attachment_join j ON j.attachment_id=a.rowid
+            WHERE j.message_id=? AND a.rowid=? AND a.hide_attachment=0
+            """
+        guard revisions[attachment.row] != nil,
+              sqlite3_prepare_v2(db,lookup,-1,&file,nil) == SQLITE_OK,
+              sqlite3_bind_int64(file,1,Int64(attachment.row)) == SQLITE_OK,
+              sqlite3_bind_int64(file,2,Int64(attachment.id)) == SQLITE_OK,
+              sqlite3_step(file) == SQLITE_ROW, let filename = sqlite3_column_text(file,0) else { return false }
+        let path = (String(cString:filename) as NSString).expandingTildeInPath
+        return URL(fileURLWithPath:path).resolvingSymlinksInPath().path.utf8.elementsEqual(attachment.asset.url.path.utf8)
+    }
+
+    func waitForChange(in database:URL) async -> Bool {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(database.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK else { return false }
+        sqlite3_busy_timeout(db,150)
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db,"PRAGMA data_version",-1,&statement,nil) == SQLITE_OK else { return false }
+        var previous: Int64?
+        while !Task.isCancelled {
+            guard sqlite3_step(statement) == SQLITE_ROW else { return false }
+            let version = sqlite3_column_int64(statement,0)
+            sqlite3_reset(statement)
+            if version != previous {
+                guard let visible = valid(db) else { return false }
+                if !visible { return previous != nil }
+                previous = version
+            }
+            if let attachment, !attachment.asset.current { return true }
+            do { try await Task.sleep(for:.milliseconds(150)) } catch { return false }
+        }
+        return false
     }
 }

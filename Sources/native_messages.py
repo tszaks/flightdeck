@@ -65,7 +65,7 @@ def media(db, row_id, watches, staged, has_transfer_name):
                         watch["pending"][str(path)] = minimum
         except (OSError, ValueError, RuntimeError):
             path = asset = None
-        yield dict(path=str(path) if asset else None, mime=kind or "application/octet-stream",
+        yield dict(path=str(path) if asset else None, mime=kind or "application/octet-stream",attachmentID=aid,
                    name=path.name if path else "Attachment",asset=asset)
 
 
@@ -149,6 +149,7 @@ def message_parts(raw, items, reactions):
         part = {kind: indices[kind], "badges": ""}
         if item.get("asset"):
             part["asset"] = item["asset"]
+            part["attachmentID"] = item["attachmentID"]
         parts.append(part)
         indices[kind] += 1
     if not items:
@@ -385,7 +386,7 @@ def history(db, guid, limit=120, before=0, thread=0, newer=0, hold=0):
                         else "Sent" if sent else "Scheduled" if scheduled and date else "Sending…")
         stamp = lambda value: value/1e9+978307200 if value else None
         quoted = by_id.get(parent) if parent and parent != key else None
-        native = dict(id=rid, outgoing=bool(mine), date=stamp(date), read=stamp(read) if mine else None,
+        native = dict(id=rid, revision=int(edited or 0), outgoing=bool(mine), date=stamp(date), read=stamp(read) if mine else None,
                       delivery=delivery, edited=bool(edited and not retracted), retracted=bool(retracted), files=others,
                       reply=quoted[1] if quoted else ("Original unavailable" if parent and parent!=key else None),
                       replyRow=quoted[0] if quoted else None, badges=caption_badges,parts=parts,
@@ -452,7 +453,7 @@ def search_history(db, guid, query, before=0):
                 break
         start = max(0,i-36)
         excerpt = body[start:i+max(100,len(term))]
-        hits.append(dict(id=rid,before=anchor,outgoing=bool(mine),excerpt=excerpt,
+        hits.append(dict(id=rid,before=anchor,outgoing=bool(mine),excerpt=excerpt,revision=int(edited or 0),
                          date=date/1e9+978307200 if date else None))
     return dict(chat=chat,hits=hits,more=False)
 
