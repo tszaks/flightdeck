@@ -614,10 +614,23 @@ struct Conversation: View {
     @FocusState private var replyFocused: Bool
     @State private var following = true
     @State private var userScrolling = false
+    @State private var scrollStart: CGFloat?
+    @State private var firstHeight: CGFloat = 0
+    @State private var lastHeight: CGFloat = 0
     @State private var topFade = false
     @State private var bottomFade = false
-    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var position: ScrollPosition
     @Environment(\.accessibilityReduceMotion) private var reduced
+
+    init(model:Model) {
+        self.model = model
+        if let target = model.resumeAt ?? model.scrollToTurn {
+            _position = State(initialValue:ScrollPosition(id:target,anchor:model.resumeAt == nil ? .top : model.resumeAnchor))
+            _following = State(initialValue:false)
+        } else {
+            _position = State(initialValue:ScrollPosition(edge:.bottom))
+        }
+    }
 
     private func focus() { NotificationCenter.default.post(name: .focusSearch, object: nil) }
 
@@ -692,34 +705,58 @@ struct Conversation: View {
 
     var body: some View {
         if let thread = model.replies { replyView(thread) }
-        else { conversationBody }
+        else {
+            ScrollViewReader { reader in
+                conversationBody(reader).onAppear {
+                    guard let target = model.resumeAt ?? model.scrollToTurn else { return }
+                    let edge: UnitPoint = model.resumeAt == nil ? .top : model.resumeAnchor
+                    DispatchQueue.main.async {
+                        guard !userScrolling, (model.resumeAt ?? model.scrollToTurn) == target else { return }
+                        reader.scrollTo(target,anchor:edge)
+                    }
+                }
+            }
+        }
     }
 
-    private var conversationBody: some View {
+    private func conversationBody(_ reader:ScrollViewProxy) -> some View {
         ScrollView {
             // The live exchange changes height while streaming. Keep it out of
             // lazy layout estimation and virtualize only completed history.
             VStack(spacing: model.viaMessages ? 5 : 16) {
                 if model.moreHistory {
                     Button("Earlier messages") { model.olderMessages() }
-                        .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+                        .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary).frame(height:20)
                 }
                 if !model.transcript.isEmpty {
                     LazyVStack(spacing: model.viaMessages ? 5 : 16) {
                         ForEach(model.transcript) { turn in
                             exchange(turn, current: false)
-                                .padding(.bottom, model.viaMessages && !turn.grouped ? 7 : 0).id(turn.id)
+                                .onAppear {
+                                    if model.resumeAt == turn.id {
+                                        DispatchQueue.main.async {
+                                            guard !userScrolling, model.resumeAt == turn.id else { return }
+                                            reader.scrollTo(turn.id,anchor:model.resumeAnchor)
+                                        }
+                                    }
+                                }
+                                .padding(.bottom, model.viaMessages && !turn.grouped ? 7 : 0)
+                                .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { height in
+                                    if turn.id == model.transcript.first?.id { firstHeight = height }
+                                }.id(turn.id)
                         }
                     }.scrollTargetLayout()
                 }
                 if model.latestNative != nil || !model.question.isEmpty || !model.answer.isEmpty || model.card != nil {
-                    exchange(model.currentExchange, current: true).id(model.answerID)
+                    exchange(model.currentExchange, current: true)
+                        .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { lastHeight = $0 }
+                        .id(model.answerID)
                 }
                 if model.pageBoundary != 0 {
                     HStack(spacing:16) {
                         Button("Newer messages") { model.newerMessages() }
                         Button("Latest") { model.newerMessages(latest:true) }
-                    }.buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+                    }.buttonStyle(.plain).font(.callout).foregroundStyle(.secondary).frame(height:20)
                 }
                 ForEach(model.outbox) { message in
                     VStack(alignment:.trailing,spacing:4) {
@@ -749,9 +786,8 @@ struct Conversation: View {
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(following && !userScrolling ? .bottom : nil, for: .sizeChanges)
         .onAppear {
-            if let id = model.scrollToTurn ?? model.resumeAt {
+            if model.scrollToTurn != nil || model.resumeAt != nil {
                 following = false
-                position.scrollTo(id: id, anchor: .top)
             } else if let offset = model.answerOffset {
                 following = false
                 position.scrollTo(y: offset)
@@ -773,6 +809,17 @@ struct Conversation: View {
             position.scrollTo(id: i)
         }
         .onScrollPhaseChange { _, phase, context in
+            let visible = context.geometry.visibleRect
+            if phase == .tracking || phase == .interacting {
+                model.cancelScrollHistory()
+                if scrollStart == nil { scrollStart = max(0,visible.minY) }
+            } else if phase == .idle, let start = scrollStart {
+                scrollStart = nil
+                model.scrollHistory(from:start,to:visible.minY,remaining:context.geometry.contentSize.height-visible.maxY,
+                                    viewport:visible.height,firstHeight:firstHeight,lastHeight:lastHeight)
+            } else if phase == .animating {
+                scrollStart = nil
+            }
             userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
             if userScrolling {
                 if model.scrollToTurn != nil { model.scrollToTurn = nil }
@@ -813,7 +860,7 @@ struct Conversation: View {
                     Label("New messages",systemImage:"arrow.down").padding(.horizontal,12).padding(.vertical,7)
                         .background(.regularMaterial,in:Capsule())
                 }.buttonStyle(.plain).padding(.bottom,6)
-            } else if !following && bottomFade && model.scrollToTurn == nil {
+            } else if !following && bottomFade && model.scrollToTurn == nil && model.resumeAt == nil {
                 Button {
                     if model.pageBoundary != 0 { model.newerMessages(latest:true) }
                     else { withAnimation(reduced ? nil : .easeOut(duration: 0.18)) { goToEnd() } }

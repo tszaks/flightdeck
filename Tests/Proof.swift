@@ -238,7 +238,7 @@ enum Proof {
             window.backgroundColor = .clear
             window.contentView = host
             host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until:Date().addingTimeInterval((state.hasPrefix("tray-") || state == "photo-message") ? 0.25 : 0.04))
+            RunLoop.main.run(until:Date().addingTimeInterval((state.hasPrefix("tray-") || state.hasPrefix("scroll-") || state == "photo-message") ? 0.25 : 0.04))
             let rep = host.bitmapImageRepForCachingDisplay(in:host.bounds)!
             host.cacheDisplay(in:host.bounds,to:rep)
             try rep.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"dist/proof/\(state)-\(scheme).png"))

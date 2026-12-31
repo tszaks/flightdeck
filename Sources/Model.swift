@@ -252,6 +252,7 @@ final class Model: ObservableObject {
     }
 
     private func sendMessage() {
+        cancelScrollHistory()
         guard let session, control == nil, pendingReply == nil, !running else { return }
         let photos = outgoingImages
         if hasAttachment && (photos.isEmpty || !photos.allSatisfy({ $0.current && Self.messageExtensions.contains($0.url.pathExtension.lowercased()) })) {
@@ -440,6 +441,8 @@ final class Model: ObservableObject {
     private var historyCursor: Int?
     @Published private(set) var pageBoundary = 0
     @Published var resumeAt: UUID?
+    private(set) var resumeAnchor = UnitPoint.top
+    private var scrollFetch: UUID?
     private var recipient: String?
     var linkedAddress: String? { recipient }
     @Published var transferringSchedule = false
@@ -663,6 +666,7 @@ final class Model: ObservableObject {
     private var replyLookup: UUID?
 
     func showReplies(_ turn: ConversationTurn) {
+        cancelScrollHistory()
         guard let reader = backend as? ThreadReader, let session, let chat = nativeChat,
               let anchor = turn.native?.id, anchor > 0, !hidden, voice == nil else { return }
         let token = UUID()
@@ -727,6 +731,54 @@ final class Model: ObservableObject {
         if openDestination(url) { dismiss() }
     }
 
+    func cancelScrollHistory() { scrollFetch = nil }
+
+    // Only a completed user scroll can request another window. Keep enough
+    // shared rows for a full panel without retaining the entire chat.
+    func scrollHistory(from start:CGFloat, to end:CGFloat, remaining:CGFloat,
+                       viewport:CGFloat, firstHeight:CGFloat, lastHeight:CGFloat) {
+        guard scrollFetch == nil, !restoringHistory, !historyUnavailable, !hidden, inConversation,
+              replies == nil, messageFind == nil, edit == nil, versions == nil, voice == nil,
+              !performingNativeAction, outbox.isEmpty, viaMessages, let chat = nativeChat, let session,
+              let reader = backend as? ThreadReader else { return }
+        let older = end <= 6 && start - end > 12 && moreHistory
+        let newer = remaining <= 6 && end - start > 12 && pageBoundary != 0
+        guard older || newer else { return }
+        let turns = transcript + [currentExchange]
+        let overlap = min(16,turns.count / 2)
+        guard overlap > 0, let pivot = turns[older ? overlap : turns.count-overlap].native?.id, pivot > 0,
+              let edge = older ? turns.first : turns.last, let row = edge.native?.id else { return }
+        // A scroll anchor aligns the same fractional point of both the row
+        // and viewport. Keep the room previously occupied by the page buttons.
+        let space = viewport - (older ? firstHeight : lastHeight)
+        let inset = older ? 14 + 20 + 5 - max(0,end) : 10 + 20 + 5 - max(0,remaining)
+        let fraction = space > inset ? max(0,inset / space) : 0
+        let anchor = UnitPoint(x:0.5,y:older ? fraction : 1-fraction)
+        let edgeID = edge.id
+        let token = UUID()
+        let source = pageBoundary
+        scrollFetch = token
+        reader.history(session,limit:historyLimit,before:older ? pivot : 0,thread:0,newer:newer ? pivot : 0) { [weak self] page in
+            guard let self, self.scrollFetch == token else { return }
+            self.scrollFetch = nil
+            guard self.pageBoundary == source, self.inConversation, !self.hidden, !self.restoringHistory,
+                  self.replies == nil, self.messageFind == nil, self.edit == nil, self.outbox.isEmpty,
+                  self.voice == nil, self.versions == nil, !self.performingNativeAction,
+                  self.session == session, self.nativeChat == chat, self.nativeIDs[row] == edgeID,
+                  let page, page.nativeChat == chat, page.recipient == self.linkedAddress,
+                  page.session == session, page.imessage == true, page.source == "photon",
+                  let boundary = page.pageBoundary, boundary >= 0, boundary != source,
+                  !older || boundary == pivot,
+                  let index = page.turns.firstIndex(where:{ $0.native?.id == row }),
+                  older ? index > 0 : index + 1 < page.turns.count else { return }
+            self.restoreThread(session,before:boundary,window:page)
+            if self.pageBoundary == boundary {
+                self.resumeAnchor = anchor
+                self.resumeAt = edgeID
+            }
+        }
+    }
+
     func olderMessages() {
         guard moreHistory, !restoringHistory, let session else { return }
         guard let cursor = historyCursor else { return }
@@ -763,6 +815,7 @@ final class Model: ObservableObject {
         guard viaMessages, nativeChat != nil, session != nil, !hidden, !running,
               control == nil, pendingDrops.isEmpty, voice == nil, edit == nil, replies == nil,
               shelf == nil, preview == nil, tool == nil else { return }
+        cancelScrollHistory()
         searchOffset = answerOffset
         messageFind = MessageFind()
         resize()
@@ -841,8 +894,9 @@ final class Model: ObservableObject {
         restoreThread(session,before:match.before,match:match,token:state.token)
     }
 
-    func restoreThread(_ saved: String, before requested: Int = 0, newer:Int = 0, match:MessageMatches.Match? = nil, token:UUID? = nil) {
+    func restoreThread(_ saved: String, before requested: Int = 0, newer:Int = 0, match:MessageMatches.Match? = nil, token:UUID? = nil, window:ThreadHistory? = nil) {
         guard let reader = backend as? ThreadReader, !running, control == nil, !restoringHistory else { return }
+        cancelScrollHistory()
         restoringHistory = true
         historyUnavailable = false
         let apply: (ThreadHistory?) -> Void = { [weak self] result in
@@ -920,6 +974,7 @@ final class Model: ObservableObject {
                 self.answerOffset = nil
                 self.scrollToTurn = nil
                 self.resumeAt = nil
+                self.resumeAnchor = .top
             }
             self.pageBoundary = before
             if before == 0 { self.hasNewMessages = false }
@@ -992,7 +1047,8 @@ final class Model: ObservableObject {
             }
             if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
-        reader.history(saved,limit:historyLimit,before:requested,thread:0,newer:newer,completion:apply)
+        if let window { apply(window) }
+        else { reader.history(saved,limit:historyLimit,before:requested,thread:0,newer:newer,completion:apply) }
     }
 
     private func beginQuestion(_ text: String, continuing: Bool) {
@@ -2195,6 +2251,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        cancelScrollHistory()
         closeMessageFind(focus:false)
         pendingDrops.removeAll()
         finnWorking = false

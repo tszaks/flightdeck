@@ -334,6 +334,7 @@ extension Tests {
         try nativeConversation()
         messageEditor()
         try messageFindChecks()
+        try scrollHistoryChecks()
         try rapidMessages()
         try partialEchoes(root)
         try attachmentDraft(root)
@@ -2401,5 +2402,84 @@ extension Tests {
         m.hide()
         callbacks.last?(result)
         check(m.messageFind == nil,"hiding clears private results even after late response")
+    }
+}
+
+extension Tests {
+    private static func scrollHistoryChecks() throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.display = { k.panel.bind($0) }
+        desk.local.messagesReader = { _ in }
+        func page(_ start:Int, boundary:Int) -> ThreadHistory {
+            let rows = (start..<(start+120)).map { i -> ThreadHistory.Turn in
+                let edge = i == 201 || i == 216
+                let native = NativeMessage(id:i,outgoing:edge,date:Double(i),read:nil,delivery:nil,
+                                           edited:false,reply:nil,badges:"",files:[])
+                let text = "Example message \(i)"
+                return .init(question:edge ? text : "",answer:edge ? "" : text,pair:nil,native:native)
+            }
+            return ThreadHistory(session:"dm",source:"photon",turns:rows,imessage:true,lastRow:start+119,
+                                 nativeChat:1,recipient:"+10000000001",more:true,cursor:start,
+                                 pageBoundary:boundary,resumeRow:start)
+        }
+        k.finn.readHistory = { _,done in done(page(201,boundary:0)) }
+        desk.messageFinn()
+        let model = desk.active
+        func checkAnchor(_ name:String, top:Bool) throws {
+            for theme in ["light","dark"] {
+                let url = URL(fileURLWithPath:"dist/proof/\(name)-\(theme).png")
+                let image = NSBitmapImageRep(data:try Data(contentsOf:url))!
+                let scale = image.pixelsWide / model.preferences.width
+                var hits = 0
+                for x in stride(from:image.pixelsWide-125*scale,to:image.pixelsWide-30*scale,by:4) {
+                    for y in stride(from:(top ? 39 : 194)*scale,to:(top ? 74 : 229)*scale,by:4) {
+                        let c = image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!
+                        if c.blueComponent > c.redComponent+0.4 { hits += 1 }
+                    }
+                }
+                check(hits>160,"rendered shared bubble stays at expected edge: "+name+" "+theme)
+            }
+        }
+        let anchor = model.transcript.first!.id
+        model.editField("Keep my draft")
+        var requests = [(Int,Int,(ThreadHistory?) -> Void)]()
+        k.finn.deferredPage = { requests.append(($0,$1,$2)) }
+        model.scrollHistory(from:100,to:75,remaining:900,viewport:264,firstHeight:39,lastHeight:39)
+        model.scrollHistory(from:0,to:0,remaining:900,viewport:264,firstHeight:39,lastHeight:39)
+        model.scrollHistory(from:0,to:500,remaining:0,viewport:264,firstHeight:39,lastHeight:39)
+        check(requests.isEmpty,"layout, middle and newest edge cannot request history")
+        model.scrollHistory(from:100,to:0,remaining:900,viewport:264,firstHeight:39,lastHeight:39)
+        model.scrollHistory(from:100,to:0,remaining:900,viewport:264,firstHeight:39,lastHeight:39)
+        guard let first = requests.first else { check(false,"scrolling up requests older history"); return }
+        check(requests.count == 1 && first.0 > 201 && first.0 < 250 && first.1 == 0,"bounded overlapping read, once")
+        first.2(page(first.0-120,boundary:first.0))
+        check(model.resumeAt == anchor && model.transcript.contains(where:{$0.id == anchor}) &&
+              model.query == "Keep my draft","older history retains the leading bubble and draft")
+        check(abs(model.resumeAnchor.y * 225 - 39) < 0.01,"top anchor reserves the space occupied by the older button")
+        try Proof.render(model,"scroll-older",height:320)
+        try checkAnchor("scroll-older",top:true)
+        let bottom = model.answerID
+        model.scrollHistory(from:300,to:600,remaining:0,viewport:264,firstHeight:39,lastHeight:39)
+        guard requests.count == 2 else { check(false,"scrolling down requests newer history"); return }
+        let newer = requests[1]
+        check(newer.0 == 0 && newer.1 == 201,"forward window overlaps the same rows")
+        newer.2(page(201,boundary:0))
+        check(model.resumeAt == bottom && model.pageBoundary == 0 && model.watchedSession == "dm",
+              "moving forward resumes live observation at the previous trailing bubble")
+        check(abs((1-model.resumeAnchor.y) * 225 - 35) < 0.01,"bottom anchor reserves newer controls")
+        try Proof.render(model,"scroll-newer",height:320)
+        try checkAnchor("scroll-newer",top:false)
+        model.scrollHistory(from:200,to:0,remaining:900,viewport:264,firstHeight:39,lastHeight:39)
+        model.cancelScrollHistory()
+        requests.last?.2(page(first.0-120,boundary:first.0))
+        check(model.pageBoundary == 0 && model.query == "Keep my draft","reversed scroll discards a late result")
+        model.scrollHistory(from:200,to:0,remaining:900,viewport:264,firstHeight:39,lastHeight:39)
+        requests.last?.2(page(1,boundary:first.0))
+        check(model.pageBoundary == 0 && model.answer == "Example message 320","missing shared anchor leaves the page unchanged")
+        model.scrollHistory(from:200,to:0,remaining:900,viewport:264,firstHeight:39,lastHeight:39)
+        model.hide()
+        requests.last?.2(page(first.0-120,boundary:first.0))
+        check(model.pageBoundary == 0 && k.finn.homeSends.isEmpty,"closing cancels a pending scroll without sending")
     }
 }
