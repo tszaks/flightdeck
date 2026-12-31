@@ -333,6 +333,7 @@ extension Tests {
         try sentEditChecks()
         try nativeConversation()
         messageEditor()
+        try messageFindChecks()
         try rapidMessages()
         try partialEchoes(root)
         try attachmentDraft(root)
@@ -2294,5 +2295,90 @@ extension Tests {
         clips.monitor?.fire()
         check(clips.clips.isEmpty, "private clipboard event never retained")
         clips.history(false)
+    }
+}
+
+extension Tests {
+    private static func messageFindChecks() throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.display = { k.panel.bind($0) }
+        desk.local.messagesReader = { _ in }
+        func history(_ id:Int,_ text:String) -> ThreadHistory {
+            let native = NativeMessage(id:id,outgoing:false,date:123,read:nil,delivery:nil,edited:false,
+                                       reply:nil,badges:"",files:[])
+            return ThreadHistory(session:"dm",source:"photon",turns:[.init(question:"",answer:text,pair:nil,native:native)],
+                                 imessage:true,lastRow:id,nativeChat:7,recipient:"+10000000001")
+        }
+        k.finn.readHistory = { _,done in done(history(400,"Today")) }
+        k.finn.readPage = { boundary in boundary == 112 ? history(102,"Meet at the cafe.") : nil }
+        desk.messageFinn()
+        let m = desk.active
+        m.editField("An unsent thought")
+        m.answerOffset = 24
+        func find() {
+            _ = k.panel.performKeyEquivalent(with:NSEvent.keyEvent(with:.keyDown,location:.zero,
+                modifierFlags:.command,timestamp:0,windowNumber:k.panel.windowNumber,context:nil,
+                characters:"f",charactersIgnoringModifiers:"f",isARepeat:false,keyCode:UInt16(kVK_ANSI_F))!)
+        }
+        find()
+        check(m.messageFind != nil && !m.findMode,"Command F scopes to the linked conversation")
+        var callbacks = [(MessageMatches?) -> Void]()
+        k.finn.onFind = { _,callback in callbacks.append(callback) }
+        func type(_ text:String) {
+            m.findInMessages(text)
+            RunLoop.main.run(until:Date().addingTimeInterval(0.24))
+        }
+        let result = MessageMatches(chat:7,hits:[
+            .init(id:123,before:133,outgoing:true,excerpt:"Which cafe?",date:1800000000),
+            .init(id:102,before:112,outgoing:false,excerpt:"Meet at the cafe.",date:1799999800)
+        ],more:false)
+        type("stale")
+        type("cafe")
+        guard callbacks.count == 2 else { check(false,"search reader called twice"); return }
+        callbacks[1](result)
+        callbacks[0](nil)
+        check(m.messageFind?.results.count == 2 && m.messageFind?.failure == nil,"stale response discarded")
+        try Proof.render(m,"find-conversation")
+        check(m.messageFind?.results.count == 2 && !m.messageFind!.busy,"focus does not reissue a completed search")
+        k.keyWithoutSyncForChat("\u{1b}",kVK_Escape)
+        check(m.messageFind == nil,"Escape exits message find")
+        check(m.query == "An unsent thought","cancel preserves message draft")
+        check(m.answerOffset == 24,"cancel preserves conversation position")
+        find()
+        type("cafe")
+        callbacks.last?(result)
+        k.keyWithoutSyncForChat("\r",kVK_Return)
+        check(m.messageFind?.failure != nil && m.answer == "Today","vanished message doesn't replace conversation")
+        type("cafe")
+        callbacks.last?(result)
+        k.keyWithoutSyncForChat("\u{f701}",kVK_DownArrow)
+        k.keyWithoutSyncForChat("\r",kVK_Return)
+        check(m.messageFind == nil && m.pageBoundary == 112 && m.scrollToTurn == m.answerID &&
+              m.answer == "Meet at the cafe." && m.query == "An unsent thought","Return jumps to verified older message")
+        check(k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"local search never sends the draft or search term")
+        k.finn.readPage = { _ in
+            let turns = (1...110).map { index in
+                history(index,index == 102 ? "Meet at the cafe." : "Example message " + String(index)).turns[0]
+            }
+            return ThreadHistory(session:"dm",source:"photon",turns:turns,imessage:true,
+                                 lastRow:110,nativeChat:7,recipient:"+10000000001")
+        }
+        find()
+        type("cafe")
+        callbacks.last?(result)
+        m.jumpToMatch(1)
+        try Proof.render(m,"find-jump",height:320)
+        check(m.scrollToTurn == m.transcript.first(where:{ $0.native?.id == 102 })?.id,"jump targets an older bubble inside a long page")
+        _ = k.panel.performKeyEquivalent(with:NSEvent.keyEvent(with:.keyDown,location:.zero,
+            modifierFlags:.command,timestamp:0,windowNumber:k.panel.windowNumber,context:nil,
+            characters:"\u{f701}",charactersIgnoringModifiers:"\u{f701}",isARepeat:false,keyCode:UInt16(kVK_DownArrow))!)
+        check(m.pageBoundary == 0 && m.answer == "Today" && m.query == "An unsent thought",
+              "Command Down returns to latest without sending the draft")
+        find()
+        type("another")
+        m.hide()
+        callbacks.last?(result)
+        check(m.messageFind == nil,"hiding clears private results even after late response")
     }
 }

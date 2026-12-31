@@ -709,7 +709,7 @@ struct Conversation: View {
                             exchange(turn, current: false)
                                 .padding(.bottom, model.viaMessages && !turn.grouped ? 7 : 0).id(turn.id)
                         }
-                    }
+                    }.scrollTargetLayout()
                 }
                 if model.latestNative != nil || !model.question.isEmpty || !model.answer.isEmpty || model.card != nil {
                     exchange(model.currentExchange, current: true).id(model.answerID)
@@ -776,6 +776,7 @@ struct Conversation: View {
             if userScrolling {
                 if model.scrollToTurn != nil { model.scrollToTurn = nil }
                 following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 3
+                model.answerOffset = following ? nil : max(0,context.geometry.visibleRect.minY)
             }
         }
         .onScrollGeometryChange(for: ThreadViewport.self) { geo in
@@ -787,7 +788,11 @@ struct Conversation: View {
             if topFade != (geo.top > 1) { topFade = geo.top > 1 }
             if bottomFade != (gap > 1) { bottomFade = gap > 1 }
             if userScrolling && following != (gap < 3) { following = gap < 3 }
-            model.answerOffset = following ? nil : max(0, geo.top)
+            // Layout changes during a panel swap are not user scrolls. Keep
+            // the saved offset until the reader moves or jumps to the end.
+            if userScrolling && model.messageFind == nil {
+                model.answerOffset = following ? nil : max(0, geo.top)
+            }
         }
         .mask {
             VStack(spacing: 0) {
@@ -806,9 +811,10 @@ struct Conversation: View {
                     Label("New messages",systemImage:"arrow.down").padding(.horizontal,12).padding(.vertical,7)
                         .background(.regularMaterial,in:Capsule())
                 }.buttonStyle(.plain).padding(.bottom,6)
-            } else if !following && bottomFade {
+            } else if !following && bottomFade && model.scrollToTurn == nil {
                 Button {
-                    withAnimation(reduced ? nil : .easeOut(duration: 0.18)) { goToEnd() }
+                    if model.pageBoundary != 0 { model.newerMessages(latest:true) }
+                    else { withAnimation(reduced ? nil : .easeOut(duration: 0.18)) { goToEnd() } }
                 } label: {
                     Image(systemName: "arrow.down").frame(width: 30, height: 30).background(
                         .regularMaterial, in: Circle())
@@ -823,6 +829,11 @@ struct Conversation: View {
                 .font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity)
         } else {
             messageContent(turn,current:current)
+                .background {
+                    if model.scrollToTurn == turn.id {
+                        RoundedRectangle(cornerRadius:15).fill(Color.blue.opacity(0.09)).padding(-3)
+                    }
+                }
         }
     }
 

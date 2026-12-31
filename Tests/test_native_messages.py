@@ -125,6 +125,40 @@ class NativeHistory(unittest.TestCase):
         self.assertEqual(native["parts"],[dict(photo=0,badges="👋")])
         self.assertEqual(native["badges"],"")
 
+    def test_find_private_current_message_text_only(self):
+        from native_messages import search_history
+        def find(q):
+            return search_history(self.db,"any;-;+10000000001",q)["hits"]
+        self.assertEqual([x["id"] for x in find("HI")],[2,1])
+        self.assertEqual(find("private"),[])
+        self.assertEqual(find("reacted"),[])
+        self.assertEqual(find("%"),[])
+        self.db.execute("UPDATE message SET date_retracted=8 WHERE rowid=1")
+        self.assertEqual([x["id"] for x in find("hi")],[2])
+        self.db.execute("INSERT INTO chat_handle_join VALUES(1,2)")
+        self.assertIsNone(search_history(self.db,"any;-;+10000000001","hi"))
+
+    def test_find_older_page_and_pagination(self):
+        from native_messages import search_history,history
+        guid="any;-;+10000000001"
+        for n in range(5,260):
+            self.db.execute("INSERT INTO message(guid,text,date,is_system_message,item_type) VALUES(?,?,?,0,0)",
+                            (str(n),"Straße "+str(n),n*100))
+            self.db.execute("INSERT INTO chat_message_join VALUES(1,?,?)",(n,n*100))
+        cursor=0
+        found=[]
+        while True:
+            page=search_history(self.db,guid,"STRASSE",cursor)
+            found.extend(row["id"] for row in page["hits"])
+            if not page["more"]:
+                break
+            cursor=page["hits"][-1]["id"]
+        self.assertEqual(found,list(range(259,4,-1)))
+        result=search_history(self.db,guid,"Hi again")["hits"][0]
+        self.assertGreater(result["before"],0)
+        self.assertIn(2,[r["native"]["id"] for r in history(self.db,guid,before=result["before"])["turns"]])
+        self.assertIsNone(search_history(self.db,guid,"hi",3))
+
     def test_read_only_identity_and_status(self):
         self.db.execute('pragma query_only=on')
         rows = self.history()['turns']

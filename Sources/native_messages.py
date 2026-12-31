@@ -343,7 +343,55 @@ def history(db, guid, limit=120, before=0, thread=0):
                 cursor=rows[limit-1][0] if len(rows)>limit else None)
 
 
-def linked_history(link, home, limit, before=0, thread=0, revision=None):
+def search_history(db, guid, query, before=0):
+    """Scan only this DM, returning bounded excerpts and a stable page anchor."""
+    from collections import deque
+    chat = verified_chat(db, guid)
+    term = query.strip().casefold()
+    if not chat or not term or len(term) > 512:
+        return None
+    args = [chat]
+    boundary = ""
+    if before:
+        point = db.execute("SELECT message_date FROM chat_message_join WHERE chat_id=? AND message_id=?",
+                           (chat,before)).fetchone()
+        if not point:
+            return None
+        boundary = "AND (j.message_date,j.message_id) < (?,?)"
+        args.extend([point[0],before])
+    hits = []
+    recent = deque(maxlen=10)
+    for rid,text,blob,mine,date,edited,kind,retracted in db.execute(f"""
+        SELECT m.rowid,m.text,substr(m.attributedBody,1,263168),m.is_from_me,m.date,
+               m.date_edited,m.associated_message_type,m.date_retracted
+        FROM chat_message_join j JOIN message m ON m.rowid=j.message_id
+        WHERE j.chat_id=? AND m.item_type=0 AND m.is_system_message=0
+          {boundary}
+        ORDER BY j.message_date DESC,j.message_id DESC""",args):
+        anchor = recent[0] if len(recent) == recent.maxlen else before
+        recent.append(rid)
+        if retracted or 2000 <= (kind or 0) < 4000:
+            continue
+        body = message_text(text,blob,False)
+        index = body.casefold().find(term)
+        if index < 0 or (edited and summary(db,chat,rid).get("rp")):
+            continue
+        if len(hits) == 40:
+            return dict(chat=chat,hits=hits,more=True)
+        # Case folding can expand a character, so map back to the original string.
+        offset = 0
+        for i, c in enumerate(body):
+            offset += len(c.casefold())
+            if offset > index:
+                break
+        start = max(0,i-36)
+        excerpt = body[start:i+max(100,len(term))]
+        hits.append(dict(id=rid,before=anchor,outgoing=bool(mine),excerpt=excerpt,
+                         date=date/1e9+978307200 if date else None))
+    return dict(chat=chat,hits=hits,more=False)
+
+
+def linked_history(link, home, limit, before=0, thread=0, revision=None, search=None):
     if not link or link.get("home") != home:
         return None
     path = Path.home()/"Library/Messages/chat.db"
@@ -351,6 +399,8 @@ def linked_history(link, home, limit, before=0, thread=0, revision=None):
         with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=0.25)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
+            if search is not None:
+                return search_history(db,link["chat"],search,before)
             if revision is not None:
                 return revisions(db,link["chat"],revision)
             return history(db,link["chat"],limit,before,thread)

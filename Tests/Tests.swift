@@ -38,6 +38,7 @@ final class FakeFinn: FinnBackend, ReactionBackend {
     var sentAsMessage = false
     var sentPhotos = [TrayAsset]()
     var versionLookup: ((Int,Int,@escaping (MessageVersions?)->Void)->Void)?
+    var onFind: ((String,@escaping (MessageMatches?) -> Void) -> Void)?
     var readReplies: ((Int, @escaping (ThreadHistory?) -> Void) -> Void)?
     var readPage: ((Int) -> ThreadHistory?)?
     var readHistory: ((String, @escaping (ThreadHistory?) -> Void) -> Void)?
@@ -313,5 +314,13 @@ extension FakeFinn: VersionReader {
     func readVersions(_ row:Int,chat:Int,receive:@escaping (MessageVersions?)->Void) {
         guard let versionLookup,!unavailable else { receive(nil);return }
         versionLookup(row,chat,receive)
+    }
+}
+
+extension FakeFinn: ConversationSearch {
+    func findMessages(_ query:String,session:String,chat:Int,before:Int,
+                      completion:@escaping (MessageMatches?) -> Void) -> () -> Void {
+        if let onFind { onFind(query,completion) } else { completion(nil) }
+        return {}
     }
 }

@@ -687,3 +687,39 @@ struct MediaWatch: Decodable, Equatable {
         return false
     }
 }
+
+struct MessageMatches: Decodable {
+    struct Match: Decodable, Identifiable {
+        let id: Int
+        let before: Int
+        let outgoing: Bool
+        let excerpt: String
+        let date: TimeInterval?
+    }
+    let chat: Int
+    let hits: [Match]
+    let more: Bool
+}
+
+protocol ConversationSearch {
+    func findMessages(_ query:String, session:String, chat:Int, before:Int,
+                      completion:@escaping (MessageMatches?) -> Void) -> () -> Void
+}
+
+extension Hermes: ConversationSearch {
+    func findMessages(_ query:String, session:String, chat:Int, before:Int,
+                      completion:@escaping (MessageMatches?) -> Void) -> () -> Void {
+        guard let script = Bundle.main.url(forResource:"controls",withExtension:"py"),
+              let input = try? JSONEncoder().encode(["operation":"search-thread","session":session,
+                  "query":query,"chat":String(chat),"before":String(before)]) else { completion(nil); return {} }
+        let python = URL(fileURLWithPath:NSHomeDirectory()+"/.hermes/hermes-agent/venv/bin/python")
+        var done = false
+        do {
+            return try launch(python,["-IB",script.path],input:input) { event in
+                guard !done, case .result(let value,_,let code) = event else { return }
+                done = true
+                completion(code == 0 ? try? JSONDecoder().decode(MessageMatches.self,from:Data(value.utf8)) : nil)
+            }
+        } catch { completion(nil); return {} }
+    }
+}

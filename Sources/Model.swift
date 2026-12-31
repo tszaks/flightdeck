@@ -751,13 +751,122 @@ final class Model: ObservableObject {
     @Published private var restoringHistory = false
     @Published private var historyUnavailable = false
 
-    func restoreThread(_ saved: String, before: Int = 0) {
+    struct MessageFind {
+        var token = UUID()
+        var text = ""
+        var results: [MessageMatches.Match] = []
+        var selected = 0
+        var busy = false
+        var more = false
+        var failure: String?
+    }
+    @Published private(set) var messageFind: MessageFind?
+    private var cancelFind: (() -> Void)?
+    private var searchOffset: CGFloat?
+
+    func openMessageFind() {
+        guard viaMessages, nativeChat != nil, session != nil, !hidden, !running,
+              control == nil, pendingDrops.isEmpty, voice == nil, edit == nil, replies == nil,
+              shelf == nil, preview == nil, tool == nil else { return }
+        searchOffset = answerOffset
+        messageFind = MessageFind()
+        resize()
+    }
+
+    func closeMessageFind(focus:Bool = true, jumped:Bool = false) {
+        guard messageFind != nil else { return }
+        if !jumped { answerOffset = searchOffset }
+        searchOffset = nil
+        messageFind = nil
+        cancelFind?()
+        cancelFind = nil
+        if focus {
+            resize()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.hidden, self.messageFind == nil else { return }
+                NotificationCenter.default.post(name:.focusSearch,object:nil)
+            }
+        }
+    }
+
+    func findInMessages(_ text:String, more:Bool = false) {
+        guard var state = messageFind, let chat = nativeChat, let session,
+              let reader = backend as? ConversationSearch else { return }
+        if !more && state.text == text && state.failure == nil { return }
+        if more && (state.busy || !state.more) { return }
+        let before = more ? state.results.last?.id ?? 0 : 0
+        if !more { state = MessageFind(); state.text = text }
+        let token = UUID()
+        state.token = token
+        state.failure = nil
+        let term = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        state.busy = !term.isEmpty
+        messageFind = state
+        cancelFind?()
+        cancelFind = nil
+        resize()
+        guard !term.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline:.now() + (more ? 0 : 0.18)) { [weak self] in
+            guard let self, self.messageFind?.token == token, !self.hidden else { return }
+            let cancel = reader.findMessages(term,session:session,chat:chat,before:before) { [weak self] response in
+                guard let self, var current = self.messageFind, current.token == token, !self.hidden else { return }
+                self.cancelFind = nil
+                current.busy = false
+                if let response, response.chat == chat, self.nativeChat == chat, self.session == session {
+                    var seen = Set(current.results.map(\.id))
+                    let fresh = response.hits.filter { seen.insert($0.id).inserted }
+                    if more && !fresh.isEmpty { current.selected = current.results.count }
+                    current.results += fresh
+                    current.more = response.more && !fresh.isEmpty
+                } else {
+                    current.failure = "Couldn’t search this conversation."
+                }
+                self.messageFind = current
+                self.resize()
+            }
+            if self.messageFind?.busy == true && self.messageFind?.token == token { self.cancelFind = cancel }
+        }
+    }
+
+    func moveMessageFind(_ offset:Int) {
+        guard let state = messageFind, !state.busy, !state.results.isEmpty else { return }
+        if state.selected+offset >= state.results.count && state.more {
+            findInMessages(state.text,more:true)
+        } else {
+            messageFind?.selected = min(state.results.count-1,max(0,state.selected+offset))
+        }
+    }
+
+    func jumpToMatch(_ index:Int? = nil) {
+        guard let state = messageFind, let session, state.failure == nil, !state.busy, !restoringHistory else { return }
+        let position = index ?? state.selected
+        guard state.results.indices.contains(position) else { return }
+        let match = state.results[position]
+        messageFind?.busy = true
+        restoreThread(session,before:match.before,match:match,token:state.token)
+    }
+
+    func restoreThread(_ saved: String, before: Int = 0, match:MessageMatches.Match? = nil, token:UUID? = nil) {
         guard let reader = backend as? ThreadReader, !running, control == nil, !restoringHistory else { return }
         restoringHistory = true
         historyUnavailable = false
         let apply: (ThreadHistory?) -> Void = { [weak self] result in
             guard let self, let desk = self.desk, desk.thread === self else { return }
             defer { self.restoringHistory = false; self.resize() }
+            if let match {
+                guard self.messageFind?.token == token, !self.hidden else { return }
+                self.messageFind?.busy = false
+                guard let result, result.session == saved, result.nativeChat == self.nativeChat,
+                      result.recipient == self.recipient, result.imessage == true,
+                      result.turns.contains(where:{ row in
+                          row.native?.id == match.id && row.native?.outgoing == match.outgoing &&
+                          row.native?.retracted != true && !match.excerpt.isEmpty &&
+                          (match.outgoing ? row.question : row.answer).contains(match.excerpt)
+                      }) else {
+                    self.messageFind?.failure = "That message changed. Search again."
+                    return
+                }
+            }
             guard let result, !self.running, self.control == nil,
                   result.source == "photon" || (!self.sharedHome && result.session == saved) else {
                 self.historyUnavailable = true
@@ -848,6 +957,12 @@ final class Model: ObservableObject {
             self.checked = []
             self.completed = last != nil
             self.reconcileEdit()
+            if let match {
+                self.previousBoundaries.removeAll()
+                self.answerOffset = nil
+                self.scrollToTurn = self.nativeIDs[match.id]
+                self.closeMessageFind(jumped:true)
+            }
             if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
         reader.history(saved,limit:historyLimit,before:before,thread:0,completion:apply)
@@ -986,6 +1101,10 @@ final class Model: ObservableObject {
         return min(5*line, max(0, ceil(size.height)-line))
     }
     var height: CGFloat {
+        if let search = messageFind {
+            if search.failure != nil { return 126 }
+            return CGFloat(72 + max(1,min(6,search.results.count))*54 + (search.more ? 30 : 0))
+        }
         if let edit { return min(440,max(170,bubbleHeight(edit.original)+min(160,bubbleHeight(edit.text))+105)+(notice.isEmpty ? 0 : 36)) }
         let previousHeight = versions?.versions.dropLast().reduce(CGFloat.zero) {
             $0 + bubbleHeight($1.body) + 24
@@ -1567,6 +1686,7 @@ final class Model: ObservableObject {
     private static let discardPreview = "Press Escape again to discard your follow-up and close the preview."
 
     func back() {
+        if messageFind != nil { closeMessageFind(); return }
         if !pendingDrops.isEmpty { pendingDrops.removeAll(); return }
         if edit != nil { cancelEdit(); return }
         if versions != nil || versionRequest != nil { clearVersions(); resize(); return }
@@ -1598,6 +1718,7 @@ final class Model: ObservableObject {
     }
 
     func enter(reveal: Bool = false) {
+        if messageFind != nil { jumpToMatch(); return }
         guard pendingDrops.isEmpty else { return }
         if transferringSchedule || edit != nil { return }
         guard replies == nil else { return }
@@ -1679,6 +1800,7 @@ final class Model: ObservableObject {
     }
 
     func ask() {
+        guard messageFind == nil else { return }
         guard pendingDrops.isEmpty else { return }
         if transferringSchedule || edit != nil { return }
         guard replies == nil else { return }
@@ -1980,6 +2102,7 @@ final class Model: ObservableObject {
     }
 
     func removeContext() {
+        closeMessageFind(focus:false)
         pendingDrops.removeAll()
         voice?.cancel()
         for item in outbox { item.context?.remove() }
@@ -2045,6 +2168,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        closeMessageFind(focus:false)
         pendingDrops.removeAll()
         finnWorking = false
         if !performingNativeAction { edit = nil }

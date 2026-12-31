@@ -106,7 +106,9 @@ struct LauncherView: View {
     }
 
     var body: some View {
-        if let draft = model.edit {
+        if let search = model.messageFind {
+            ConversationFinder(model:model,state:search)
+        } else if let draft = model.edit {
             SentMessageEditor(model:model,draft:draft)
                 .task(id:model.watchedSession) { await model.watchReplies() }
         } else {
@@ -560,6 +562,17 @@ final class LauncherPanel: NSPanel {
             else if Int(event.keyCode) == kVK_Return { model.voice?.finish() }
             return
         }
+        if event.type == .keyDown && model.messageFind != nil {
+            if (firstResponder as? NSTextView)?.hasMarkedText() == true { super.sendEvent(event); return }
+            switch Int(event.keyCode) {
+            case kVK_Escape: model.closeMessageFind()
+            case kVK_UpArrow: model.moveMessageFind(-1)
+            case kVK_DownArrow: model.moveMessageFind(1)
+            case kVK_Return,kVK_ANSI_KeypadEnter: if !event.isARepeat { model.jumpToMatch() }
+            default: super.sendEvent(event)
+            }
+            return
+        }
         if event.type == .keyDown && model.edit != nil {
             if Int(event.keyCode) == kVK_Escape { model.cancelEdit() }
             else { super.sendEvent(event) }
@@ -613,7 +626,8 @@ final class LauncherPanel: NSPanel {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.contains(.command) {
-            if model.replies != nil || model.edit != nil {
+            if model.messageFind != nil && event.charactersIgnoringModifiers == "f" { return true }
+            if model.replies != nil || model.edit != nil || model.messageFind != nil {
                 if event.charactersIgnoringModifiers == "m" { model.openMessages(); return true }
                 if let command = ["v":"paste:", "c":"copy:", "x":"cut:", "a":"selectAll:", "z":"undo:"][event.charactersIgnoringModifiers ?? ""] {
                     if command == "paste:" && LocalState.privateTypes(NSPasteboard.general.types?.map(\.rawValue) ?? []) { return true }
@@ -630,6 +644,12 @@ final class LauncherPanel: NSPanel {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c" where model.shelf != nil && !model.shelf!.selection.isEmpty: model.copyTray(); return true
             case "c" where model.tool?.key == "tray" && !event.modifierFlags.contains(.option): model.copyTray(); return true
+            case _ where Int(event.keyCode) == kVK_DownArrow && model.pageBoundary != 0 && model.inConversation:
+                model.newerMessages(latest:true)
+                return true
+            case "f" where model.viaMessages && model.nativeChat != nil && model.tool == nil:
+                model.openMessageFind()
+                return true
             case "f" where !model.running && model.control == nil: model.beginFind(model.query); return true
             case "j" where event.modifierFlags.contains(.shift): model.attachSelection(); return true
             case "n": model.desk?.newTask(); return true
@@ -710,5 +730,72 @@ private struct SentMessageEditor: View {
         }
         .padding(20)
         .onAppear { focused = true }
+    }
+}
+
+private struct ConversationFinder: View {
+    @ObservedObject var model: Model
+    let state: Model.MessageFind
+    @FocusState private var focused: Bool
+
+    private func excerpt(_ hit:MessageMatches.Match) -> Text {
+        let line = hit.excerpt.replacingOccurrences(of:"\n",with:" ")
+        let query = state.text.trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:"\n",with:" ")
+        var text = AttributedString(line)
+        if let range = text.range(of:query,options:.caseInsensitive) {
+            text[range].inlinePresentationIntent = .stronglyEmphasized
+        }
+        return Text(text)
+    }
+
+    var body: some View {
+        VStack(spacing:0) {
+            HStack(spacing:12) {
+                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                TextField("Find in conversation",text:Binding(get:{ model.messageFind?.text ?? "" },
+                    set:{ model.findInMessages($0) }))
+                    .textFieldStyle(.plain).font(.system(size:19)).focused($focused)
+                if state.busy { DelayedSpinner() }
+                Button("Done") { model.closeMessageFind() }.buttonStyle(.plain).foregroundStyle(.blue)
+            }.padding(.horizontal,20).frame(height:57)
+            Divider().padding(.horizontal,16)
+            if let error = state.failure {
+                Text(error).foregroundStyle(.secondary).frame(maxHeight:.infinity)
+            } else if state.results.isEmpty {
+                Text(state.busy ? "Searching…" : state.text.isEmpty ? "Search messages with Finn on this Mac" : "No matching messages")
+                    .foregroundStyle(.secondary).frame(maxHeight:.infinity)
+            } else {
+                ScrollViewReader { reader in
+                    ScrollView {
+                        LazyVStack(spacing:0) {
+                            ForEach(Array(state.results.enumerated()),id:\.element.id) { index,hit in
+                                Button { model.jumpToMatch(index) } label: {
+                                    VStack(alignment:.leading,spacing:3) {
+                                        HStack {
+                                            Text(hit.outgoing ? "You" : "Finn").fontWeight(.medium)
+                                            Spacer()
+                                            if let date = hit.date {
+                                                Text(Date(timeIntervalSince1970:date).formatted(date:.abbreviated,time:.shortened))
+                                            }
+                                        }.font(.caption).foregroundStyle(.secondary)
+                                        excerpt(hit)
+                                            .lineLimit(1).truncationMode(.tail)
+                                    }.padding(.horizontal,12).frame(height:54)
+                                        .background(.primary.opacity(index == state.selected ? 0.09 : 0),
+                                                    in:RoundedRectangle(cornerRadius:11))
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(.plain).id(index)
+                                    .accessibilityAddTraits(index == state.selected ? .isSelected : [])
+                            }
+                        }
+                    }.padding(.horizontal,10).padding(.top,4)
+                        .onChange(of:state.selected) { _,i in reader.scrollTo(i) }
+                }
+                if state.more {
+                    Button("Earlier matches") { model.findInMessages(state.text,more:true) }
+                        .buttonStyle(.plain).frame(height:30).disabled(state.busy)
+                }
+            }
+        }.padding(.bottom,10).onAppear { focused = true }
     }
 }
