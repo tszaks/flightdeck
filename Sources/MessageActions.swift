@@ -72,7 +72,7 @@ enum MessageAction: Equatable {
 // Act only on the native control itself. No synthesized keys, clicks by
 // coordinate, clipboard writes or fallback actions on the newest message.
 enum MessagesAccessibility {
-    enum Outcome: Equatable { case invoked, permission, noTarget, unavailable, unknown, readOnly, occupied }
+    enum Outcome: Equatable { case invoked, replyPressed, permission, noTarget, unavailable, unknown, readOnly, occupied }
     struct Target {
         let app: NSRunningApplication
         let target: Int
@@ -81,6 +81,7 @@ enum MessagesAccessibility {
         let item: NativeMessage
         let recipient: String
         var draft: String? = nil
+        var submitReply = false
     }
     private static func string(_ element:AXUIElement,_ key:String) -> String? {
         Accessibility.value(element,key) as? String
@@ -255,11 +256,43 @@ enum MessagesAccessibility {
               writable.boolValue else { return .readOnly }
         guard let checked = verify(""), CFEqual(field,checked),
               editorValue(field) == "" else { return .noTarget }
-        // Set a draft only. Apple Messages owns the final user-initiated Send.
+        // Staging and submission are separate. Never synthesize a Return.
         guard AXUIElementSetAttributeValue(field,kAXValueAttribute as CFString,draft as CFString) == .success
         else { return .readOnly }
         guard let staged = verify(draft), CFEqual(staged,field) else { return .unknown }
         return .invoked
+    }
+
+    // Only the button inside the verified Reply composer can submit. If the
+    // Mac has no such button, leave the staged text for review in Messages.
+    private static func replyButton(_ request:Target, window:AXUIElement, field:AXUIElement) -> AXUIElement? {
+        guard let draft = request.draft, !draft.isEmpty,
+              let active = linkedWindow(request), CFEqual(active,window) else { return nil }
+        let entries = nodes(active,depth:10).filter { string($0,kAXIdentifierAttribute) == "MessageEntryView" }
+        guard entries.count == 1, let entry = entries.first else { return nil }
+        let controls = nodes(entry)
+        guard controls.contains(where:{ CFEqual($0,field) }) else { return nil }
+        let buttons = controls.filter { string($0,kAXRoleAttribute) == kAXButtonRole }
+        let labels = buttons.map { string($0,kAXDescriptionAttribute) ?? "" }
+        guard let i = ReplyContext.sendIndex(labels),
+              (Accessibility.value(buttons[i],kAXEnabledAttribute) as? Bool) == true,
+              let checked = replyField(request,expected:draft), CFEqual(field,checked) else { return nil }
+        return buttons[i]
+    }
+
+    private static func stageReply(_ request:Target, window:AXUIElement, field:AXUIElement) -> Outcome {
+        let result = handoffDraft(request,field:field) { replyField(request,expected:$0) }
+        guard result == .invoked, request.submitReply, let draft = request.draft else { return result }
+        guard let send = replyButton(request,window:window,field:field) else {
+            guard let verified = replyField(request,expected:draft), CFEqual(field,verified) else { return .unknown }
+            return .invoked
+        }
+        guard let current = replyButton(request,window:window,field:field), CFEqual(send,current),
+              editorValue(field)?.utf8.elementsEqual(draft.utf8) == true else { return .unknown }
+        // A timeout can follow an accepted press. Only the new threaded row
+        // confirms submission, regardless of the accessibility return code.
+        _ = AXUIElementPerformAction(current,kAXPressAction as CFString)
+        return .replyPressed
     }
 
     private struct Editor {
@@ -351,8 +384,9 @@ enum MessagesAccessibility {
                 continue
             }
             if let field = replyField(request,expected:"") {
-                _ = AXUIElementPerformAction(window,kAXRaiseAction as CFString)
-                return handoffDraft(request,field:field) { replyField(request,expected:$0) }
+                let result = stageReply(request,window:window,field:field)
+                if result == .invoked { _ = AXUIElementPerformAction(window,kAXRaiseAction as CFString) }
+                return result
             }
         }
         return .noTarget
@@ -396,7 +430,7 @@ extension Model {
         nativeAction(.sendLater,turn:last,draft:draft)
     }
 
-    func nativeAction(_ action:MessageAction, turn:ConversationTurn, draft:String? = nil) {
+    func nativeAction(_ action:MessageAction, turn:ConversationTurn, draft:String? = nil, submitReply:Bool = false) {
         guard viaMessages, nativeChat != nil, let item = turn.native, let address = linkedAddress,
               !performingNativeAction else { return }
         guard action.allowed(on:item,now:Date()) else {
@@ -409,8 +443,15 @@ extension Model {
         guard let index = identities.firstIndex(where:{ $0.0 == turn.id && $0.1 == item.id }),
               let app = messagesApplication()
         else { attachmentError("Open Finn’s conversation in Messages first."); return }
+        let receipt = action == .reply ? replyAttempt(for:turn,draft:draft) : nil
+        if action == .reply, draft != nil {
+            guard receipt != nil, identities[index].2 == BubbleIdentity(turn) else {
+                attachmentError("The original message changed. Check the thread in Messages.")
+                return
+            }
+        }
         let target = MessagesAccessibility.Target(app:app,target:index,history:identities.map { $0.2 },
-            action:action,item:item,recipient:address,draft:draft)
+            action:action,item:item,recipient:address,draft:draft,submitReply:submitReply && receipt != nil)
         transferringSchedule = action == .sendLater
         performingNativeAction = true
         let nativeChatID = nativeChat
@@ -427,13 +468,22 @@ extension Model {
                     else { return }
                     if result == .invoked { self.editField("") }
                 }
+                if let receipt {
+                    guard self.nativeChat == nativeChatID, self.linkedAddress == address else { return }
+                    if result == .replyPressed || result == .unknown {
+                        self.checkReply(receipt,uncertain:result == .unknown)
+                        return
+                    }
+                    if result == .invoked { self.acceptReplyDraft(receipt.text,for:item.id) }
+                    guard self.replies?.anchor == item.id, !self.hidden else { return }
+                }
                 switch result {
+                case .replyPressed: return
                 case .invoked:
                     if action == .edit, let draft {
                         self.checkEdit(item,replacement:draft)
                         return
                     }
-                    if action == .reply, let draft { self.acceptReplyDraft(draft,for:item.id) }
                     self.warning = self.settingsWarning
                     if action == .reply || action == .edit || action == .emoji || action == .sendLater {
                         self.finishNativeAction(app)
@@ -460,6 +510,11 @@ enum ScheduleContext {
 }
 
 enum ReplyContext {
+    static func sendIndex(_ labels:[String]) -> Int? {
+        let matches = labels.indices.filter { ["Send","Send reply","Send Reply"].contains(labels[$0]) }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
     static func matches(_ target:BubbleIdentity,transcript:String,placeholder:String,
                         draft:String,bubbles:[BubbleIdentity],expected:String = "") -> Bool {
         transcript == "Reply transcript" && placeholder == "Reply" && draft.utf8.elementsEqual(expected.utf8) &&

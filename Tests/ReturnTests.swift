@@ -887,11 +887,49 @@ extension Tests {
         check(m.replyDraft == "This is just for this thread","failed refresh preserves the reply draft")
         m.acceptReplyDraft("wrong draft",for:1)
         check(!m.replyDraft.isEmpty,"late acknowledgment must not clear a different draft")
+        m.performMessageAction = { _ in .unknown }
+        m.continueReply()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        m.continueReply()
+        check(!m.performingNativeAction && !m.replyDraft.isEmpty,"uncertain reply transfer blocks duplicate Return")
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        m.replyDraft = "A different reply"
         m.performMessageAction = { _ in .invoked }
         m.continueReply()
         RunLoop.main.run(until:Date().addingTimeInterval(0.1))
         check(m.replyDraft.isEmpty && m.query.contains("five") && k.finn.homeSends.isEmpty,
               "successful handoff clears only the staged reply")
+        m.replyDraft = "Confirmed reply"
+        m.performMessageAction = { request in
+            guard request.submitReply, request.action == .reply, request.target == 0 else { return .occupied }
+            return .replyPressed
+        }
+        m.continueReply(submit:true)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(m.pendingReplyAttempt != nil && m.replyDraft == "Confirmed reply","press alone cannot clear the reply")
+        m.continueReply(submit:true)
+        check(!m.performingNativeAction,"never press twice while waiting for confirmation")
+        func echo(_ n:Int, outgoing:Bool, linked:Bool, body:String = "Confirmed reply") {
+            m.showReplies(source)
+            replyCallback?(ThreadHistory(session:"dm",source:"photon",turns:[
+                item(1,"Ready?",outgoing:true),item(n,body,outgoing:outgoing,reply:linked ? "Ready?" : nil)
+            ],imessage:true,nativeChat:1,recipient:"+10000000001",thread:1))
+        }
+        if let attempt = m.pendingReplyAttempt {
+            var wrong = ConversationTurn(id:UUID(),question:attempt.text,answer:"",displayText:"",
+                                         card:nil,checked:[],links:[],height:0)
+            wrong.native = NativeMessage(id:12,outgoing:true,date:12,read:nil,delivery:"Sent",edited:false,
+                                         reply:"Other",badges:"",files:[],replyRow:22)
+            check(!attempt.confirmed(in:[wrong]),"same text to another root cannot acknowledge a reply")
+        }
+        echo(5,outgoing:true,linked:true)
+        echo(7,outgoing:false,linked:true)
+        echo(8,outgoing:true,linked:false)
+        echo(9,outgoing:true,linked:true,body:"Confirmed reply ")
+        check(m.pendingReplyAttempt != nil && !m.replyDraft.isEmpty,"stale, incoming, unthreaded or changed texts cannot confirm a reply")
+        echo(10,outgoing:true,linked:true)
+        check(m.pendingReplyAttempt == nil && m.replyDraft.isEmpty && m.query.contains("five") &&
+              k.finn.homeSends.isEmpty,"new threaded outgoing echo confirms only the reply")
         m.back()
         m.showReplies(source)
         let staleReply = replyCallback

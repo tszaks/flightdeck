@@ -563,6 +563,7 @@ final class LauncherPanel: NSPanel {
             return
         }
         if event.type == .keyDown && model.replies != nil {
+            if event.isARepeat && [kVK_Return,kVK_ANSI_KeypadEnter].contains(Int(event.keyCode)) { return }
             if Int(event.keyCode) == kVK_Escape { model.back() }
             else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "m" { model.openMessages() }
             else { super.sendEvent(event) }

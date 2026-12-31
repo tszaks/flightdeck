@@ -497,6 +497,7 @@ private struct ThreadViewport: Equatable {
 
 struct Conversation: View {
     @ObservedObject var model: Model
+    @FocusState private var replyFocused: Bool
     @State private var following = true
     @State private var userScrolling = false
     @State private var topFade = false
@@ -540,19 +541,33 @@ struct Conversation: View {
                     .textFieldStyle(.plain).lineLimit(1...5)
                     .font(.system(size:CGFloat(model.preferences.textSize)))
                     .disabled(model.performingNativeAction)
+                    .focused($replyFocused)
+                    .onAppear { replyFocused = true }
+                    .onChange(of:model.performingNativeAction) { _, busy in
+                        if !busy && model.replies?.anchor == thread.anchor { replyFocused = true }
+                    }
                     .accessibilityLabel("Draft reply to the selected message")
-                    .onSubmit { model.continueReply() }
-                if !model.replyDraft.isEmpty {
-                    Button {
-                        _ = model.copy(model.replyDraft)
-                    } label: {
-                        Image(systemName:"doc.on.doc").frame(width:24,height:24)
-                    }.buttonStyle(.plain).foregroundStyle(.secondary).help("Copy reply")
-                    Button("Continue in Messages") { model.continueReply() }
-                        .buttonStyle(.plain).foregroundStyle(.blue)
+                    .onSubmit { model.continueReply(submit:true) }
+                if let attempt = model.pendingReplyAttempt {
+                    if attempt.uncertain {
+                        Button("Check Messages") { model.openMessages() }
+                            .buttonStyle(.link).help("Couldn’t confirm this reply. Check Messages before trying again.")
+                    } else {
+                        DelayedSpinner().accessibilityLabel("Checking reply")
+                    }
+                } else if !model.replyDraft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                    Button { model.continueReply(submit:true) } label: {
+                        Image(systemName:"arrow.up.circle.fill").font(.system(size:23))
+                            .symbolRenderingMode(.palette).foregroundStyle(.white,.blue)
+                    }.buttonStyle(.plain).accessibilityLabel("Send reply")
                         .disabled(model.performingNativeAction)
-                        .help("Review the reply in Messages before sending")
+                        .help("Send reply. If Messages requires confirmation, review it there.")
                 }
+            }
+            .contextMenu {
+                Button("Copy Reply") { _ = model.copy(model.replyDraft) }.disabled(model.replyDraft.isEmpty)
+                Button("Continue in Messages…") { model.continueReply() }
+                    .disabled(model.replyDraft.isEmpty || model.performingNativeAction || model.pendingReplyAttempt != nil)
             }
             .padding(.horizontal,14).padding(.vertical,10)
             .background(.primary.opacity(0.065),in:RoundedRectangle(cornerRadius:16,style:.continuous))

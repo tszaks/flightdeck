@@ -29,6 +29,9 @@ extension Tests {
                      _ bubbles:[BubbleIdentity]?=nil)->Bool {
             ReplyContext.matches(target, transcript:mode, placeholder:placeholder, draft:value, bubbles:bubbles ?? [target])
         }
+        check(ReplyContext.sendIndex(["add","Send reply"]) == 1,"single named reply send")
+        check(ReplyContext.sendIndex(["Send","Send Reply"]) == nil,"ambiguous send refused")
+        check(ReplyContext.sendIndex(["Send edit","Send Later","Send now","Audio"]) == nil,"unrelated controls refused")
         check(accepts(),"verified empty reply target")
         check(ReplyContext.matches(target,transcript:"Reply transcript",placeholder:"Reply",draft:"café",
                                    bubbles:[target],expected:"café"), "verify exact reply draft")

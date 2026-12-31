@@ -443,6 +443,57 @@ final class Model: ObservableObject {
     }
     @Published private(set) var replies: ReplyThread?
     @Published private var replyDrafts = [Int:String]()
+    struct ReplyAttempt {
+        let id = UUID()
+        let anchor: Int
+        let root: Int
+        let after: Int
+        let text: String
+        var uncertain = false
+
+        func confirmed(in rows:[ConversationTurn]) -> Bool {
+            rows.contains { row in
+                guard let message = row.native, message.id > after, message.outgoing,
+                      message.replyRow == root, message.retracted != true,
+                      ["Sent","Delivered","Read"].contains(message.delivery ?? "") else { return false }
+                return row.question.utf8.elementsEqual(text.utf8)
+            }
+        }
+    }
+    @Published private var checkingReplies = [Int:ReplyAttempt]()
+    var pendingReplyAttempt: ReplyAttempt? {
+        guard let anchor = replies?.anchor else { return nil }
+        return checkingReplies[anchor]
+    }
+
+    func replyAttempt(for turn:ConversationTurn,draft:String?) -> ReplyAttempt? {
+        guard let draft, let thread = replies, thread.source.id == turn.id,
+              thread.anchor == turn.native?.id, let root = thread.items.first?.native?.id,
+              root > 0, pendingReplyAttempt == nil, replyDraft.utf8.elementsEqual(draft.utf8),
+              !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
+        let after = max(Int(thread.history?.through ?? 0),thread.items.compactMap { $0.native?.id }.max() ?? 0)
+        return ReplyAttempt(anchor:thread.anchor,root:root,after:after,text:draft)
+    }
+
+    func checkReply(_ attempt:ReplyAttempt,uncertain:Bool) {
+        guard replyDrafts[attempt.anchor]?.utf8.elementsEqual(attempt.text.utf8) == true else { return }
+        var pending = attempt
+        pending.uncertain = uncertain
+        checkingReplies[attempt.anchor] = pending
+        reconcileReply()
+        guard !uncertain else { return }
+        DispatchQueue.main.asyncAfter(deadline:.now()+3) { [weak self] in
+            guard let self, self.checkingReplies[attempt.anchor]?.id == attempt.id else { return }
+            self.checkingReplies[attempt.anchor]?.uncertain = true
+        }
+    }
+
+    private func reconcileReply() {
+        guard let thread = replies, let attempt = pendingReplyAttempt,
+              attempt.confirmed(in:thread.items) else { return }
+        acceptReplyDraft(attempt.text,for:thread.anchor)
+    }
+
     var replyDraft: String {
         get {
             guard let row = replies?.anchor else { return "" }
@@ -450,19 +501,21 @@ final class Model: ObservableObject {
         }
         set {
             guard let row = replies?.anchor, !performingNativeAction else { return }
+            if !newValue.utf8.elementsEqual(replyDraft.utf8) { checkingReplies[row] = nil }
             replyDrafts[row] = newValue.isEmpty ? nil : newValue
             resize()
         }
     }
 
-    func continueReply() {
-        guard let thread = replies, !performingNativeAction, !hidden, preview == nil,
+    func continueReply(submit:Bool = false) {
+        guard pendingReplyAttempt == nil, let thread = replies, !performingNativeAction, !hidden, preview == nil,
               !replyDraft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
-        nativeAction(.reply,turn:thread.source,draft:replyDraft)
+        nativeAction(.reply,turn:thread.source,draft:replyDraft,submitReply:submit)
     }
 
     func acceptReplyDraft(_ text:String,for row:Int) {
         guard replyDrafts[row]?.utf8.elementsEqual(text.utf8) == true else { return }
+        checkingReplies[row] = nil
         replyDrafts[row] = nil
     }
 
@@ -507,6 +560,7 @@ final class Model: ObservableObject {
             guard let current = rows.first(where:{ $0.native?.id == anchor }) else { return }
             self.replies = ReplyThread(anchor:anchor,source:current,items:rows,media:result.mediaWatch ?? [],
                                        history:result.historyWatch,height:min(440,height))
+            self.reconcileReply()
             self.resize()
         }
     }
@@ -1826,6 +1880,7 @@ final class Model: ObservableObject {
         }
         followUpDraft = ""
         replyDrafts.removeAll()
+        checkingReplies.removeAll()
         searchDraft = ""
         // Expire temporary data, never detach an answer from its reply destination.
         if desk?.thread === self || (desk != nil && !question.isEmpty) { return }
@@ -1848,6 +1903,7 @@ final class Model: ObservableObject {
         replies = nil
         replyLookup = nil
         replyDrafts = replyDrafts.filter { LocalState.eligible($0.value,types:[]) }
+        checkingReplies = checkingReplies.filter { replyDrafts[$0.key] != nil }
         voice?.cancel()
         if introducing { introducing = false }
         if !switching && tool?.key == "messages" && LocalState.eligible(query,types:[]) {
