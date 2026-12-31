@@ -106,11 +106,20 @@ struct LauncherView: View {
     }
 
     var body: some View {
+        if let draft = model.edit {
+            SentMessageEditor(model:model,draft:draft)
+                .task(id:model.watchedSession) { await model.watchReplies() }
+        } else {
+            panelBody
+        }
+    }
+
+    private var panelBody: some View {
         let composing = model.composingFirstMessage
         let chat = model.inConversation || model.tool?.exchange != nil || composing
         let waiting = model.awaitingAnswer && !model.composingDuringReply
         let busy = chat && model.running && !model.composingDuringReply
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             if let tool = model.tool, let exchange = tool.exchange {
                 MessagesPreview(exchange:exchange,id:tool.id,model:model)
             } else if model.inConversation { Conversation(model: model).id(model.pageBoundary) }
@@ -547,6 +556,11 @@ final class LauncherPanel: NSPanel {
             else if Int(event.keyCode) == kVK_Return { model.voice?.finish() }
             return
         }
+        if event.type == .keyDown && model.edit != nil {
+            if Int(event.keyCode) == kVK_Escape { model.cancelEdit() }
+            else { super.sendEvent(event) }
+            return
+        }
         if event.type == .keyDown && model.replies != nil {
             if Int(event.keyCode) == kVK_Escape { model.back() }
             else if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "m" { model.openMessages() }
@@ -594,7 +608,7 @@ final class LauncherPanel: NSPanel {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.contains(.command) {
-            if model.replies != nil {
+            if model.replies != nil || model.edit != nil {
                 if event.charactersIgnoringModifiers == "m" { model.openMessages(); return true }
                 if let command = ["v":"paste:", "c":"copy:", "x":"cut:", "a":"selectAll:", "z":"undo:"][event.charactersIgnoringModifiers ?? ""] {
                     if command == "paste:" && LocalState.privateTypes(NSPasteboard.general.types?.map(\.rawValue) ?? []) { return true }
@@ -652,5 +666,44 @@ final class LauncherPanel: NSPanel {
             }
         }
         return super.performKeyEquivalent(with: event)
+    }
+}
+
+private struct SentMessageEditor: View {
+    @ObservedObject var model: Model
+    let draft: Model.EditDraft
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Button("Cancel") { model.cancelEdit() }.disabled(model.performingNativeAction)
+                Spacer()
+                Text("Edit Message").fontWeight(.medium)
+                Spacer()
+                if draft.uncertain {
+                    Button("Messages") { model.openMessages() }
+                } else {
+                    Button(model.performingNativeAction || draft.checking ? "Checking…" : "Send Edit") {
+                        model.submitEdit()
+                    }.foregroundStyle(model.canSubmitEdit ? Color.blue : Color.secondary)
+                        .disabled(!model.canSubmitEdit)
+                }
+            }.buttonStyle(.plain)
+            Text(verbatim:draft.original)
+                .font(.system(size:CGFloat(model.preferences.textSize))).foregroundStyle(.secondary)
+                .lineLimit(3).frame(maxWidth:.infinity,alignment:.leading)
+            TextField("Edit message",text:$model.editText,axis:.vertical)
+                .textFieldStyle(.plain).font(.system(size:CGFloat(model.preferences.textSize)))
+                .lineLimit(1...6).focused($focused)
+                .disabled(model.performingNativeAction || draft.checking || draft.uncertain)
+                .padding(12)
+                .background(.primary.opacity(0.075),in:RoundedRectangle(cornerRadius:15))
+            if !model.notice.isEmpty {
+                Text(model.notice).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+        .padding(20)
+        .onAppear { focused = true }
     }
 }

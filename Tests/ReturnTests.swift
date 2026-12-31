@@ -215,6 +215,7 @@ extension Tests {
         draftTransitions()
         try capturePrivacy(root)
         try photoMessages(root)
+        try sentEditChecks()
         try nativeConversation()
         messageEditor()
         try rapidMessages()
@@ -661,6 +662,60 @@ extension Tests {
         try Data([0]).write(to:path,options:.atomic)
         thread.enter()
         check(k.finn.homeSends.count == 2 && !thread.notice.isEmpty, "replaced photo not sent")
+    }
+
+    private static func sentEditChecks() throws {
+        let k = Keyboard()
+        let desk = Desk(k.model)
+        desk.local.messagesReader = { _ in }
+        let date = Date().timeIntervalSince1970 - 10
+        var body = "Meet at the cafe at six."
+        let original = body
+        k.finn.readHistory = { _, done in
+            let row = NativeMessage(id:9,outgoing:true,date:date,read:nil,delivery:"Delivered",edited:body != original,
+                                    reply:nil,badges:"",files:[])
+            done(ThreadHistory(session:"dm",source:"photon",turns:[
+                .init(question:body,answer:"",pair:nil,userRow:9,native:row)
+            ],imessage:true,nativeChat:1,recipient:"+10000000001"))
+        }
+        desk.messageFinn()
+        let m = desk.active
+        m.messagesApplication = { .current }
+        m.editField("separate draft")
+        let source = m.currentExchange
+        m.beginEdit(source)
+        check(m.editText == original && !m.canSubmitEdit,"edit starts with original, no empty or unchanged send")
+        m.editText = "Meet at the cafe at seven."
+        check(m.canSubmitEdit,"changed edit eligible")
+        try Proof.render(m,"edit-composer")
+        m.enter()
+        m.ask()
+        check(k.finn.homeSends.isEmpty && k.finn.questions.isEmpty,"editing cannot send a new message")
+        m.back()
+        check(m.edit == nil && m.query=="separate draft","cancel leaves the ordinary draft untouched")
+        m.beginEdit(source)
+        m.editText = "different"
+        body = "Updated elsewhere"
+        m.restoreThread("dm")
+        m.performMessageAction = { _ in .unknown }
+        m.submitEdit()
+        check(!m.performingNativeAction && m.notice.contains("changed"),"remote change refuses the stale edit")
+        m.cancelEdit()
+        m.beginEdit(m.currentExchange)
+        m.editText = "Now at seven."
+        m.performMessageAction = { request in
+            request.action == .edit && request.item.id == 9 && request.draft == "Now at seven." ? .invoked : .unknown
+        }
+        m.submitEdit()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.1))
+        check(m.edit?.checking == true && !m.canSubmitEdit,"an action receipt does not confirm a saved edit")
+        m.editUnconfirmed()
+        m.submitEdit()
+        check(!m.canSubmitEdit && !m.performingNativeAction && m.edit?.uncertain == true,"uncertain edit never replays")
+        body = "Now at seven."
+        m.restoreThread("dm")
+        check(m.edit == nil && m.query=="separate draft" && m.question == body && k.finn.homeSends.isEmpty,
+              "the exact updated row confirms a late edit without posting a duplicate")
     }
 
     private static func nativeConversation() throws {

@@ -344,6 +344,88 @@ final class Model: ObservableObject {
         }
     }
 
+    struct EditDraft {
+        let source: ConversationTurn
+        let original: String
+        var text: String
+        var checking = false
+        var uncertain = false
+    }
+    @Published private(set) var edit: EditDraft?
+
+    var editText: String {
+        get { edit?.text ?? "" }
+        set {
+            guard !performingNativeAction, edit?.checking == false, edit?.uncertain == false else { return }
+            edit?.text = newValue
+            resize()
+        }
+    }
+    var canSubmitEdit: Bool {
+        guard let edit, !edit.uncertain, !edit.checking, !performingNativeAction else { return false }
+        return !edit.original.utf8.elementsEqual(edit.text.utf8)
+            && !edit.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+    }
+
+    func beginEdit(_ turn: ConversationTurn) {
+        guard let item = turn.native, viaMessages, nativeChat != nil, !hidden,
+              !performingNativeAction, voice == nil, control == nil, edit == nil,
+              BubbleIdentity(turn) != nil, MessageAction.edit.allowed(on:item,now:Date()) else { return }
+        clearVersions()
+        edit = EditDraft(source:turn,original:turn.question,text:turn.question)
+        resize()
+    }
+
+    func cancelEdit() {
+        guard !performingNativeAction else { return }
+        edit = nil
+        warning = settingsWarning
+        resize()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.desk?.active === self, !self.hidden else { return }
+            NotificationCenter.default.post(name:.focusSearch,object:nil)
+        }
+    }
+
+    func submitEdit() {
+        guard canSubmitEdit, let edit, let item = edit.source.native, !hidden else { return }
+        let current = (transcript + [currentExchange]).filter { $0.native?.id == item.id }
+        guard current.count == 1, current[0].native?.date == item.date,
+              current[0].native?.retracted != true, current[0].native?.outgoing == true,
+              current[0].question.utf8.elementsEqual(edit.original.utf8),
+              MessageAction.edit.allowed(on:item,now:Date()) else {
+            attachmentError("The message changed or its edit window closed. Nothing sent.")
+            return
+        }
+        nativeAction(.edit,turn:edit.source,draft:edit.text)
+    }
+
+    func checkEdit(_ item: NativeMessage, replacement:String) {
+        guard edit?.source.native?.id == item.id else { return }
+        edit?.checking = true
+        let originalID = edit?.source.id
+        reconcileEdit()
+        DispatchQueue.main.asyncAfter(deadline:.now()+3) { [weak self] in
+            guard let self, self.edit?.source.id == originalID, self.edit?.checking == true,
+                  self.edit?.text.utf8.elementsEqual(replacement.utf8) == true else { return }
+            self.editUnconfirmed()
+        }
+    }
+
+    func editUnconfirmed() {
+        edit?.checking = false
+        edit?.uncertain = true
+        attachmentError("Check the edit in Messages. Flightdeck won’t retry it.")
+    }
+
+    private func reconcileEdit() {
+        guard let edit, edit.checking || edit.uncertain, let item = edit.source.native else { return }
+        if (transcript + [currentExchange]).contains(where: {
+            $0.native?.id == item.id && $0.native?.outgoing == true && $0.native?.edited == true &&
+            $0.native?.retracted != true && $0.question.utf8.elementsEqual(edit.text.utf8)
+        }) { cancelEdit() }
+    }
+
     struct ReplyThread {
         let anchor: Int
         let source: ConversationTurn
@@ -542,6 +624,7 @@ final class Model: ObservableObject {
             self.linkIndex = 0
             self.checked = []
             self.completed = last != nil
+            self.reconcileEdit()
             if self.warning == Self.waitForReply && pending == nil { self.warning = self.settingsWarning }
         }
         reader.history(saved,limit:historyLimit,before:before,thread:0,completion:apply)
@@ -679,6 +762,7 @@ final class Model: ObservableObject {
         return min(5*line, max(0, ceil(size.height)-line))
     }
     var height: CGFloat {
+        if let edit { return min(440,max(170,bubbleHeight(edit.original)+min(160,bubbleHeight(edit.text))+105)+(notice.isEmpty ? 0 : 36)) }
         let previousHeight = versions?.versions.dropLast().reduce(CGFloat.zero) {
             $0 + bubbleHeight($1.body) + 24
         } ?? 0
@@ -1259,6 +1343,7 @@ final class Model: ObservableObject {
     private static let discardPreview = "Press Escape again to discard your follow-up and close the preview."
 
     func back() {
+        if edit != nil { cancelEdit(); return }
         if versions != nil || versionRequest != nil { clearVersions(); resize(); return }
         if replies != nil && preview == nil { closeReplies(); return }
         if let voice { voice.cancel(); return }
@@ -1288,6 +1373,7 @@ final class Model: ObservableObject {
     }
 
     func enter(reveal: Bool = false) {
+        if edit != nil { return }
         guard replies == nil else { return }
         if let shelf { if !reveal { attachCaptures(shelf.selection) }; return }
         if selectionLost { return }
@@ -1367,6 +1453,7 @@ final class Model: ObservableObject {
     }
 
     func ask() {
+        if edit != nil { return }
         guard replies == nil else { return }
         guard voice == nil else { return }
         guard (!restoringHistory || (viaMessages && session != nil)) && !historyUnavailable else { return }
@@ -1728,6 +1815,7 @@ final class Model: ObservableObject {
     }
 
     func hide(at now: Date = Date(), switching:Bool = false) {
+        if !performingNativeAction { edit = nil }
         clearVersions()
         replies = nil
         replyLookup = nil

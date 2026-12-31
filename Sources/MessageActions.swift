@@ -230,9 +230,62 @@ enum MessagesAccessibility {
         return .invoked
     }
 
-    private static func beginReply(_ request:Target, control:AXUIElement) -> Outcome {
+    private struct Editor {
+        let field: AXUIElement
+        let send: AXUIElement
+        let cancel: AXUIElement
+    }
+
+    private static func editControls(in window: AXUIElement) -> Editor? {
+        let controls = nodes(window,depth:10)
+        let groups = controls.filter { string($0,kAXIdentifierAttribute) == "Sticker" }
+        guard groups.count == 1, let group = groups.first else { return nil }
+        let fields = nodes(group).filter { string($0,kAXRoleAttribute) == kAXTextFieldRole }
+        let buttons = controls.filter { string($0,kAXRoleAttribute) == kAXButtonRole }
+        let cancel = buttons.filter { string($0,kAXDescriptionAttribute) == "Cancel edit" }
+        let send = buttons.filter { string($0,kAXDescriptionAttribute) == "Send edit" }
+        guard fields.count == 1, cancel.count == 1, send.count == 1 else { return nil }
+        return Editor(field:fields[0],send:send[0],cancel:cancel[0])
+    }
+
+    // Messages uses a separate text field beside Cancel edit / Send edit.
+    // Refuse both the regular chat composer and any pre-existing edit.
+    private static func applyEdit(_ request:Target, window:AXUIElement, editor:Editor) -> Outcome {
+        let original = request.history[request.target].body
+        guard let replacement = request.draft, editorValue(editor.field)?.utf8.elementsEqual(original.utf8) == true,
+              let active = linkedWindow(request), CFEqual(active,window),
+              request.action.allowed(on:request.item,now:Date()) else { return .noTarget }
+        var writable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(editor.field,kAXValueAttribute as CFString,&writable) == .success,
+              writable.boolValue,
+              AXUIElementSetAttributeValue(editor.field,kAXValueAttribute as CFString,replacement as CFString) == .success
+        else { return .readOnly }
+        for _ in 0..<10 {
+            Thread.sleep(forTimeInterval:0.04)
+            guard let current = linkedWindow(request), CFEqual(current,window),
+                  let checked = editControls(in:current),
+                  request.action.allowed(on:request.item,now:Date()),
+                  let value = editorValue(checked.field) else { return .unknown }
+            guard (Accessibility.value(checked.send,kAXEnabledAttribute) as? Bool) == true else { continue }
+            guard NativeEditGate.canCommit(original:original,replacement:replacement,readback:value,
+                                           cancel:CFEqual(checked.cancel,editor.cancel),
+                                           send:CFEqual(checked.send,editor.send),
+                                           unique:CFEqual(checked.field,editor.field)) else { return .unknown }
+            // Only this action can commit. No ordinary Send, no Return, no retry.
+            return AXUIElementPerformAction(checked.send,kAXPressAction as CFString) == .success ? .invoked : .unknown
+        }
+        return .unknown
+    }
+
+    private static func beginComposer(_ request:Target, control:AXUIElement) -> Outcome {
+        let editing = request.action == .edit
+        if editing {
+            let original = request.history[request.target].body
+            guard request.history.filter({ $0.outgoing && $0.body == original }).count == 1 else { return .noTarget }
+        }
         guard let window = linkedWindow(request) else { return .noTarget }
         let content = nodes(window,depth:10)
+        guard !content.contains(where: { string($0,kAXDescriptionAttribute) == "Cancel edit" }) else { return .occupied }
         let fields = content.filter { string($0,kAXIdentifierAttribute) == "messageBodyField" }
         guard fields.count == 1, let field = fields.first,
               string(field,kAXPlaceholderValueAttribute) == "iMessage",
@@ -244,8 +297,8 @@ enum MessagesAccessibility {
                 guard let current = linkedWindow(request), CFEqual(window,current) else { return .noTarget }
                 let entries = nodes(window,depth:9).filter {
                     string($0,kAXRoleAttribute) == kAXMenuItemRole &&
-                    string($0,kAXIdentifierAttribute) == "reply…" &&
-                    string($0,kAXTitleAttribute) == "Reply…"
+                    string($0,kAXIdentifierAttribute) == (editing ? "edit" : "reply…") &&
+                    string($0,kAXTitleAttribute) == (editing ? "Edit" : "Reply…")
                 }
                 if entries.count == 1, let item = entries.first {
                     guard let check = locate(request), CFEqual(check,target) else { return .noTarget }
@@ -261,6 +314,10 @@ enum MessagesAccessibility {
         }
         for _ in 0..<15 {
             Thread.sleep(forTimeInterval:0.06)
+            if editing {
+                if let editor = editControls(in:window) { return applyEdit(request,window:window,editor:editor) }
+                continue
+            }
             if let field = replyField(request,expected:"") {
                 _ = AXUIElementPerformAction(window,kAXRaiseAction as CFString)
                 return handoffReply(request,field:field)
@@ -273,7 +330,9 @@ enum MessagesAccessibility {
         guard AXIsProcessTrusted() else { return .permission }
         guard request.app.bundleIdentifier == "com.apple.MobileSMS", !request.app.isTerminated else { return .noTarget }
         guard let target = locate(request) else { return .noTarget }
-        if request.action == .reply { return beginReply(request,control:target) }
+        if request.action == .reply || (request.action == .edit && request.draft != nil) {
+            return beginComposer(request,control:target)
+        }
         if request.action == .sendLater { return openSchedule(request) }
         let (names,offered) = commands(target)
         guard let choice = request.action.resolve(offered), let i = offered.firstIndex(of:choice),
@@ -321,17 +380,23 @@ extension Model {
                 self.performingNativeAction = false
                 switch result {
                 case .invoked:
+                    if action == .edit, let draft {
+                        self.checkEdit(item,replacement:draft)
+                        return
+                    }
                     if let draft { self.acceptReplyDraft(draft,for:item.id) }
                     self.warning = self.settingsWarning
                     if action == .reply || action == .edit || action == .emoji || action == .sendLater {
                         self.finishNativeAction(app)
                     }
-                case .readOnly: self.attachmentError("Messages won’t accept the draft. Copy it and paste into Reply.")
+                case .readOnly: self.attachmentError("Messages won’t accept the draft. Finish in Messages.")
                 case .occupied: self.attachmentError("Finish the existing draft in Messages first.")
                 case .permission: self.attachmentError("Allow Accessibility for Flightdeck in System Settings.")
                 case .noTarget: self.attachmentError("Can’t verify that bubble. Open Finn in Messages and scroll to it.")
                 case .unavailable: self.attachmentError("Messages doesn’t offer that action on this bubble.")
-                case .unknown: self.attachmentError("Check Messages before trying again.")
+                case .unknown:
+                    if action == .edit && draft != nil { self.editUnconfirmed() }
+                    else { self.attachmentError("Check Messages before trying again.") }
                 }
             }
         }
@@ -343,5 +408,14 @@ enum ReplyContext {
                         draft:String,bubbles:[BubbleIdentity],expected:String = "") -> Bool {
         transcript == "Reply transcript" && placeholder == "Reply" && draft.utf8.elementsEqual(expected.utf8) &&
             bubbles.filter { $0 == target }.count == 1
+    }
+}
+
+enum NativeEditGate {
+    static func canCommit(original:String,replacement:String,readback:String,
+                          cancel:Bool,send:Bool,unique:Bool) -> Bool {
+        cancel && send && unique && !original.isEmpty &&
+            !replacement.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
+            !replacement.utf8.elementsEqual(original.utf8) && replacement.utf8.elementsEqual(readback.utf8)
     }
 }

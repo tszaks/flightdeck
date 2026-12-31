@@ -406,6 +406,9 @@ private struct BubbleText: View {
                     }
                     Button("Reply in Messages…") { model.nativeAction(.reply,turn:turn) }
                     if MessageAction.edit.allowed(on:native,now:Date()) {
+                        if model.replies == nil {
+                            Button("Edit…") { model.beginEdit(turn) }
+                        }
                         Button("Edit in Messages…") { model.nativeAction(.edit,turn:turn) }
                     }
                     if MessageAction.undoSend.allowed(on:native,now:Date()) {

@@ -39,6 +39,18 @@ extension Tests {
         check(!accepts("Reply transcript","Reply","already typing"),"never replace a Messages draft")
         check(!accepts("Reply transcript","Reply","",[target,target]),"ambiguous reply refused")
         check(!accepts("Reply transcript","Reply","",[first]),"changed reply target refused")
+        func editing(_ original:String = "hello", new:String = "updated", field:String = "updated",
+                     hasCancel:Bool = true,hasSend:Bool = true,unique:Bool = true) -> Bool {
+            NativeEditGate.canCommit(original:original,replacement:new,readback:field,
+                                     cancel:hasCancel,send:hasSend,unique:unique)
+        }
+        check(editing(),"exact replacement read back inside an edit")
+        check(!editing(field:"hello"),"editor ignored the replacement")
+        check(!editing(field:"UPDATEd"),"edited text changed before submission")
+        check(!editing(new:"  ",field:"  "),"empty edit refused")
+        check(!editing(new:"hello",field:"hello"),"unchanged edit refused")
+        check(!editing(hasCancel:false) && !editing(hasSend:false),"require both native edit controls")
+        check(!editing(unique:false),"multiple editor fields refused")
         let time = Date(timeIntervalSince1970:2000)
         func message(_ seconds:Double, mine:Bool = true) -> NativeMessage {
             NativeMessage(id:Int(seconds)+10,outgoing:mine,date:2000-seconds,read:nil,delivery:"Sent",edited:false,
